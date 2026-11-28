@@ -82,8 +82,9 @@ data:
     sso:
       enable_username_in_pickle: true
 
-    # Login (disable password login, enforce OIDC)
-    experimental_enable_password_auth: true
+    # Login: password login disabled — SSO (OIDC) only
+    password_config:
+      enabled: false
 
     # Well-known discovery
     public_baseurl: "https://matrix.ebruno.fr"
