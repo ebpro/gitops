@@ -1,0 +1,19 @@
+# gitleaks v8.30.1 — allowlist du gate CI (job gitleaks de .github/workflows/ci-gate.yaml)
+# Politique: analyse worktree-only (--no-git), pas d'exclusions larges, une entrée par
+# faux positif justifié, preuve en commentaire. Le premier run Actions est l'oracle.
+[extend]
+useDefault = true
+
+[[allowlist]]
+# FP prouvé: nom d'objet Secret K8s (helm chart value), pas un credential.
+# Match generic-api-key, entropy 3.510 (microcks values:37) — vérifié par lecture.
+description = "Kubernetes Secret object name in microcks values (not a credential)"
+regex = '''microcks-mongodb-connection'''
+
+[[allowlist]]
+# FP probable (entropy 3.736, generic-api-key) sur la ConfigMap Synapse dont les
+# vraies valeurs sont sorties de git en 1ff7bef — contenu délégué au workstream matrix.
+# ciblé sur la LIGNE de placeholder, pas sur le fichier entier.
+description = "Synapse homeserver ConfigMap placeholder line (secrets moved to Vault in 1ff7bef)"
+path = '''kubernetes/matrix/synapse/synapse-homeserver-config.yaml'''
+regex = '''password: SYNAPSE_DB_PASSWORD_PLACEHOLDER'''

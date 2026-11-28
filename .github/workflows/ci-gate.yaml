@@ -1,0 +1,131 @@
+# ci-gate: static validation gate for the gitops repo.
+# Triggers: push(main) + every pull_request. Four parallel jobs, each pinned
+# to exactly ONE container image (no :latest), executed via `docker run` on
+# the self-hosted runner's DinD (pattern proven by arc-selftest.yaml).
+# Images (all ship linux/amd64; --platform pins the arch so the gate is
+# independent of the node the runner pod lands on):
+#   yamllint    giantswarm/yamllint:1.37.1      (entrypoint /usr/local/bin/yamllint)
+#   kubeconform ghcr.io/yannh/kubeconform:v0.8.0 (entrypoint /kubeconform)
+#   helm        alpine/helm:3.22.1              (entrypoint helm; v3 == ArgoCD v3.5.1 renderer)
+#   gitleaks    zricethezav/gitleaks:v8.30.1    (entrypoint gitleaks)
+
+name: ci-gate
+
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+
+concurrency:
+  group: ci-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  yamllint:
+    name: yamllint (relaxed + documented exclusions)
+    runs-on: [ebpro-org, linux, self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Run yamllint
+        run: |
+          # yamllint 1.37.1 has no CLI exclude flag, so the config-side
+          # exclusions are inline (-d). Relaxed preset over the four
+          # top-level dirs. Excluded paths and why (no new repo file):
+          #   helm/releases/*/templates/*
+          #     Helm Go templates are not standalone-parseable YAML
+          #     ({{ }} blocks) -> "syntax" false positives.
+          #     (TODO: replace with a template-aware linter)
+          #   bootstrap/keycloak-reconciler/configmap.yaml
+          #     pre-existing 32x trailing-spaces, out of gate scope.
+          #     (TODO: fix the file, then drop this entry)
+          #   kubernetes/slurm-runner-broker/job-template-configmap.yaml
+          #     pre-existing 10x trailing-spaces, out of gate scope.
+          #     (TODO: fix the file, then drop this entry)
+          #   kubernetes/coredns/coredns-custom-override.yaml
+          #     pre-existing trailing-space + missing final newline.
+          #     (TODO: fix the file, then drop this entry)
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            giantswarm/yamllint:1.37.1 \
+            -d '{extends: relaxed, ignore: ["helm/releases/*/templates/*", "bootstrap/keycloak-reconciler/configmap.yaml", "kubernetes/slurm-runner-broker/job-template-configmap.yaml", "kubernetes/coredns/coredns-custom-override.yaml"]}' \
+            bootstrap/ helm/releases/ kubernetes/ .github/
+
+  kubeconform:
+    name: kubeconform (strict, k8s 1.36.4 schemas)
+    runs-on: [ebpro-org, linux, self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Run kubeconform
+        run: |
+          # --kubernetes-version 1.36.4 == cluster K3s v1.36.4+k3s1.
+          # (The contract's "-k" flag does not exist in v0.8.0;
+          #  --kubernetes-version is the correct one — source-verified.)
+          # -strict: reject unknown fields. -ignore-missing-schemas:
+          # custom CRDs without upstream schemas (CNPG, Cilium, ...) are
+          # skipped, not failed. Schema JSON is fetched at runtime from
+          # raw.githubusercontent.com (runner egress required).
+          # Word-split $(find ...) is safe: no path under kubernetes/ or
+          # bootstrap/ contains a space (verified 2026-11-28).
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            ghcr.io/yannh/kubeconform:v0.8.0 \
+            -summary -strict -ignore-missing-schemas --kubernetes-version 1.36.4 \
+            $(find kubernetes bootstrap -name '*.yaml')
+
+  helm-lint:
+    name: helm lint (charts only)
+    runs-on: [ebpro-org, linux, self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Run helm lint
+        run: |
+          # Only directories carrying a Chart.yaml are linted (currently
+          # helm/releases/nexus/ only); values-only overlay dirs are
+          # skipped silently (no failure). Any chart lint failure is
+          # propagated via rc — a bare "|| true" would make this job
+          # tautologically green.
+          rc=0
+          for d in helm/releases/*/; do
+            d="${d%/}"
+            if [ ! -f "$d/Chart.yaml" ]; then
+              echo "skip: $d (no Chart.yaml — values-only overlay)"
+              continue
+            fi
+            echo "lint: $d"
+            docker run --rm --platform linux/amd64 \
+              -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+              -w "$GITHUB_WORKSPACE" \
+              alpine/helm:3.22.1 \
+              lint "$d" || rc=1
+          done
+          exit $rc
+
+  gitleaks:
+    name: gitleaks (working tree, no history)
+    runs-on: [ebpro-org, linux, self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Run gitleaks
+        run: |
+          # --no-git is INTENTIONAL (documented per contract): scan the
+          # working tree only, not git history. History carries 2 Synapse
+          # + 1 Gitea credential literals (audited, rotated, inert; repo
+          # is in transition to private). A full history scan would pin
+          # this gate red forever; --no-git still gates every NEW line of
+          # content on every push/PR, which is the risk this gate covers.
+          # --redact: never print a potential secret value in the log.
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            zricethezav/gitleaks:v8.30.1 \
+            detect --source "$GITHUB_WORKSPACE" --no-git --redact --exit-code 1
