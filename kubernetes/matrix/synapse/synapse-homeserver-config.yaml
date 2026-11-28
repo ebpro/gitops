@@ -48,16 +48,16 @@ data:
     dynamic_thumbnails: false
 
     # Registration disabled - SSO only
-    enable_registration: true
-    enable_registration_without_verification: true
+    enable_registration: false
+    enable_registration_without_verification: false
     enable_registration_cas: false
     enable_3pid_lookup: false
 
     # Admin registration API for alertmanager bot (persistent token, never expires)
-    registration_shared_secret: "synapse-alertmanager-bot-reg-2026-XK9mP2qR7vN3wZ8f"
+    registration_shared_secret: SYNAPSE_REG_SECRET_PLACEHOLDER
 
     # OIDC / SSO Authentication (Keycloak) - new provider list format
-    macaroon_secret_key: "MATRIX-BRUNO-SECURE-SECRET-KEY-2026"
+    macaroon_secret_key: SYNAPSE_MACAROON_KEY_PLACEHOLDER
 
     # OIDC / SSO Authentication (Keycloak) - new provider list format
     oidc_providers:

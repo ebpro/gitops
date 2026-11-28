@@ -9,7 +9,18 @@ spec:
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
-      partition: 0
+      # ROLLOUT GATE (temporary, human-controlled). This template now mounts the
+      # Secret `synapse-homeserver-secrets`, which only exists once the Vault leaf
+      # behind external-secret.yaml is created. With replicas=1 the only pod is
+      # ordinal 0, so partition: 1 means the StatefulSet controller will NOT restart
+      # synapse-0 when this template changes: pushing this commit moves the config in
+      # git without rotating anyone's sessions. Set it back to 0 (in git) to apply the
+      # new /data/homeserver.yaml - that is the rollout step of the rotation runbook.
+      # Side effect while it stays 1: a running pod is never restarted for template
+      # changes (the `synapse-image-hash` / `config/restartedAt` annotation bump used
+      # below to force restarts becomes inert); any pod that IS (re)created still uses
+      # the new template.
+      partition: 1
   revisionHistoryLimit: 10
   serviceName: synapse
   podManagementPolicy: OrderedReady
@@ -46,6 +57,16 @@ spec:
           secret:
             secretName: synapse-oidc-secret
             defaultMode: 420
+        # Vault-backed (external-secret.yaml in this directory). `optional: true` is
+        # deliberate: the Secret does not exist until the Vault leaf is created, and a
+        # hard mount would put synapse-0 in CreateContainerConfigError on ANY pod
+        # recreation (node reboot, eviction) in the meantime. The copy-config init
+        # container refuses to write placeholders when these files are absent/empty.
+        - name: synapse-homeserver-secrets
+          secret:
+            secretName: synapse-homeserver-secrets
+            defaultMode: 420
+            optional: true
       containers:
         - name: synapse
           image: ghcr.io/element-hq/synapse:latest
@@ -165,10 +186,33 @@ spec:
             - sh
             - -c
             - |
+              # Gate: the two homeserver keys below are mounted `optional` and their
+              # Secret may not exist yet (Vault leaf not created). Never write a
+              # homeserver.yaml carrying unresolved placeholders: keep the config the
+              # pod already has on the PVC, and fail only if there is nothing to fall
+              # back on. This is what makes an unplanned restart (node reboot, eviction,
+              # accidental pod delete) harmless while the ExternalSecret chain is pending.
+              MISSING=""
+              for F in /secrets/homeserver/registration-shared-secret /secrets/homeserver/macaroon-secret-key; do
+                [ -s "$F" ] || MISSING="$MISSING $F"
+              done
+              if [ -n "$MISSING" ]; then
+                echo "WARN: missing or empty homeserver secret(s):$MISSING"
+                if [ -s /data/homeserver.yaml ]; then
+                  echo "WARN: reusing existing /data/homeserver.yaml (new config NOT applied)"
+                  exit 0
+                fi
+                echo "ERROR: no /data/homeserver.yaml to fall back on; refusing placeholders"
+                exit 1
+              fi
               PW=$(cat /secrets/db-password/password)
               OIDC=$(cat /secrets/oidc/SYNAPSE_OIDC_CLIENT_SECRET)
+              REG=$(cat /secrets/homeserver/registration-shared-secret)
+              MAC=$(cat /secrets/homeserver/macaroon-secret-key)
               sed -e "s|SYNAPSE_DB_PASSWORD_PLACEHOLDER|${PW}|g" \
                   -e "s|SYNAPSE_OIDC_SECRET_PLACEHOLDER|${OIDC}|g" \
+                  -e "s|SYNAPSE_REG_SECRET_PLACEHOLDER|${REG}|g" \
+                  -e "s|SYNAPSE_MACAROON_KEY_PLACEHOLDER|${MAC}|g" \
                 /config/homeserver.yaml > /data/homeserver.yaml
               chmod 600 /data/homeserver.yaml
               chown 991:991 /data/homeserver.yaml 2>/dev/null || true
@@ -181,6 +225,9 @@ spec:
               readOnly: true
             - name: synapse-oidc-secret
               mountPath: /secrets/oidc
+              readOnly: true
+            - name: synapse-homeserver-secrets
+              mountPath: /secrets/homeserver
               readOnly: true
             - name: synapse-data
               mountPath: /data
