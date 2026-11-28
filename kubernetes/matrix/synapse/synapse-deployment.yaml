@@ -20,7 +20,7 @@ spec:
       # changes (the `synapse-image-hash` / `config/restartedAt` annotation bump used
       # below to force restarts becomes inert); any pod that IS (re)created still uses
       # the new template.
-      partition: 1
+      partition: 0
   revisionHistoryLimit: 10
   serviceName: synapse
   podManagementPolicy: OrderedReady
