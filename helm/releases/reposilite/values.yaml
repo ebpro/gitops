@@ -76,6 +76,13 @@ deployment:
             "maven": {
               "repositories": [
                 {
+                  "id": "maven-releases",
+                  "visibility": "PUBLIC",
+                  "redeployment": false,
+                  "storageProvider": { "type": "fs" },
+                  "proxied": []
+                },
+                {
                   "id": "maven-central",
                   "visibility": "PUBLIC",
                   "storageProvider": { "type": "fs" },
@@ -102,6 +109,7 @@ deployment:
                   "visibility": "PUBLIC",
                   "storageProvider": { "type": "fs" },
                   "proxied": [
+                    { "reference": "maven-releases" },
                     { "reference": "maven-central" },
                     { "reference": "maven-confluent" }
                   ]
