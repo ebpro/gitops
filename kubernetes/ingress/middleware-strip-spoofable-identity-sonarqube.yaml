@@ -1,0 +1,26 @@
+# Deletes client-supplied identity headers before they reach the upstream.
+# The SSO route for this app (sonarqube-ingress.yaml) terminates authentication
+# in the fwd-auth forwardAuth middleware, which *injects* the trusted value of
+# these headers from oauth2-proxy (authResponseHeaders). The bare API route
+# (sonarqube-api-ingress.yaml) has no forwardAuth, so nothing ever overwrote
+# them and any caller could assert an identity to SonarQube. One copy per
+# namespace: Traefik middlewares are namespace-scoped, like fwd-auth before it.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: strip-spoofable-identity
+  namespace: sonarqube
+spec:
+  headers:
+    customRequestHeaders:
+      # An empty value means DELETE, not "set to empty": Traefik
+      # pkg/middlewares/headers/header.go modifyCustomRequestHeaders runs
+      # `case value == "": req.Header.Del(header)`. Go canonicalises MIME
+      # header names, so Gap-Auth also removes the GAP-Auth / gap-auth
+      # spellings; the other entries are distinct headers, not case variants.
+      Gap-Auth: ""
+      X-Forwarded-User: ""
+      X-Forwarded-Email: ""
+      X-Forwarded-Preferred-Username: ""
+      X-Auth-Request-User: ""
+      X-Auth-Request-Email: ""

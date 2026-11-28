@@ -11,6 +11,11 @@ spec:
   routes:
     - kind: Rule
       match: Host(`nexus-api.ebruno.fr`)
+      # This route has no forwardAuth (and matches the whole host, UI included),
+      # so unlike the SSO route for the same app nothing injects a trusted
+      # identity header. Traefik deletes a header whose value is "".
+      middlewares:
+        - name: strip-spoofable-identity
       services:
         - name: nexus-nexus3
           port: http
