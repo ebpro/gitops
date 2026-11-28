@@ -28,6 +28,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Register QEMU binfmt (cross-arch for DinD)
+        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run yamllint
         run: |
           # yamllint 1.37.1 has no CLI exclude flag, so the config-side
@@ -60,6 +62,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Register QEMU binfmt (cross-arch for DinD)
+        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run kubeconform
         run: |
           # --kubernetes-version 1.36.4 == cluster K3s v1.36.4+k3s1.
@@ -69,14 +73,17 @@ jobs:
           # custom CRDs without upstream schemas (CNPG, Cilium, ...) are
           # skipped, not failed. Schema JSON is fetched at runtime from
           # raw.githubusercontent.com (runner egress required).
-          # Word-split $(find ...) is safe: no path under kubernetes/ or
-          # bootstrap/ contains a space (verified 2026-11-28).
+          # Exclusions (not standalone K8s resources — validated indirectly
+          # via ArgoCD render): kustomize patches (bootstrap/argocd-overlay/
+          # patches/*, one is a YAML array) and patch-*.yaml (link-shortener
+          # pull-secret patch), Helm values (bootstrap/helm-values/*), and
+          # kustomization.yaml files.
           docker run --rm --platform linux/amd64 \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -w "$GITHUB_WORKSPACE" \
             ghcr.io/yannh/kubeconform:v0.8.0 \
             -summary -strict -ignore-missing-schemas --kubernetes-version 1.36.4 \
-            $(find kubernetes bootstrap -name '*.yaml')
+            $(find kubernetes bootstrap -name '*.yaml' -not -path '*/patches/*' -not -path '*/helm-values/*' -not -name 'patch-*' -not -name 'kustomization.yaml')
 
   helm-lint:
     name: helm lint (charts only)
@@ -85,6 +92,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Register QEMU binfmt (cross-arch for DinD)
+        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run helm lint
         run: |
           # Only directories carrying a Chart.yaml are linted (currently
@@ -115,6 +124,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Register QEMU binfmt (cross-arch for DinD)
+        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run gitleaks
         run: |
           # --no-git is INTENTIONAL (documented per contract): scan the
