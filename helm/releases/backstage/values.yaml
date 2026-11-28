@@ -237,7 +237,10 @@ backstage:
         defaultRemote: origin
 
     sonarqube:
-      baseUrl: https://sonarqube.ebruno.fr
+      # sonarqube.ebruno.fr (SSO host) 302s /api/* to Keycloak login,
+      # killing machine tokens; the -api host is the native API path
+      # (probed: 403 "Insufficient privileges" = alive).
+      baseUrl: https://sonarqube-api.ebruno.fr
 
     # Grafana Dashboards plugin: embeds these dashboards inside Backstage
     grafana:
