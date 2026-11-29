@@ -135,8 +135,10 @@ jobs:
           # this gate red forever; --no-git still gates every NEW line of
           # content on every push/PR, which is the risk this gate covers.
           # --redact: never print a potential secret value in the log.
+          # --report-format csv --report-path /dev/stdout : rend Rule/File/Line visibles au triage.
+          # --redact masque la valeur du secret AUSSI dans le rapport (comportement v8 documenté) — seules les positions sortent dans le log.
           docker run --rm --platform linux/amd64 \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -w "$GITHUB_WORKSPACE" \
             zricethezav/gitleaks:v8.30.1 \
-            detect --source "$GITHUB_WORKSPACE" --no-git --redact --exit-code 1
+            detect --source "$GITHUB_WORKSPACE" --no-git --redact --exit-code 1 --report-format csv --report-path /dev/stdout
