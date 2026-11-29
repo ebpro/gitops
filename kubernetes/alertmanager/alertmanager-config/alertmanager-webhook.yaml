@@ -179,3 +179,82 @@ spec:
         - name: webhook
           configMap:
             name: alertmanager-matrix-webhook
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager-matrix-webhook-critical
+  namespace: kube-prometheus
+  labels:
+    app: alertmanager-matrix-webhook-critical
+spec:
+  selector:
+    app: alertmanager-matrix-webhook-critical
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager-matrix-webhook-critical
+  namespace: kube-prometheus
+  labels:
+    app: alertmanager-matrix-webhook-critical
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alertmanager-matrix-webhook-critical
+  template:
+    metadata:
+      labels:
+        app: alertmanager-matrix-webhook-critical
+      annotations:
+        # Same config-version pattern as the warning webhook: bump whenever
+        # the shared webhook.py ConfigMap changes (this Deployment mounts it
+        # too, but only MATRIX_ROOM_ID differs).
+        config-version: "2026-10-14-nicer-template"
+    spec:
+      containers:
+        - name: webhook
+          image: python:3.13-alpine
+          command:
+            - sh
+            - -ec
+          args:
+            - |
+              pip install --no-cache-dir -q requests && python3 /opt/webhook/webhook.py
+          env:
+            - name: MATRIX_USER_ID
+              value: "@alertmanager:matrix.ebruno.fr"
+            # PLACEHOLDER — not yet a real room. After the critical room is
+            # created via the bot (POST /_matrix/client/v3/create_room) and
+            # the bot has been JOINed to it, a mini-commit replaces this
+            # placeholder with the real room ID. Until then, critical
+            # deliveries to this webhook will fail (logged, non-fatal).
+            - name: MATRIX_ROOM_ID
+              value: "REPLACE-AFTER-ROOM-CREATION"
+            - name: MATRIX_SERVER
+              value: "http://synapse.synapse.svc.cluster.local:8008"
+            - name: matrix-access-token
+              valueFrom:
+                secretKeyRef:
+                  name: alertmanager-matrix-token
+                  key: matrix-access-token
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: webhook
+              mountPath: /opt/webhook
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+      volumes:
+        - name: webhook
+          configMap:
+            name: alertmanager-matrix-webhook
