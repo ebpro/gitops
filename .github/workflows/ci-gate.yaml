@@ -2,12 +2,17 @@
 # Triggers: push(main) + every pull_request. Four parallel jobs, each pinned
 # to exactly ONE container image (no :latest), executed via `docker run` on
 # the self-hosted runner's DinD (pattern proven by arc-selftest.yaml).
-# Images (all ship linux/amd64; --platform pins the arch so the gate is
-# independent of the node the runner pod lands on):
-#   yamllint    giantswarm/yamllint:1.37.1      (entrypoint /usr/local/bin/yamllint)
-#   kubeconform ghcr.io/yannh/kubeconform:v0.8.0 (entrypoint /kubeconform)
-#   helm        alpine/helm:3.22.1              (entrypoint helm; v3 == ArgoCD v3.5.1 renderer)
-#   gitleaks    zricethezav/gitleaks:v8.30.1    (entrypoint gitleaks)
+# Images & arch policy (gate must behave the same on any node of the ARC
+# pool, which has amd64 AND arm64 runners):
+#   yamllint    giantswarm/yamllint:1.37.1      (entrypoint /usr/local/bin/yamllint) — amd64-ONLY: arch pinned + binfmt step (python under qemu-user is OK)
+#   kubeconform ghcr.io/yannh/kubeconform:v0.8.0 (entrypoint /kubeconform) — multi-arch {amd64, arm64}: runs NATIVE, no pin
+#   helm        alpine/helm:3.22.1              (entrypoint helm; v3 == ArgoCD v3.5.1 renderer) — multi-arch {amd64, arm64}: runs NATIVE, no pin
+#   gitleaks    zricethezav/gitleaks:v8.30.1    (entrypoint gitleaks) — multi-arch {amd64, arm64}: runs NATIVE, no pin
+# Why native: Go binaries emulated under qemu-user CRASH on arm64 runners —
+# run #3 (2026-11-29, ARC runner arm) died "runtime: lfstack.push invalid
+# packing" before the scan started. The 3 multi-arch jobs therefore carry no
+# arch pin (each runs on the node's own arch); only yamllint keeps its pin
+# + binfmt step.
 
 name: ci-gate
 
@@ -28,7 +33,7 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Register QEMU binfmt (cross-arch for DinD)
+      - name: Register QEMU binfmt (yamllint image is amd64-only)
         run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run yamllint
         run: |
@@ -53,8 +58,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Register QEMU binfmt (cross-arch for DinD)
-        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run kubeconform
         run: |
           # --kubernetes-version 1.36.4 == cluster K3s v1.36.4+k3s1.
@@ -69,7 +72,7 @@ jobs:
           # patches/*, one is a YAML array) and patch-*.yaml (link-shortener
           # pull-secret patch), Helm values (bootstrap/helm-values/*), and
           # kustomization.yaml files.
-          docker run --rm --platform linux/amd64 \
+          docker run --rm \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -w "$GITHUB_WORKSPACE" \
             ghcr.io/yannh/kubeconform:v0.8.0 \
@@ -83,8 +86,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Register QEMU binfmt (cross-arch for DinD)
-        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run helm lint
         run: |
           # Only directories carrying a Chart.yaml are linted (currently
@@ -100,7 +101,7 @@ jobs:
               continue
             fi
             echo "lint: $d"
-            docker run --rm --platform linux/amd64 \
+            docker run --rm \
               -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
               -w "$GITHUB_WORKSPACE" \
               alpine/helm:3.22.1 \
@@ -115,8 +116,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Register QEMU binfmt (cross-arch for DinD)
-        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run gitleaks
         run: |
           # --no-git is INTENTIONAL (documented per contract): scan the
@@ -128,7 +127,7 @@ jobs:
           # --redact: never print a potential secret value in the log.
           # --report-format csv --report-path /dev/stdout : rend Rule/File/Line visibles au triage.
           # --redact masque la valeur du secret AUSSI dans le rapport (comportement v8 documenté) — seules les positions sortent dans le log.
-          docker run --rm --platform linux/amd64 \
+          docker run --rm \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -w "$GITHUB_WORKSPACE" \
             zricethezav/gitleaks:v8.30.1 \
