@@ -90,7 +90,7 @@ deployment:
                   "metadataMaxAge": 3600,
                   "resolutionCacheMaxEntries": 2048,
                   "proxied": [
-                    { "reference": "https://repo.maven.apache.org/maven2/", "store": true }
+                    { "reference": "https://repo.maven.apache.org/maven2/", "store": true, "allowedExtensions": [".jar", ".war", ".aar", ".pom", ".xml", ".module", ".md5", ".sha1", ".sha256", ".sha512", ".asc", ".properties"] }
                   ]
                 },
                 {
@@ -101,7 +101,7 @@ deployment:
                   "metadataMaxAge": 3600,
                   "resolutionCacheMaxEntries": 2048,
                   "proxied": [
-                    { "reference": "https://packages.confluent.io/maven", "store": true }
+                    { "reference": "https://packages.confluent.io/maven", "store": true, "allowedExtensions": [".jar", ".war", ".aar", ".pom", ".xml", ".module", ".md5", ".sha1", ".sha256", ".sha512", ".asc", ".properties"] }
                   ]
                 },
                 {
@@ -109,9 +109,9 @@ deployment:
                   "visibility": "PUBLIC",
                   "storageProvider": { "type": "fs" },
                   "proxied": [
-                    { "reference": "maven-releases" },
-                    { "reference": "maven-central" },
-                    { "reference": "maven-confluent" }
+                    { "reference": "maven-releases", "allowedExtensions": [".jar", ".war", ".aar", ".pom", ".xml", ".module", ".md5", ".sha1", ".sha256", ".sha512", ".asc", ".properties"] },
+                    { "reference": "maven-central", "allowedExtensions": [".jar", ".war", ".aar", ".pom", ".xml", ".module", ".md5", ".sha1", ".sha256", ".sha512", ".asc", ".properties"] },
+                    { "reference": "maven-confluent", "allowedExtensions": [".jar", ".war", ".aar", ".pom", ".xml", ".module", ".md5", ".sha1", ".sha256", ".sha512", ".asc", ".properties"] }
                   ]
                 }
               ]
