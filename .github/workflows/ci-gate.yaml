@@ -39,20 +39,11 @@ jobs:
           #     Helm Go templates are not standalone-parseable YAML
           #     ({{ }} blocks) -> "syntax" false positives.
           #     (TODO: replace with a template-aware linter)
-          #   bootstrap/keycloak-reconciler/configmap.yaml
-          #     pre-existing 32x trailing-spaces, out of gate scope.
-          #     (TODO: fix the file, then drop this entry)
-          #   kubernetes/slurm-runner-broker/job-template-configmap.yaml
-          #     pre-existing 10x trailing-spaces, out of gate scope.
-          #     (TODO: fix the file, then drop this entry)
-          #   kubernetes/coredns/coredns-custom-override.yaml
-          #     pre-existing trailing-space + missing final newline.
-          #     (TODO: fix the file, then drop this entry)
           docker run --rm --platform linux/amd64 \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -w "$GITHUB_WORKSPACE" \
             giantswarm/yamllint:1.37.1 \
-            -d '{extends: relaxed, ignore: ["helm/releases/*/templates/*", "bootstrap/keycloak-reconciler/configmap.yaml", "kubernetes/slurm-runner-broker/job-template-configmap.yaml", "kubernetes/coredns/coredns-custom-override.yaml"]}' \
+            -d '{extends: relaxed, ignore: ["helm/releases/*/templates/*"]}' \
             bootstrap/ helm/releases/ kubernetes/ .github/
 
   kubeconform:

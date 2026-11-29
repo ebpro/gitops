@@ -9,18 +9,20 @@ spec:
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
-      # ROLLOUT GATE (temporary, human-controlled). This template now mounts the
-      # Secret `synapse-homeserver-secrets`, which only exists once the Vault leaf
-      # behind external-secret.yaml is created. With replicas=1 the only pod is
-      # ordinal 0, so partition: 1 means the StatefulSet controller will NOT restart
-      # synapse-0 when this template changes: pushing this commit moves the config in
-      # git without rotating anyone's sessions. Set it back to 0 (in git) to apply the
-      # new /data/homeserver.yaml - that is the rollout step of the rotation runbook.
-      # Side effect while it stays 1: a running pod is never restarted for template
-      # changes (the `synapse-image-hash` / `config/restartedAt` annotation bump used
-      # below to force restarts becomes inert); any pod that IS (re)created still uses
-      # the new template.
-      partition: 0
+      # ROLLOUT GATE (temporary, human-controlled). This commit pins the image
+      # ghcr.io/element-hq/synapse:latest -> v1.158.0 (the version running live),
+      # which changes the pod template: with partition: 0 the StatefulSet
+      # controller would restart synapse-0 on the next sync for zero hot gain.
+      # With replicas=1 the only pod is ordinal 0, so partition: 1 keeps the
+      # restart at bay until it is wanted. Set it back to 0 (in git) inside the
+      # planned macaroon_secret_key rotation window, so the one deliberate
+      # restart covers the pin and the rotation in a single maintenance window
+      # (see the directory README for the SOP).
+      # Side effect while it stays 1: a running pod is never restarted for
+      # template changes (the `synapse-image-hash` / `config/restartedAt`
+      # annotation bump used below to force restarts becomes inert); any pod
+      # that IS (re)created still uses the new template.
+      partition: 1
   revisionHistoryLimit: 10
   serviceName: synapse
   podManagementPolicy: OrderedReady
@@ -69,7 +71,7 @@ spec:
             optional: true
       containers:
         - name: synapse
-          image: ghcr.io/element-hq/synapse:latest
+          image: ghcr.io/element-hq/synapse:v1.158.0
           imagePullPolicy: IfNotPresent
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File

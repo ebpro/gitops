@@ -56,7 +56,7 @@ data:
     # Admin registration API for alertmanager bot (persistent token, never expires)
     registration_shared_secret: SYNAPSE_REG_SECRET_PLACEHOLDER
 
-    # OIDC / SSO Authentication (Keycloak) - new provider list format
+    # Macaroon key — signe tokens de session ; rotation = invalide TOUTES les sessions (voir README)
     macaroon_secret_key: SYNAPSE_MACAROON_KEY_PLACEHOLDER
 
     # OIDC / SSO Authentication (Keycloak) - new provider list format

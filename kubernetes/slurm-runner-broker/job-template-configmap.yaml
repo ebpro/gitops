@@ -54,9 +54,9 @@ data:
     # this stays polite on a cluster with 14 other QOS groups. Effective ceiling
     # for parallelism becomes the number of free nodes, not CPUs/8.
     #SBATCH --exclusive=user
-    
+
     set -Eeuo pipefail
-    
+
     : "${ENVFILE:?ENVFILE must be set by sbatch --export (path only, never the token)}"
     : "${RUNNER_IMAGE:?RUNNER_IMAGE must be set by sbatch --export (digest-pinned oci ref)}"
     : "${GH_ORG:?GH_ORG must be set by sbatch --export}"
@@ -65,14 +65,14 @@ data:
     export SLURM_JOB_ID
     export ENROOT_CONFIG_PATH="$HOME/.config/enroot"
     export ENROOT_SQUASH_OPTIONS='-comp lz4 -noD -exit-on-error'
-    
+
     S="/scratch/${USER:?slurmd must set USER}/gha-slurm"   # node-local, wiped: per-job ephemera only
     C="$HOME/.cache/ebpro-runner"                          # NFS-persistent, cluster-wide image cache
     RUNDIR="${S}/work/${SLURM_JOB_ID:-unknown}"
     export ENROOT_TEMP_PATH="${ENROOT_TEMP_PATH:-${S}/tmp}"
     export ENROOT_DATA_PATH="${ENROOT_DATA_PATH:-${S}/data}"
     export ENROOT_RUNTIME_PATH="${ENROOT_RUNTIME_PATH:-${S}/run}"
-    
+
     cleanup() {
         # Wipe the single-use token file, then the job-local run dir.
         shred -u "$ENVFILE" 2>/dev/null || rm -f "$ENVFILE" 2>/dev/null || true
@@ -86,14 +86,14 @@ data:
     }
     trap cleanup EXIT
     trap 'exit 143' TERM INT
-    
+
     # Everything is created lazily in-job: jobs land on ANY node and /scratch may
     # be freshly wiped (HOME cache/logs persist, but re-creating is idempotent).
     mkdir -p "$S" "$C" "$HOME/logs" "$ENROOT_CONFIG_PATH" "$ENROOT_TEMP_PATH" "$ENROOT_DATA_PATH" "$ENROOT_RUNTIME_PATH"
-    
+
     # Opportunistic GC of .tmp.* import orphans: only deletes those older than 4h (a concurrent in-progress import on any node has a fresh mtime, never touched); `|| true` makes find failure non-fatal.
     find "$C" -maxdepth 1 -name '.tmp.*' -mmin +240 -delete 2>/dev/null || true
-    
+
     # --- materialize the runner token (env-file -> process env, nothing on argv of
     # --- the submitting pipeline). It is EXPORTED here because enroot does NOT
     # --- auto-propagate the caller environment: the container receives it via
@@ -102,14 +102,14 @@ data:
     . "$ENVFILE"
     : "${RUNNER_TOKEN:?RUNNER_TOKEN not found in ${ENVFILE}}"
     export RUNNER_TOKEN
-    
+
     # --- enroot image cache keyed by DIGEST (never a tag) ------------------------
     # Persistent + cluster-wide: the first import of a digest lands in the NFS HOME
     # cache and every node reuses it (cache-hit test below), immune to wipes.
     DIGEST="${RUNNER_IMAGE##*@}"                     # sha256:72ac...
     IMGKEY="docker-${DIGEST//:/-}"                   # docker-sha256-72ac...
     SQSH="${C}/${IMGKEY}.sqsh"
-    
+
     # Per-node fast path: a node-local flock (300 s budget covers a cold pull)
     # keeps simultaneous jobs on the SAME node from importing twice. Cross-node
     # correctness does NOT rely on the lock: jobs on different nodes may import
@@ -131,7 +131,7 @@ data:
         fi
     fi
     flock -u 9
-    
+
     # --- boot the ephemeral runner inside the image (workdir = RUNDIR) -----------
     # The image ships /home/runner with config.sh + run.sh baked in; copy it into
     # the node-local run dir so state (.runner, _work, _diag) lands on /scratch.
