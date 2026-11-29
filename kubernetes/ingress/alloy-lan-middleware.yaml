@@ -1,0 +1,12 @@
+# LAN-only ; décision humaine 2026-11-29 ; le DNS *.ebruno.fr reste, c'est la route qui filtre.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: alloy-lan-only
+  namespace: alloy
+spec:
+  ipAllowList:
+    sourceRanges:
+      - 10.2.0.0/16
+      - 10.42.0.0/16
+      - 10.43.0.0/16
