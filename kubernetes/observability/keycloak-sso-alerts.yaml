@@ -1,0 +1,48 @@
+# Keycloak SSO client-rejection alerts (log-side sensor).
+#
+# Metric source: loki.process "keycloak_sso" in helm/releases/alloy/values.yaml
+# (matches LOGIN_ERROR lines from the keycloak namespace and extracts the
+# error="..." value) — scraped from the alloy pod's own /metrics via the
+# prometheus.io/* annotations in the same values file, and forwarded to
+# Prometheus by the existing prometheus.scrape "alloy" / remote_write path.
+#
+# This failure class (invalid_redirect_uri and friends) is invisible to the
+# metrics-side sensors: neither Traefik RED nor blackbox probes see it, the
+# request being rejected in-band by Keycloak itself. The log line is the only
+# signal, hence this log-side sensor. The twin below guards against the sensor
+# itself dying silently (the anti-pattern that left 6 alert rules dead for
+# 2 months).
+apiVersion: v1
+kind: List
+items:
+- apiVersion: monitoring.coreos.com/v1
+  kind: PrometheusRule
+  metadata:
+    name: keycloak-sso
+    namespace: kube-prometheus
+    labels:
+      prometheus: kube-prometheus
+      release: kube-prometheus
+      role: alert-rules
+  spec:
+    groups:
+      - name: platform/keycloak-sso
+        rules:
+          - alert: KeycloakSSOClientErrors
+            expr: increase(keycloak_login_errors_total[15m]) >= 3
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "SSO login rejected (invalid_redirect_uri class) — check client proxy redirectUris / oauth2-proxy whitelist"
+              description: "Keycloak rejected {{ $value }} SSO login attempt(s) in the last 15m (error={{ $labels.error }}, instance={{ $labels.instance }}). capteur log-side : ni Traefik RED ni blackbox ne voient cette classe. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: KeycloakSSOClientErrorsAbsent
+            expr: absent_over_time(keycloak_login_errors_total[1h])
+            # for:6h — si le compteur alloy naît à 0 au chargement (à vérifier 24h post-déploiement), réduire à 30m
+            for: 6h
+            labels:
+              severity: warning
+            annotations:
+              summary: "Keycloak SSO login-error sensor metric absent — pipeline may be dead"
+              description: "No samples of keycloak_login_errors_total for 1h + 6h: the loki.process keycloak_sso pipeline, its /metrics scrape, or the remote_write path stopped emitting. Anti-silence twin: the same absence left 6 alert rules dead for 2 months. Check the alloy daemonset (ns alloy) and the kube-prometheus scrape targets. dashboard_url: https://grafana.ebruno.fr"
