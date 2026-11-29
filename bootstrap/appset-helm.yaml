@@ -144,7 +144,7 @@ spec:
         repoURL: https://traefik.github.io/charts
         version: 37.1.1
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/traefik/values.yaml?v=1
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/traefik/values.yaml?v=2
       - app: vpa
         chart: vertical-pod-autoscaler
         namespace: vpa
