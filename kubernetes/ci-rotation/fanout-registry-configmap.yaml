@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fanout-registry
+  namespace: ci-rotation
+  labels:
+    app.kubernetes.io/name: ci-rotation
+    app.kubernetes.io/component: fanout-registry
+data:
+  # Registre de fan-out — DONNÉES NON SENSIBLES uniquement (noms de chemins/clés/secrets).
+  # Les VALEURS ne vivent que dans Vault (source de vérité) et GitHub (cible de poussée).
+  registry.yaml: |
+    version: 1
+    vault:
+      server: http://vault-active.vault.svc.cluster.local:8200
+      mount: secret
+      state_path: secret/rotation/state
+      approle:
+        mount: approle
+        role: ci-rotation
+        secret_ref: ci-rotation/vault-ci-rotation-approle   # keys: role-id, secret-id (hors git)
+    credentials:
+      - id: harbor-gha-robot
+        vault_keys: [ghaCiRobotName, ghaCiRobotSecret]      # path: secret/harbor
+        fanout:
+          - level: org
+            org: ebpro
+            secrets: [HARBOR_USERNAME, HARBOR_ROBOT_SECRET]  # visibility=all (hérité par les privés selon plan)
+          - level: repo
+            repo: ebpro/starter-quarkus-microservices
+            secrets: [HARBOR_USERNAME, HARBOR_ROBOT_SECRET]  # override repo-level
+        gopass_transient: [harbor/gha-ci-username, harbor/gha-ci-robot-secret]
+      - id: reposilite-ci-reader
+        vault_keys: [ci_reader]                              # path: secret/reposilite
+        fanout:
+          - level: repo
+            repo: ebpro/starter-quarkus-microservices
+            secrets: [REPOSILITE_CI_READER, REPOSILITE_CI_READER_SECRET]
+          - level: repo
+            repo: ebpro/quarkus-ms-platform
+            secrets: [REPOSILITE_CI_READER, REPOSILITE_CI_READER_SECRET]
+        gopass_transient: []
+      - id: reposilite-ci-deployer
+        vault_keys: [ci_deployer]                            # path: secret/reposilite
+        fanout:
+          - level: repo
+            repo: ebpro/quarkus-ms-platform
+            secrets: [REPOSILITE_CI_DEPLOYER, REPOSILITE_CI_DEPLOYER_SECRET]
+        gopass_transient: []
+    excluded_from_rotation:
+      - id: reposilite-management-root
+        vault_keys: [token]          # path: secret/reposilite — accès management racine, hors cycle (PR-1 anti-goal)
