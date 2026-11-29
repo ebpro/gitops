@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Register QEMU binfmt (yamllint image is amd64-only)
         run: docker run --privileged --rm tonistiigi/binfmt --install amd64
       - name: Run yamllint
@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Run kubeconform
         run: |
           # --kubernetes-version 1.36.4 == cluster K3s v1.36.4+k3s1.
@@ -85,7 +85,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Run helm lint
         run: |
           # Only directories carrying a Chart.yaml are linted (currently
@@ -115,7 +115,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Run gitleaks
         run: |
           # --no-git is INTENTIONAL (documented per contract): scan the
