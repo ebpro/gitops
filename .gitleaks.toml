@@ -17,3 +17,19 @@ id = "ci-gate-fp-2"
 description = "Synapse homeserver ConfigMap placeholder line (secrets moved to Vault in 1ff7bef)"
 paths = [ '''kubernetes/matrix/synapse/synapse-homeserver-config.yaml''' ]
 regexes = [ '''password: SYNAPSE_DB_PASSWORD_PLACEHOLDER''' ]
+
+# Marqueurs de rotation du realm export (scrub 2026-11-30, batch de rotation planifié) :
+# PENDING-ROTATION = à rotater via Vault (secret/data/oidc/<client>) + admin API Keycloak.
+# Le live realm n'a JAMAIS relu ces valeurs : import = IGNORE_EXISTING + le reconciler
+# `push_client_secret` skippe les clients existants (bootstrap/keycloak-reconciler/configmap.yaml L270-273).
+# Source de vérité = realm live + Vault. Preuve regex (match RE2 vérifié le 2026-11-30) :
+# - la regex générique couvre les 12 marqueurs 2026-11-30 (11 client secrets + clientSecret
+#   IdP gitea) ET le vieux marqueur harbor L1107 (`ROTATED-2026-08-19-source-of-truth-...`)
+#   → pas de littéral harbor ;
+# - le vieux marqueur backstage L930 (sans segment date) ne matche PAS la regex générique
+#   → littéral strictement nécessaire.
+[[allowlists]]
+id = "ci-gate-fp-3"
+description = "Realm-export rotation markers (PENDING-ROTATION = rotate via Vault + admin API, batch planned; live realm never re-read these values — IGNORE_EXISTING import + reconciler skip; source of truth = live realm + Vault secret/data/oidc/<client>)"
+paths = [ '''kubernetes/keycloak-realm/platform-realm-configmap.yaml''' ]
+regexes = [ '''ROTATED-[0-9A-Za-z-]+-source-of-truth-[0-9A-Za-z_-]+''', '''ROTATED-source-of-truth-Vault-secret-keycloak-clientSecretBackstage-live-realm-wins''' ]
