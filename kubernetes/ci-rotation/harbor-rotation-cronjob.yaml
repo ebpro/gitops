@@ -1,0 +1,89 @@
+# PR-4 (DRAFT): bleu/vert Harbor robot — MERVEILLE D'ARGENT, non merge-ready par conception:
+# suspend: true + conditions de merge humaines listees dans la PR. Ne jamais activer sans
+# la validation sandbox (assertions listees au corps de PR).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ci-rotation-harbor
+  namespace: ci-rotation
+  labels:
+    app.kubernetes.io/name: ci-rotation
+    app.kubernetes.io/component: harbor-rotation
+spec:
+  schedule: "17 5 * * 1"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: ci-rotation
+            app.kubernetes.io/component: harbor-rotation
+        spec:
+          serviceAccountName: ci-rotation
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+          containers:
+            - name: rotate
+              # docker.io only (Harbor must never be on its own rotation path)
+              image: docker.io/library/python:3.12-alpine
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-u", "/opt/script/rotate_harbor.py"]
+              env:
+                - name: VAULT_ADDR
+                  value: "http://vault-active.vault.svc.cluster.local:8200"
+                - name: HARBOR_URL
+                  value: "http://harbor.harbor.svc.cluster.local"
+                - name: ROBOT_PREFIX
+                  value: "ci"
+                - name: ROBOT_DURATION_DAYS
+                  value: "90"
+                - name: REVOKE_OLD
+                  value: "false"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests: {cpu: 20m, memory: 32Mi}
+                limits: {cpu: 100m, memory: 96Mi}
+              volumeMounts:
+                - name: script
+                  mountPath: /opt/script
+                  readOnly: true
+                - name: approle
+                  mountPath: /var/run/secrets/vault-approle
+                  readOnly: true
+                - name: registry
+                  mountPath: /etc/fanout-registry
+                  readOnly: true
+          volumes:
+            - name: script
+              configMap:
+                name: ci-rotation-harbor-script
+                defaultMode: 0444
+            - name: approle
+              secret:
+                secretName: vault-ci-rotation-approle
+                defaultMode: 0400
+                items:
+                  - key: role-id
+                    path: role-id
+                  - key: secret-id
+                    path: secret-id
+            - name: registry
+              configMap:
+                name: fanout-registry
+                defaultMode: 0444
