@@ -1341,6 +1341,29 @@ data:
           ]
         },
         {
+          "clientId": "open-webui",
+          "enabled": true,
+          "publicClient": false,
+          "standardFlowEnabled": true,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "redirectUris": [
+            "https://openwebui.ebruno.fr/oauth/oidc/callback"
+          ],
+          "webOrigins": [
+            "https://openwebui.ebruno.fr"
+          ],
+          "frontchannelLogout": true,
+          "defaultClientScopes": [
+            "web-origins",
+            "acr",
+            "roles",
+            "profile",
+            "groups",
+            "email"
+          ]
+        },
+        {
           "clientId": "plane",
           "surrogateAuthRequired": false,
           "enabled": true,
