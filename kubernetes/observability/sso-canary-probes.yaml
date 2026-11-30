@@ -1,0 +1,581 @@
+# SSO redirect_uri drift canary — Probes prometheus-operator (CRD monitoring.coreos.com/v1).
+#
+# Cible mesurée (oracle 2026-11-30) : GET sur l'endpoint authorize de Keycloak
+#   https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth
+#     ?client_id=<ID>&redirect_uri=<ENC>&response_type=code&scope=openid&state=canary
+# → 200 = paire client/redirect saine ; 400 + 'Invalid parameter: redirect_uri'
+#   = dérive de la config (symptôme opencode 12-jours de 2026-11) ;
+#   400 + 'Client not found.' = client supprimé. JAMAIS sso.ebruno.fr (non routé).
+#
+# Source de vérité des paires client_id → redirect_uris : spec.json de
+# bootstrap/keycloak-reconciler/configmap.yaml (appliquée toutes les 15 min par
+# le cron reconciler, PUT complet — redirectUris inclus). microcks-ci (redirect
+# vide) et les clients built-in Keycloak : exclus. Aucun client_secret dans les URLs.
+#
+# URIs wildcard (`https://<hôte>/*`) : Keycloak valide le PATTERN, pas un chemin
+# précis → une sonde par client avec un chemin concret sous le hôte
+# (/sso-canary-probe). On teste l'existence du pattern, pas un callback réel.
+#
+# Labels : `release: kube-prometheus` est requis (probeSelector du Prometheus du
+# stack — double-preuve chart source + live, oracle 2026-11-30).
+# NB CRD : le champ des cibles statiques est `staticConfig` (schéma officiel du
+# CRD livré par kube-prometheus-stack 80.6.0 / prometheus-operator v0.87.1) ;
+# `targets.static` n'existe pas et serait silencieusement élidé par l'API server.
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-argocd
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: argocd
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://argocd.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=argocd&redirect_uri=https%3A%2F%2Fargocd.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-backstage
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: backstage
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://backstage.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=backstage&redirect_uri=https%3A%2F%2Fbackstage.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-gitea
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: gitea
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://gitea.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=gitea&redirect_uri=https%3A%2F%2Fgitea.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-grafana
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: grafana
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://grafana.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=grafana&redirect_uri=https%3A%2F%2Fgrafana.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-harbor
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: harbor
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://harbor.ebruno.fr/c/oidc/callback
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=harbor&redirect_uri=https%3A%2F%2Fharbor.ebruno.fr%2Fc%2Foidc%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-microcks
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: microcks
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://microcks.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=microcks&redirect_uri=https%3A%2F%2Fmicrocks.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-microcks-app
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: microcks-app
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://microcks.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=microcks-app&redirect_uri=https%3A%2F%2Fmicrocks.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-microcks-app-js
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: microcks-app-js
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://microcks.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=microcks-app-js&redirect_uri=https%3A%2F%2Fmicrocks.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-open-webui
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: open-webui
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://openwebui.ebruno.fr/oauth/oidc/callback
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=open-webui&redirect_uri=https%3A%2F%2Fopenwebui.ebruno.fr%2Foauth%2Foidc%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-plane
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: plane
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://plane.ebruno.fr/* — sonde à chemin concret (voir en-tête).
+      # Le pattern frère http://plane.ebruno.fr/* n'a pas de sonde propre
+      # (convention « une sonde wildcard par client », contrat 2026-11-30).
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=plane&redirect_uri=https%3A%2F%2Fplane.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-plane-oauth2-callback
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: plane
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://plane.ebruno.fr/oauth2/callback
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=plane&redirect_uri=https%3A%2F%2Fplane.ebruno.fr%2Foauth2%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-plane-auth-oidc-callback
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: plane
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://plane.ebruno.fr/auth/oidc/callback
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=plane&redirect_uri=https%3A%2F%2Fplane.ebruno.fr%2Fauth%2Foidc%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-plane-api-auth-callback-oidc
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: plane
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://plane.ebruno.fr/api/auth/callback/oidc
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=plane&redirect_uri=https%3A%2F%2Fplane.ebruno.fr%2Fapi%2Fauth%2Fcallback%2Foidc&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-plane-auth-complete-oidc
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: plane
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://plane.ebruno.fr/auth/complete/oidc/ (slash final inclus)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=plane&redirect_uri=https%3A%2F%2Fplane.ebruno.fr%2Fauth%2Fcomplete%2Foidc%2F&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-proxy-oauth2proxy
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: proxy
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://oauth2proxy.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=proxy&redirect_uri=https%3A%2F%2Foauth2proxy.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-proxy-sonarqube
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: proxy
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://sonarqube.ebruno.fr/oauth2/callback
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=proxy&redirect_uri=https%3A%2F%2Fsonarqube.ebruno.fr%2Foauth2%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-proxy-nexus
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: proxy
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://nexus.ebruno.fr/oauth2/callback
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=proxy&redirect_uri=https%3A%2F%2Fnexus.ebruno.fr%2Foauth2%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-proxy-pactbroker
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: proxy
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://pactbroker.ebruno.fr/oauth2/callback
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=proxy&redirect_uri=https%3A%2F%2Fpactbroker.ebruno.fr%2Foauth2%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-proxy-plane
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: proxy
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://plane.ebruno.fr/oauth2/callback (doublon assumé avec
+      # le client plane : deux clients déclarent ce callback, chacun sa sonde)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=proxy&redirect_uri=https%3A%2F%2Fplane.ebruno.fr%2Foauth2%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-proxy-opencode
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: proxy
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://opencode.ebruno.fr/oauth2/callback — la dérive
+      # historique (≥12 jours d'invalid_redirect_uri, réparé 2026-11-29)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=proxy&redirect_uri=https%3A%2F%2Fopencode.ebruno.fr%2Foauth2%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-synapse
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: synapse
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # wildcard https://matrix.ebruno.fr/* — sonde à chemin concret (voir en-tête)
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=synapse&redirect_uri=https%3A%2F%2Fmatrix.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-vault
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: vault
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://vault.ebruno.fr/oidc/callback
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=vault&redirect_uri=https%3A%2F%2Fvault.ebruno.fr%2Foidc%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-woodpecker
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: woodpecker
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # URI littérale https://woodpecker.ebruno.fr/login/oidc
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=woodpecker&redirect_uri=https%3A%2F%2Fwoodpecker.ebruno.fr%2Flogin%2Foidc&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: sso-canary-inverse
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: inverse
+    sso_client: proxy
+spec:
+  jobName: sso-canary
+  module: sso-login-reject
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      # Watchdog inverse : la 400 est le résultat ATTENDU (sain). Si Keycloak se
+      # met à accepter ce redirect_uri inconnu (200) ou si l'endpoint authorize
+      # meurt (5xx/timeout) → plus de 400 → probe_success=0 → SSOCanaryWatchdogBlind.
+      - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=proxy&redirect_uri=https%3A%2F%2Fcanari-invalide.ebruno.fr%2Fcallback&response_type=code&scope=openid&state=canary"

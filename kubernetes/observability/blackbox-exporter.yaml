@@ -1,0 +1,111 @@
+# SSO redirect_uri drift canary — blackbox-exporter, manifests bruts (zéro helm).
+#
+# Contexte : kube-prometheus-stack 80.6.0 n'embarque AUCUN sous-chart blackbox
+# (les CRDs sont le seul sous-chart `crds`) → le prober est déployé ici en
+# manifests standard, appliqués par l'App ArgoCD `observability` (AppSet
+# kubernetes-manifests, bootstrap/appset-manifests.yaml:29, path par basename).
+#
+# Les Probes (sso-canary-probes.yaml) ciblent ce Service via
+# spec.prober.url = blackbox.kube-prometheus:9115 — le nom `blackbox` est requis.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blackbox-config
+  namespace: kube-prometheus
+  labels:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+data:
+  blackbox.yaml: |
+    modules:
+      # Sain : Keycloak rend 200 (page de login) pour une paire client/redirect valide.
+      sso-login:
+        prober: http
+        timeout: 10s
+        http:
+          valid_status_codes: [200]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+      # Watchdog inverse : Keycloak DOIT rejeter (400) un redirect_uri inconnu.
+      sso-login-reject:
+        prober: http
+        timeout: 10s
+        http:
+          valid_status_codes: [400]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: blackbox-exporter
+  namespace: kube-prometheus
+  labels:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus-blackbox-exporter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prometheus-blackbox-exporter
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+        - name: blackbox-exporter
+          image: quay.io/prometheus/blackbox-exporter:v0.29.1
+          args:
+            - --config.file=/etc/blackbox/blackbox.yaml
+          ports:
+            - name: http
+              containerPort: 9115
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9115
+          readinessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9115
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/blackbox
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: blackbox-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  # Nom imposé : Probe.spec.prober.url référence blackbox.kube-prometheus:9115
+  name: blackbox
+  namespace: kube-prometheus
+  labels:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+  ports:
+    - name: http
+      port: 9115
+      targetPort: http

@@ -1,0 +1,55 @@
+# SSO redirect_uri drift canary — règles d'alerte PrometheusRule.
+#
+# Série de métriques : probe_success {job="sso-canary"} produite par le
+# blackbox-exporter de blackbox-exporter.yaml via les Probe de
+# sso-canary-probes.yaml (une cible = une paire client/redirect du reconciler).
+#
+# Routage : severity=critical → receiver matrix-critical
+# (helm/releases/kube-prometheus/values.yaml:49-54), group_wait 10s.
+# Convention de labels/format dupliquée de keycloak-sso-alerts.yaml:15-29.
+#
+# Complémentarité (et non doublon) avec le capteur log-side keycloak-sso :
+# celui-ci ne voit que les rejets subis par de VRAIS utilisateurs ; le canari
+# ici est actif et proactif — il détecte la dérive avant le premier humain.
+apiVersion: v1
+kind: List
+items:
+- apiVersion: monitoring.coreos.com/v1
+  kind: PrometheusRule
+  metadata:
+    name: sso-canary
+    namespace: kube-prometheus
+    labels:
+      prometheus: kube-prometheus
+      release: kube-prometheus
+      role: alert-rules
+  spec:
+    groups:
+      - name: platform/sso-canary
+        rules:
+          - alert: SSOCanaryRedirectDrift
+            expr: probe_success{job="sso-canary",sso_canary="client"} == 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Dérive redirect_uri SSO détectée sur le client {{ $labels.sso_client }}"
+              description: "L'endpoint authorize de Keycloak ne renvoie plus 200 pour la sonde du client {{ $labels.sso_client }} (target={{ $labels.instance }}). 400 + 'Invalid parameter: redirect_uri' = dérive des redirectUris (comparer bootstrap/keycloak-reconciler/configmap.yaml et la config de l'app) ; 400 + 'Client not found.' = client supprimé. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: SSOCanaryWatchdogBlind
+            expr: probe_success{sso_canary="inverse"} == 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Watchdog canari SSO aveugle — Keycloak n'oppose plus le rejet attendu"
+              description: "La sonde inverse (client {{ $labels.sso_client }}, target={{ $labels.instance }}) ne reçoit plus le 400 attendu : soit Keycloak accepte un redirect_uri inconnu (brèche de contrôle d'accès OAuth), soit l'endpoint authorize est injoignable (5xx/timeout) — dans les deux cas le canari client est aveugle. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: SSOCanaryExporterSilent
+            expr: absent(probe_success{job="sso-canary"})
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Canari SSO silencieux — plus aucune sonde scrapée"
+              description: "aucune série probe_success pour le job {{ $labels.job }} pendant 15m+15m : blackbox-exporter (Service blackbox.kube-prometheus:9115) mort, Probe non appliqués, ou probeSelector du Prometheus non satisfait (label release=kube-prometheus manquant). Anti-silence : même classe de panne que les 6 règles mortes de keycloak-sso. dashboard_url: https://grafana.ebruno.fr"
