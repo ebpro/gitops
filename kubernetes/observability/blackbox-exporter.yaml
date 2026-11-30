@@ -21,7 +21,7 @@ data:
       # Sain : Keycloak rend 200 (page de login) pour une paire client/redirect valide.
       sso-login:
         prober: http
-        timeout: 10s
+        timeout: 8s
         http:
           valid_status_codes: [200]
           follow_redirects: false
@@ -29,7 +29,7 @@ data:
       # Watchdog inverse : Keycloak DOIT rejeter (400) un redirect_uri inconnu.
       sso-login-reject:
         prober: http
-        timeout: 10s
+        timeout: 8s
         http:
           valid_status_codes: [400]
           follow_redirects: false

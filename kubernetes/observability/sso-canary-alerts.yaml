@@ -37,7 +37,7 @@ items:
               description: "L'endpoint authorize de Keycloak ne renvoie plus 200 pour la sonde du client {{ $labels.sso_client }} (target={{ $labels.instance }}). 400 + 'Invalid parameter: redirect_uri' = dérive des redirectUris (comparer bootstrap/keycloak-reconciler/configmap.yaml et la config de l'app) ; 400 + 'Client not found.' = client supprimé. dashboard_url: https://grafana.ebruno.fr"
 
           - alert: SSOCanaryWatchdogBlind
-            expr: probe_success{sso_canary="inverse"} == 0
+            expr: probe_success{job="sso-canary",sso_canary="inverse"} == 0
             for: 5m
             labels:
               severity: critical
@@ -53,3 +53,12 @@ items:
             annotations:
               summary: "Canari SSO silencieux — plus aucune sonde scrapée"
               description: "aucune série probe_success pour le job {{ $labels.job }} pendant 15m+15m : blackbox-exporter (Service blackbox.kube-prometheus:9115) mort, Probe non appliqués, ou probeSelector du Prometheus non satisfait (label release=kube-prometheus manquant). Anti-silence : même classe de panne que les 6 règles mortes de keycloak-sso. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: SSOCanaryInverseMissing
+            expr: absent(probe_success{job="sso-canary",sso_canary="inverse"})
+            for: 15m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Sonde inverse du canari SSO absente — le contrôle de rejet a disparu de la vue"
+              description: "plus aucune série probe_success pour le job {{ $labels.job }} avec sso_canary={{ $labels.sso_canary }} pendant 15m+15m : la sonde inverse (redirect_uri non enregistré) n'est plus scrapée du tout. Série absente ≠ sonde en échec : SSOCanaryWatchdogBlind ne peut plus rien dire, le contrôle « Keycloak rejette un redirect non enregistré » a disparu de la vue — la sonde inverse peut disparaître (label, sélecteur, renommage) même quand les sondes client restent vertes et font taire SSOCanaryExporterSilent. dashboard_url: https://grafana.ebruno.fr"
