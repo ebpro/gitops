@@ -33,6 +33,10 @@ spec:
             runAsNonRoot: true
             runAsUser: 1000
             runAsGroup: 1000
+            # fsGroup makes the 0400 secret mount group-readable for uid 1000
+            # (kubelet chgrp tmpfs volume to this GID); fixes PermissionError
+            # seen on the first manual job run 2026-11-30.
+            fsGroup: 1000
           containers:
             - name: rotate
               # docker.io only (Harbor must never be on the rotation path)
