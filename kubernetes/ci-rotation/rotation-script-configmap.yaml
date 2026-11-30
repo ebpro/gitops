@@ -36,8 +36,8 @@ data:
     VAULT = os.getenv("VAULT_ADDR", "http://vault-active.vault.svc.cluster.local:8200")
     REPOS = os.getenv("REPOSILITE_URL", "http://reposilite.reposilite.svc.cluster.local:8080")
     # Full KV v2 data path (NOT the logical secret/... path): the read/write helpers
-# prefix only /v1/. First manual run 2026-11-30 got 403 via a double prefix bug.
-STATE = os.getenv("VAULT_STATE_PATH", "secret/data/rotation/state")
+    # prefix only /v1/. First manual run 2026-11-30 got 403 via a double prefix bug.
+    STATE = os.getenv("VAULT_STATE_PATH", "secret/data/rotation/state")
     TOKENS = [t.strip() for t in os.getenv("REPOSILITE_TOKENS", "ci-reader,ci-deployer,root").split(",") if t.strip()]
     THRESHOLD_DAYS = int(os.getenv("EXPIRY_THRESHOLD_DAYS", "7"))
     EXTEND_DAYS = int(os.getenv("EXPIRY_EXTEND_DAYS", "90"))
