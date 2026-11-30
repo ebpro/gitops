@@ -228,13 +228,11 @@ spec:
           env:
             - name: MATRIX_USER_ID
               value: "@alertmanager:matrix.ebruno.fr"
-            # PLACEHOLDER — not yet a real room. After the critical room is
-            # created via the bot (POST /_matrix/client/v3/create_room) and
-            # the bot has been JOINed to it, a mini-commit replaces this
-            # placeholder with the real room ID. Until then, critical
-            # deliveries to this webhook will fail (logged, non-fatal).
+            # Private room owned by the @alertmanager bot (created 2026-08-12,
+            # join DB-verified 2026-11-30). Swapping to a named "Alertes
+            # CRITICAL" room = one-value change, best done inside a macaroon window.
             - name: MATRIX_ROOM_ID
-              value: "REPLACE-AFTER-ROOM-CREATION"
+              value: "!rlsjPvRAidzwGpxveG:matrix.ebruno.fr"
             - name: MATRIX_SERVER
               value: "http://synapse.synapse.svc.cluster.local:8008"
             - name: matrix-access-token
