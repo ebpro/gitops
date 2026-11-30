@@ -33,3 +33,16 @@ id = "ci-gate-fp-3"
 description = "Realm-export rotation markers (PENDING-ROTATION = rotate via Vault + admin API, batch planned; live realm never re-read these values — IGNORE_EXISTING import + reconciler skip; source of truth = live realm + Vault secret/data/oidc/<client>)"
 paths = [ '''kubernetes/keycloak-realm/platform-realm-configmap.yaml''' ]
 regexes = [ '''ROTATED-[0-9A-Za-z-]+-source-of-truth-[0-9A-Za-z_-]+''', '''ROTATED-source-of-truth-Vault-secret-keycloak-clientSecretBackstage-live-realm-wins''' ]
+
+# FP prouvés par exécution le 2026-11-30 (mission G2 ; gate run 46411374836 sur PR #33) :
+[[allowlists]]
+id = "ci-gate-fp-4"
+description = "Upstream default placeholder of microcks chart 1.14.0 — UUID byte-identical to the official tarball microcks-1.14.0.tgz from microcks.io/helm (verified 2026-11-30); vendored file, never a live credential"
+paths = [ '''helm/vendor/microcks/values.yaml''' ]
+regexes = [ '''serviceAccountCredentials: ab54d329-e435-41ae-a900-ec6b3fe15c54''' ]
+
+[[allowlists]]
+id = "ci-gate-fp-5"
+description = "ExternalSecret remoteRef.key = Vault path pointer (secret/data/oidc/..., not a secret value); cross-checked against live Vault list secret/metadata/oidc (entry exists); sibling remoteRef lines in the same file prove the identical shape"
+paths = [ '''kubernetes/postgresql/keycloak-external-secret.yaml''' ]
+regexes = [ '''key: oidc/sonarqube''' ]
