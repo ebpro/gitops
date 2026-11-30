@@ -108,36 +108,6 @@ alloy:
           }
         }
 
-        forward_to = [loki.process.keycloak_sso.receiver]
-      }
-
-      // Log-side sensor for the Keycloak SSO client-rejection class
-      // (invalid_redirect_uri): invisible to Traefik RED / blackbox probes.
-      // The nested stages run only on matching lines; every other line passes
-      // through unchanged (flow to loki.write stays byte-identical).
-      loki.process "keycloak_sso" {
-        stage.match {
-          selector = "{namespace=\"keycloak\"} |~ \"LOGIN_ERROR\""
-
-          stage.regex {
-            expression = "error=\"(?P<error>[a-z_]+)\""
-          }
-
-          stage.metrics {
-            metrics = [
-              {
-                name   = "keycloak_login_errors_total"
-                type   = "counter"
-                config = {
-                  labels = {
-                    error = "{{.error}}",
-                  },
-                },
-              },
-            ]
-          }
-        }
-
         forward_to = [loki.write.default.receiver]
       }
 
@@ -220,9 +190,7 @@ controller:
     restartedAt: "2026-08-16T11:35:00Z"
     # Expose the alloy server's own /metrics (default listenAddr 0.0.0.0,
     # listenPort 12345) to the existing prometheus.scrape "alloy" component
-    # in the Alloy config, so the keycloak_login_errors_total counter emitted
-    # by loki.process "keycloak_sso" reaches Prometheus via the existing
-    # prometheus.remote_write path.
+    # in the Alloy config.
     prometheus.io/scrape: "true"
     prometheus.io/port: "12345"
     prometheus.io/path: "/metrics"
