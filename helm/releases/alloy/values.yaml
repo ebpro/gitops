@@ -111,13 +111,13 @@ alloy:
         forward_to = [loki.process.keycloak_sso.receiver]
       }
 
-      # Log-side sensor for the Keycloak SSO client-rejection class
-      # (invalid_redirect_uri): invisible to Traefik RED / blackbox probes.
-      # The nested stages run only on matching lines; every other line passes
-      # through unchanged (flow to loki.write stays byte-identical).
+      // Log-side sensor for the Keycloak SSO client-rejection class
+      // (invalid_redirect_uri): invisible to Traefik RED / blackbox probes.
+      // The nested stages run only on matching lines; every other line passes
+      // through unchanged (flow to loki.write stays byte-identical).
       loki.process "keycloak_sso" {
         stage.match {
-          selector = '{namespace="keycloak"} |~ "LOGIN_ERROR"'
+          selector = "{namespace=\"keycloak\"} |~ \"LOGIN_ERROR\""
 
           stage.regex {
             expression = "error=\"(?P<error>[a-z_]+)\""

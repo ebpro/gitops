@@ -124,11 +124,29 @@ jobs:
           # is in transition to private). A full history scan would pin
           # this gate red forever; --no-git still gates every NEW line of
           # content on every push/PR, which is the risk this gate covers.
-          # --redact: never print a potential secret value in the log.
-          # --report-format csv --report-path /dev/stdout : rend Rule/File/Line visibles au triage.
-          # --redact masque la valeur du secret AUSSI dans le rapport (comportement v8 documenté) — seules les positions sortent dans le log.
+          # --redact: never print a potential secret value in the log — it
+          # also masks the Secret column in the report (documented v8).
+          # Report goes to a workspace file, then cat + rm — NOT /dev/stdout:
+          # the --redact + /dev/stdout combo mutes the whole CSV in gitleaks
+          # v8 (stderr says "leaks found: N", stdout stays empty — documented
+          # pitfall, runs #2 and #8). File+cat keeps RuleID/Description/lines/
+          # file visible for triage. The file lives only in the ephemeral
+          # runner workspace and is rm'ed before the step ends — no
+          # .gitignore entry needed (even a stale copy is harmless: its
+          # Secret column is masked, so a re-scan cannot re-leak).
+          rc=0
           docker run --rm \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -w "$GITHUB_WORKSPACE" \
             zricethezav/gitleaks:v8.30.1 \
-            detect --source "$GITHUB_WORKSPACE" --no-git --redact --exit-code 1 --report-format csv --report-path /dev/stdout
+            detect --source "$GITHUB_WORKSPACE" --no-git --redact --exit-code 1 \
+              --report-format csv --report-path "$GITHUB_WORKSPACE/gitleaks-report.csv" || rc=$?
+          echo "gitleaks exit=$rc"
+          if [ -f "$GITHUB_WORKSPACE/gitleaks-report.csv" ]; then
+            echo "=== gitleaks report (redacted: RuleID,Description,lines,file — Secret column masked by --redact) ==="
+            cat "$GITHUB_WORKSPACE/gitleaks-report.csv"
+            rm -f "$GITHUB_WORKSPACE/gitleaks-report.csv"
+          else
+            echo "no report file produced"
+          fi
+          exit $rc
