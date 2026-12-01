@@ -52,7 +52,7 @@ items:
               severity: warning
             annotations:
               summary: "Canari SSO silencieux — plus aucune sonde scrapée"
-              description: "aucune série probe_success pour le job {{ $labels.job }} pendant 15m+15m : blackbox-exporter (Service blackbox.kube-prometheus:9115) mort, Probe non appliqués, ou probeSelector du Prometheus non satisfait (label release=kube-prometheus manquant). Anti-silence : même classe de panne que les 6 règles mortes de keycloak-sso. dashboard_url: https://grafana.ebruno.fr"
+              description: "aucune série probe_success pour le job {{ $labels.job }} pendant 15m+15m : blackbox-exporter (Service blackbox.kube-prometheus:9115) mort, Probe non appliqués, ou probeSelector du Prometheus non satisfait (label release=kube-prometheus manquant). Anti-silence : même classe de panne que les règles mortes de keycloak-sso (désormais retiré, 349d7b7). dashboard_url: https://grafana.ebruno.fr"
 
           - alert: SSOCanaryInverseMissing
             expr: absent(probe_success{job="sso-canary",sso_canary="inverse"})
