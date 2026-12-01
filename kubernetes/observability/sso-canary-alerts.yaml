@@ -6,7 +6,7 @@
 #
 # Routage : severity=critical → receiver matrix-critical
 # (helm/releases/kube-prometheus/values.yaml:49-54), group_wait 10s.
-# Convention de labels/format dupliquée de keycloak-sso-alerts.yaml:15-29.
+# Convention de labels/format : prometheus/release/role=alert-rules (standard kube-prometheus).
 #
 # Complémentarité (et non doublon) avec le capteur log-side keycloak-sso :
 # celui-ci ne voit que les rejets subis par de VRAIS utilisateurs ; le canari
