@@ -44,6 +44,13 @@ alertmanager:
       group_interval: 5m
       repeat_interval: 4h
       routes:
+        - matchers:
+            - alertname = "KubeStatefulSetUpdateNotRolledOut"
+            - namespace = "synapse"
+          receiver: "null"
+          # gate humain délibéré : sts synapse en updateStrategy partition:1 jusqu'à la
+          # fenêtre de rotation macaroon_secret_key (kubernetes/matrix/synapse/synapse-deployment.yaml L12-25).
+          # L'alerte dit vrai mais ne demande rien — silence ciblé, À RETIRER quand partition passera à 0.
         # First-match wins in Alertmanager: critical is routed to its own
         # room BEFORE the combined matrix route below (that route still
         # matches warning only in practice, but is left byte-unchanged).
