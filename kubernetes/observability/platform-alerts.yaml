@@ -246,23 +246,34 @@ items:
           # is renamed in a Grafana Alloy release, so the guard makes that
           # silence audible — a rule that dies silently by rename must be
           # impossible.
+          # 2026-12-01: the previous expr watched a fabricated metric name that
+          # never existed in the TSDB (regex probe on the writes_failed fragment
+          # → 0 series). Repointed at the real counter exposed by the remote-storage
+          # client embedded in Alloy's prometheus.remote_write component:
+          # prometheus_remote_storage_samples_failed_total. Sibling per-payload-type
+          # counters exist (..._exemplars_failed_total, ..._histograms_failed_total,
+          # ..._metadata_failed_total) — do NOT add them into the samples counter;
+          # if they must ever be watched, give them their own rules.
+          # Alloy series carry job="prometheus.scrape.alloy"; the same family also
+          # exists on job=tempo at 0 — the job filter is what keeps these rules off
+          # Tempo by accident.
           - alert: AlloyWriteErrors
-            expr: sum(rate(alloy_remote_write_writes_failed_total[5m])) > 0.01
+            expr: sum by (instance) (increase(prometheus_remote_storage_samples_failed_total{job="prometheus.scrape.alloy"}[10m])) > 0
             for: 5m
             labels:
               severity: warning
             annotations:
-              summary: "Alloy remote write failures"
-              description: "Alloy is failing remote writes (rate {{ $value }}/s)"
+              summary: "Alloy remote_write samples failing to send (instance {{ $labels.instance }})"
+              description: "Instance {{ $labels.instance }}: {{ $value }} remote_write samples failed to send in the last 10m. The counter is active in ~3h cycles (measured 2026-12-01, query_range 12h) — this alert is EXPECTED to fire until the cause is resolved (known cause: duplicated remote_write streams from the two DaemonSet pods; node-locality fix in the next commit)."
 
           - alert: AlloyWriteErrorsMetricAbsent
-            expr: absent_over_time(alloy_remote_write_writes_failed_total[15m])
+            expr: absent_over_time(prometheus_remote_storage_samples_failed_total{job="prometheus.scrape.alloy"}[15m])
             for: 5m
             labels:
               severity: warning
             annotations:
               summary: "Alloy remote write metric absent"
-              description: "alloy_remote_write_writes_failed_total has had no samples for 15m — renamed, disabled, or not scraped: AlloyWriteErrors is then blind"
+              description: "prometheus_remote_storage_samples_failed_total has had no samples for 15m — renamed, disabled, or not scraped: AlloyWriteErrors is then blind"
 
       - name: platform/postgres
         rules:
