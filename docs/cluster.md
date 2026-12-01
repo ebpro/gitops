@@ -167,7 +167,7 @@ Applications run with `automated: { prune: true, selfHeal: true }`.
 ## 5. Application inventory
 
 50 ArgoCD Applications, all Synced/Healthy at audit (2026-09-08). Derived from
-1 root + 21 (`helm-apps` AppSet) + 17 (`kubernetes-manifests` AppSet) + 11 standalone.
+1 root + 21 (`helm-apps` AppSet) + 17 (`kubernetes-manifests` AppSet) + 11 standalone. User-facing guide (URLs, auth, day-2 usage): see [services.md](services.md).
 
 | App | Namespace | Source | Purpose |
 |---|---|---|---|
