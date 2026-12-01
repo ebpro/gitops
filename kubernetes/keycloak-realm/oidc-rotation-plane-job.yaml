@@ -21,7 +21,6 @@ metadata:
     app.kubernetes.io/name: oidc-rotation-plane
     app.kubernetes.io/component: oidc-secret-rotation
 spec:
-  ttlSecondsAfterFinished: 86400
   backoffLimit: 0
   activeDeadlineSeconds: 300
   template:
