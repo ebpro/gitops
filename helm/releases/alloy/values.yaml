@@ -10,6 +10,18 @@ alloy:
         role = "pod"
       }
 
+      // Node-locality: each series gets exactly one writer -> dedupes the double
+      // remote_write (400 out-of-order). Source: official alloy v1.18 docs "Limit to
+      // only Pods on the same node"; chart HOSTNAME = spec.nodeName (measured 2026-12-01).
+      discovery.kubernetes "pods_local" {
+        role  = "pod"
+
+        selectors {
+          role  = "pod"
+          field = "spec.nodeName=" + coalesce(sys.env("HOSTNAME"), constants.hostname)
+        }
+      }
+
       discovery.relabel "logs_pods" {
         targets = discovery.kubernetes.pods.targets
 
@@ -55,7 +67,7 @@ alloy:
       }
 
       discovery.relabel "metrics_pods" {
-        targets = discovery.kubernetes.pods.targets
+        targets = discovery.kubernetes.pods_local.targets
 
         rule {
           source_labels = ["__meta_kubernetes_pod_annotation_prometheus_io_scrape"]
