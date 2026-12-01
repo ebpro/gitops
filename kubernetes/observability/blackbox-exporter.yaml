@@ -8,6 +8,8 @@
 # Les Probes (sso-canary-probes.yaml) ciblent ce Service via
 # spec.prober.url = blackbox.kube-prometheus:9115 — le nom `blackbox` est requis.
 ---
+# NB rollout : sans helm, un edit du blob `modules` ci-dessous NE redémarre PAS le pod
+# (blackbox ne recharge pas son CM à chaud) → bumpers configRevision du pod à chaque changement.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -34,6 +36,85 @@ data:
           valid_status_codes: [400]
           follow_redirects: false
           preferred_ip_protocol: ip4
+      # ── Lot B edge-canaries (oracle mesuré 2026-12-01) ──────────────────────
+      # fwd-auth : la racine d'une app protégée par oauth2-proxy DOIT répondre
+      # 302 dont la Location pointe sur l'authorize Keycloak avec le redirect_uri
+      # de l'app. Encodage exact du paramètre non tranché → regex tolérante
+      # (les deux formes %3A%2F%2F et :// sont acceptées).
+      fwd-sonarqube:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [302]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+          fail_if_header_not_matches:
+            - header: Location
+              allow_missing: false
+              regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)sonarqube\.ebruno\.fr'
+      fwd-nexus:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [302]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+          fail_if_header_not_matches:
+            - header: Location
+              allow_missing: false
+              regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)nexus\.ebruno\.fr'
+      fwd-pactbroker:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [302]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+          fail_if_header_not_matches:
+            - header: Location
+              allow_missing: false
+              regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)pactbroker\.ebruno\.fr'
+      fwd-opencode:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [302]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+          fail_if_header_not_matches:
+            - header: Location
+              allow_missing: false
+              regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)opencode\.ebruno\.fr'
+      # oauth2-proxy lui-même : /oauth2/auth sans session = 401 (mesuré 2026-12-01).
+      oauth2-authz:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [401]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+      # DNS : la CIBLE de la sonde est le SERVEUR (kube-dns) ; le nom cherché est
+      # porté par Probe.spec.dns.qname. Sain = NOERROR et au moins un RR A en réponse.
+      dns-resolve:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes: [NOERROR]
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      # TCP brut vers le relais matrix du domicile (tiers — pas de HTTP à sonder ici).
+      tcp-famillebruno:
+        prober: tcp
+        timeout: 5s
+        tcp:
+          tls: false
+          preferred_ip_protocol: ip4
+          ip_protocol_fallback: false
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -51,6 +132,9 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: prometheus-blackbox-exporter
+      # Édit du blob modules sans helm ⇒ reload manuel : bumpers cette valeur à 3, 4…
+      annotations:
+        configRevision: "2"
     spec:
       securityContext:
         runAsNonRoot: true

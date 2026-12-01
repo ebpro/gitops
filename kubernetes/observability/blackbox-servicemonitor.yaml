@@ -1,0 +1,27 @@
+# Lot B — scrape des métriques INTERNES du blackbox-exporter.
+#
+# Sans ceci, les sondes existent mais l'exporter lui-même est un angle mort :
+# blackbox_exporter_exporter_fails_total (erreurs internes de probe),
+# probe_* déjà scrapés via les Probe ne disent rien de la santé du process.
+#
+# Sélecteur : labels cosmétiques alignés sur le serviceMonitorSelector par
+# défaut du stack (app.kubernetes.io/instance: kube-prometheus) ;
+# spec.selector.matchLabels = les labels RÉELS du Service `blackbox`
+# (blackbox-exporter.yaml — seul label porté : app.kubernetes.io/name).
+# Le port du Service est déjà nommé `http` → endpoints.port référencé par nom.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: blackbox-exporter
+  namespace: kube-prometheus
+  labels:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+    app.kubernetes.io/instance: kube-prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus-blackbox-exporter
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 60s

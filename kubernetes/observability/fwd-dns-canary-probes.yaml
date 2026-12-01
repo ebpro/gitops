@@ -1,0 +1,371 @@
+# Lot B edge-canaries — Probes prometheus-operator (CRD monitoring.coreos.com/v1).
+#
+# Trois classes, oracle mesuré 2026-12-01 :
+#  * fwd (5 sondes) : les 4 apps derrière oauth2-proxy (sonarqube/nexus/pactbroker/
+#    opencode, racines) répondent 302 avec Location → authorize Keycloak portant
+#    leur propre redirect_uri ; oauth2-proxy lui-même répond 401 sur /oauth2/auth
+#    sans session. Le 302/401 attendu EST le preuve que le fwd-auth est en place :
+#    un 200 = protection retirée, un 4xx/5xx d'ingress = edge cassé.
+#    Grafana/microcks ne sont PAS en fwd-auth → exclus (sonde inutile).
+#  * dns (6 sondes) : keycloak / matrix / gitea / harbor / oauth2proxy /
+#    microcks-grpc .ebruno.fr doivent résoudre (→ 10.2.248.31). Les deux derniers
+#    viennent d'être publiés par l'opérateur → leur disparition = panne.
+#    microcks-grpc.ebruno.fr en HTTP = 502 NORMAL (backend h2c) → on ne sonde que
+#    son DNS, jamais son HTTP.
+#  * tcp (1 sonde) : matrix.famillebruno.net:8443, relais du domicile (tiers).
+#
+# Cible dns : la CIBLE de la sonde est le SERVEUR (kube-dns) ; le nom cherché va
+# dans spec.dns.qname (le nom du champ est `qtype` d'après la doc de l'operator).
+#
+# Labels : `release: kube-prometheus` est requis (probeSelector du Prometheus du
+# stack — double-preuve chart source + live, oracle 2026-11-30). Classification :
+# edge_canary=fwd|dns|tcp + edge_target=<nom-court>, épinglés AUX SÉRIES via
+# `staticConfig.labels` (l'objet `staticConfig` et non `targets.static` : patron
+# prouvé dbac976 — les variantes non-objet sont silencieusement élidées).
+#
+# jobName=edge-canary → séries probe_success{job="edge-canary"} ; les règles
+# (fwd-dns-canary-alerts.yaml) sélectionnent par edge_canary.
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-fwd-sonarqube
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: fwd
+    edge_target: sonarqube
+spec:
+  jobName: edge-canary
+  module: fwd-sonarqube
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: fwd
+        edge_target: sonarqube
+      static:
+        - "https://sonarqube.ebruno.fr/"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-fwd-nexus
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: fwd
+    edge_target: nexus
+spec:
+  jobName: edge-canary
+  module: fwd-nexus
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: fwd
+        edge_target: nexus
+      static:
+        - "https://nexus.ebruno.fr/"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-fwd-pactbroker
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: fwd
+    edge_target: pactbroker
+spec:
+  jobName: edge-canary
+  module: fwd-pactbroker
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: fwd
+        edge_target: pactbroker
+      static:
+        - "https://pactbroker.ebruno.fr/"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-fwd-opencode
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: fwd
+    edge_target: opencode
+spec:
+  jobName: edge-canary
+  module: fwd-opencode
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: fwd
+        edge_target: opencode
+      static:
+        - "https://opencode.ebruno.fr/"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-fwd-oauth2proxy
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: fwd
+    edge_target: oauth2proxy
+spec:
+  jobName: edge-canary
+  module: oauth2-authz
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: fwd
+        edge_target: oauth2proxy
+      static:
+        # AuthOnly sans session → 401 (mesuré) ; 200 = proxy qui authentifie tout seul.
+        - "https://oauth2proxy.ebruno.fr/oauth2/auth"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-dns-keycloak
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: dns
+    edge_target: keycloak
+spec:
+  jobName: edge-canary
+  module: dns-resolve
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  dns:
+    qtype: A
+    qname: keycloak.ebruno.fr
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: dns
+        edge_target: keycloak
+      static:
+        - "kube-dns.kube-system.svc.cluster.local:53"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-dns-matrix
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: dns
+    edge_target: matrix
+spec:
+  jobName: edge-canary
+  module: dns-resolve
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  dns:
+    qtype: A
+    qname: matrix.ebruno.fr
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: dns
+        edge_target: matrix
+      static:
+        - "kube-dns.kube-system.svc.cluster.local:53"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-dns-gitea
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: dns
+    edge_target: gitea
+spec:
+  jobName: edge-canary
+  module: dns-resolve
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  dns:
+    qtype: A
+    qname: gitea.ebruno.fr
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: dns
+        edge_target: gitea
+      static:
+        - "kube-dns.kube-system.svc.cluster.local:53"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-dns-harbor
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: dns
+    edge_target: harbor
+spec:
+  jobName: edge-canary
+  module: dns-resolve
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  dns:
+    qtype: A
+    qname: harbor.ebruno.fr
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: dns
+        edge_target: harbor
+      static:
+        - "kube-dns.kube-system.svc.cluster.local:53"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-dns-oauth2proxy
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: dns
+    edge_target: oauth2proxy
+spec:
+  jobName: edge-canary
+  module: dns-resolve
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  dns:
+    qtype: A
+    qname: oauth2proxy.ebruno.fr
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: dns
+        edge_target: oauth2proxy
+      static:
+        - "kube-dns.kube-system.svc.cluster.local:53"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-dns-microcks-grpc
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: dns
+    edge_target: microcks-grpc
+spec:
+  jobName: edge-canary
+  module: dns-resolve
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  dns:
+    qtype: A
+    qname: microcks-grpc.ebruno.fr
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: dns
+        edge_target: microcks-grpc
+      static:
+        # HTTP 502 normal ici (backend h2c) → seule la résolution est sondée.
+        - "kube-dns.kube-system.svc.cluster.local:53"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-tcp-famillebruno
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    edge_canary: tcp
+    edge_target: famillebruno
+spec:
+  jobName: edge-canary
+  module: tcp-famillebruno
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      labels:
+        release: kube-prometheus
+        edge_canary: tcp
+        edge_target: famillebruno
+      static:
+        - "matrix.famillebruno.net:8443"

@@ -1,0 +1,85 @@
+# Lot B edge-canaries — règles d'alerte PrometheusRule.
+#
+# Séries : probe_success {job="edge-canary"} produites par le blackbox-exporter
+# de blackbox-exporter.yaml via les Probe de fwd-dns-canary-probes.yaml,
+# classées par edge_canary=fwd|dns|tcp + edge_target=<nom-court>.
+#
+# Routage : severity=critical → receiver matrix-critical
+# (helm/releases/kube-prometheus/values.yaml:49-54), group_wait 10s ;
+# warning → receiver matrix. Conventions de labels/format calquées sur
+# sso-canary-alerts.yaml.
+#
+# Les trois règles absent() sont l'anti-silence par classe : série absente ≠
+# sonde en échec — une sonde qui disparaît (label, sélecteur, renommage) rend
+# les règles ==0 aveugles sans rien dire elles-mêmes. Leurs templates sont
+# limités aux labels présents sur la série synthétique d'un absent(), à savoir
+# ceux du sélecteur (job, edge_canary).
+apiVersion: v1
+kind: List
+items:
+- apiVersion: monitoring.coreos.com/v1
+  kind: PrometheusRule
+  metadata:
+    name: edge-canary
+    namespace: kube-prometheus
+    labels:
+      prometheus: kube-prometheus
+      release: kube-prometheus
+      role: alert-rules
+  spec:
+    groups:
+      - name: platform/edge-canary
+        rules:
+          - alert: FwdAuthChallengeLost
+            expr: probe_success{job="edge-canary",edge_canary="fwd"} == 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Challenge fwd-auth perdu sur {{ $labels.edge_target }} ({{ $labels.instance }})"
+              description: "La sonde fwd de {{ $labels.edge_target }} n'obtient plus la réponse attendue 5min+5min : pour une app, 302 dont la Location porte le redirect_uri de l'app vers keycloak.ebruno.fr ; pour oauth2proxy, 401 sur /oauth2/auth. Un 200 sur une app = fwd-auth retiré/oublié (app exposée sans auth) ; un 200 sur oauth2/auth = le proxy authentifie sans session ; 4xx/5xx d'ingress = edge cassé avant le proxy. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: EdgeDnsResolutionFailed
+            expr: probe_success{job="edge-canary",edge_canary="dns"} == 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Résolution DNS publique échouée pour {{ $labels.edge_target }} ({{ $labels.instance }})"
+              description: "{{ $labels.edge_target }} ne résout plus (ou plus en A) via kube-dns pendant 5min+5min. keycloak/matrix/gitea/harbor = enregistrements historiques ; oauth2proxy et microcks-grpc viennent d'être publiés par l'opérateur (2026-12-01) → leur disparition = panne, pas un retrait voulu. NB : microcks-grpc en HTTP rend 502 (backend h2c) — c'est normal, seule sa résolution est sondée. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: FamillebrunoUnreachable
+            expr: probe_success{job="edge-canary",edge_canary="tcp"} == 0
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Relais matrix du domicile injoignable en TCP ({{ $labels.instance }})"
+              description: "Le TCP matrix.famillebruno.net:8443 (tiers, hors cluster) n'est plus joignable pendant 10min+10min. C'est le relais de notifications du domicile : la chaîne d'alerting maternelle est dégradée, mais rien dans le cluster ne tombe — d'où warning et pas critical. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: FwdAuthCanarySeriesMissing
+            expr: absent(probe_success{job="edge-canary",edge_canary="fwd"})
+            for: 15m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Sondes fwd-auth absentes de la vue — FwdAuthChallengeLost est aveugle"
+              description: "plus aucune série probe_success pour le job {{ $labels.job }} avec edge_canary={{ $labels.edge_canary }} pendant 15m+15m : les 5 sondes fwd ne sont plus scrapées du tout (Probe non appliqués, label release= manquant pour le probeSelector, ou exporter mort — auquel cas les classes dns/tcp seraient absentes aussi). Série absente ≠ sonde en échec : la règle ==0 ne peut plus rien dire. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: EdgeDnsCanarySeriesMissing
+            expr: absent(probe_success{job="edge-canary",edge_canary="dns"})
+            for: 15m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Sondes DNS absentes de la vue — EdgeDnsResolutionFailed est aveugle"
+              description: "plus aucune série probe_success pour le job {{ $labels.job }} avec edge_canary={{ $labels.edge_canary }} pendant 15m+15m : les 6 sondes dns ne sont plus scrapées du tout. Série absente ≠ sonde en échec : la règle ==0 ne peut plus rien dire. dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: FamillebrunoCanarySeriesMissing
+            expr: absent(probe_success{job="edge-canary",edge_canary="tcp"})
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Sonde TCP famillebruno absente de la vue — FamillebrunoUnreachable est aveugle"
+              description: "plus aucune série probe_success pour le job {{ $labels.job }} avec edge_canary={{ $labels.edge_canary }} pendant 15m+15m : la sonde tcp unique n'est plus scrapée du tout. Série absente ≠ sonde en échec. Sévérité alignée sur FamillebrunoUnreachable (tiers, hors cluster). dashboard_url: https://grafana.ebruno.fr"
