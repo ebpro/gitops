@@ -93,17 +93,90 @@ data:
           valid_status_codes: [401]
           follow_redirects: false
           preferred_ip_protocol: ip4
-      # DNS : la CIBLE de la sonde est le SERVEUR (kube-dns) ; le nom cherché est
-      # porté par Probe.spec.dns.qname. Sain = NOERROR et au moins un RR A en réponse.
-      dns-resolve:
+      # DNS : la CIBLE de la sonde est le SERVEUR (kube-dns) ; un module par nom
+      # résolu. Sain = NOERROR et au moins un RR A en réponse.
+      # qname porté par le module : spec.dns n'existe pas dans le CRD Probe installé (pruning silencieux prouvé 2026-12-01)
+      dns-keycloak:
         prober: dns
         timeout: 5s
         dns:
+          query_name: keycloak.ebruno.fr
           query_type: A
           query_class: IN
           transport_protocol: udp
           recursion_desired: true
-          valid_rcodes: [NOERROR]
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-matrix:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: matrix.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-gitea:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: gitea.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-harbor:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: harbor.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-oauth2proxy:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: oauth2proxy.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-microcks-grpc:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: microcks-grpc.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
           validate_answer_rrs:
             fail_if_none_matches_regexp:
               - '\tIN\tA\t'

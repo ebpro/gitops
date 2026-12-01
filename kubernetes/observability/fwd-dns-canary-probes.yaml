@@ -14,8 +14,9 @@
 #    son DNS, jamais son HTTP.
 #  * tcp (1 sonde) : matrix.famillebruno.net:8443, relais du domicile (tiers).
 #
-# Cible dns : la CIBLE de la sonde est le SERVEUR (kube-dns) ; le nom cherché va
-# dans spec.dns.qname (le nom du champ est `qtype` d'après la doc de l'operator).
+# Cible dns : la CIBLE de la sonde est le SERVEUR (kube-dns) ; le nom cherché est
+# porté par le module blackbox `dns-<nom>` (query_name) — spec.dns n'existe pas
+# dans le CRD Probe installé (pruning silencieux prouvé 2026-12-01).
 #
 # Labels : `release: kube-prometheus` est requis (probeSelector du Prometheus du
 # stack — double-preuve chart source + live, oracle 2026-11-30). Classification :
@@ -173,16 +174,13 @@ metadata:
     edge_target: keycloak
 spec:
   jobName: edge-canary
-  module: dns-resolve
+  module: dns-keycloak
   interval: 60s
   scrapeTimeout: 10s
   prober:
     url: blackbox.kube-prometheus:9115
     scheme: HTTP
     path: /probe
-  dns:
-    qtype: A
-    qname: keycloak.ebruno.fr
   targets:
     staticConfig:
       labels:
@@ -203,16 +201,13 @@ metadata:
     edge_target: matrix
 spec:
   jobName: edge-canary
-  module: dns-resolve
+  module: dns-matrix
   interval: 60s
   scrapeTimeout: 10s
   prober:
     url: blackbox.kube-prometheus:9115
     scheme: HTTP
     path: /probe
-  dns:
-    qtype: A
-    qname: matrix.ebruno.fr
   targets:
     staticConfig:
       labels:
@@ -233,16 +228,13 @@ metadata:
     edge_target: gitea
 spec:
   jobName: edge-canary
-  module: dns-resolve
+  module: dns-gitea
   interval: 60s
   scrapeTimeout: 10s
   prober:
     url: blackbox.kube-prometheus:9115
     scheme: HTTP
     path: /probe
-  dns:
-    qtype: A
-    qname: gitea.ebruno.fr
   targets:
     staticConfig:
       labels:
@@ -263,16 +255,13 @@ metadata:
     edge_target: harbor
 spec:
   jobName: edge-canary
-  module: dns-resolve
+  module: dns-harbor
   interval: 60s
   scrapeTimeout: 10s
   prober:
     url: blackbox.kube-prometheus:9115
     scheme: HTTP
     path: /probe
-  dns:
-    qtype: A
-    qname: harbor.ebruno.fr
   targets:
     staticConfig:
       labels:
@@ -293,16 +282,13 @@ metadata:
     edge_target: oauth2proxy
 spec:
   jobName: edge-canary
-  module: dns-resolve
+  module: dns-oauth2proxy
   interval: 60s
   scrapeTimeout: 10s
   prober:
     url: blackbox.kube-prometheus:9115
     scheme: HTTP
     path: /probe
-  dns:
-    qtype: A
-    qname: oauth2proxy.ebruno.fr
   targets:
     staticConfig:
       labels:
@@ -323,16 +309,13 @@ metadata:
     edge_target: microcks-grpc
 spec:
   jobName: edge-canary
-  module: dns-resolve
+  module: dns-microcks-grpc
   interval: 60s
   scrapeTimeout: 10s
   prober:
     url: blackbox.kube-prometheus:9115
     scheme: HTTP
     path: /probe
-  dns:
-    qtype: A
-    qname: microcks-grpc.ebruno.fr
   targets:
     staticConfig:
       labels:
