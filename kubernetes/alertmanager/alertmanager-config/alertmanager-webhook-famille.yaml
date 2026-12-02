@@ -228,6 +228,9 @@ spec:
                 secretKeyRef:
                   name: alertmanager-matrix-famille-token
                   key: famille-access-token
+            # stdout block-buffere sur pipe (pip install -q requests && python3 ...) -> lignes join:/boot invisibles dans kubectl logs (mesure 2026-12-02) ; PYTHONUNBUFFERED=1 rend la preuve du self-join lisible (equivalent de python3 -u)
+            - name: PYTHONUNBUFFERED
+              value: "1"
           ports:
             - containerPort: 8080
           volumeMounts:
