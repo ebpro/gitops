@@ -1425,7 +1425,8 @@ data:
             "https://nexus.ebruno.fr/oauth2/callback",
             "https://pactbroker.ebruno.fr/oauth2/callback",
             "https://plane.ebruno.fr/oauth2/callback",
-            "https://opencode.ebruno.fr/oauth2/callback"
+            "https://opencode.ebruno.fr/oauth2/callback",
+            "https://repo.ebruno.fr/oauth2/callback"
           ],
           "webOrigins": [
             "*"
