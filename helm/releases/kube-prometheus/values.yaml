@@ -226,6 +226,11 @@ grafana:
   extraEnv:
     - name: GF_AUTH_BASIC_ENABLED
       value: "true"
+    - name: GRAFANA_RESTART_TRIGGER
+      # Rollout lever (vague 2c'): forces pod-template change so grafana restarts
+      # onto the rotated grafana-oidc-secret after the rotation job. Bump the date
+      # only, never repurpose.
+      value: "2026-12-02-12"
   extraSecretMounts:
     - name: grafana-oidc-secrets
       mountPath: /etc/grafana/secrets

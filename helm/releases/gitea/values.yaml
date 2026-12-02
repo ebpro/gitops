@@ -72,6 +72,11 @@ deployment:
       value: "31536000"
     - name: GITEA__oauth2__REFRESH_TOKEN_EXPIRATION_TIME
       value: "31536000"
+    - name: GITEA_RESTART_TRIGGER
+      # Rollout lever (vague 2c'): forces pod-template change so gitea restarts
+      # onto the rotated gitea-oidc-secret after the rotation job. Bump the date
+      # only, never repurpose.
+      value: "2026-12-02-12"
 
 gitea:
   admin:
