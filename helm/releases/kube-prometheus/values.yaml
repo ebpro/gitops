@@ -51,6 +51,21 @@ alertmanager:
           # gate humain délibéré : sts synapse en updateStrategy partition:1 jusqu'à la
           # fenêtre de rotation macaroon_secret_key (kubernetes/matrix/synapse/synapse-deployment.yaml L12-25).
           # L'alerte dit vrai mais ne demande rien — silence ciblé, À RETIRER quand partition passera à 0.
+        # Miroir famille : toute alerte notifiée (critical|warning) est COPIÉE
+        # vers la room famille puis continue:true la laisse retomber vers les
+        # routes existantes — la copie ne vole rien à personne. Placée APRÈS la
+        # null-route synapse : cette alerte squashée n'atteint jamais la famille.
+        # Watchdog (fire EN PERMANENCE ; sa null-route est en QUEUE de liste,
+        # donc il traverserait ce point) est exclu explicitement, et le filtre
+        # severity écarte aussi InfoInhibitor + severity=info (squashés par la
+        # null-route de fin de liste, donc eux aussi traversant ce point) : la
+        # famille ne reçoit que les alertes VRAIES — exactement celles qui
+        # partent déjà vers ebpro.
+        - receiver: famille-matrix
+          matchers:
+            - severity =~ "critical|warning"
+            - alertname != "Watchdog"
+          continue: true
         # First-match wins in Alertmanager: critical is routed to its own
         # room BEFORE the combined matrix route below (that route still
         # matches warning only in practice, but is left byte-unchanged).
@@ -86,6 +101,16 @@ alertmanager:
       - name: matrix-critical
         webhook_configs:
           - url: http://alertmanager-matrix-webhook-critical.kube-prometheus.svc.cluster.local:8080
+            send_resolved: true
+            max_alerts: 100
+      # Miroir famille — backed by the -famille Deployment/Service + ESO in
+      # kubernetes/alertmanager/alertmanager-config/alertmanager-webhook-famille.yaml
+      # (bot NOT yet in the room: a human must invite it once on pi4; the
+      # container self-joins at boot; until then sends fail and are logged —
+      # AM re-notify rounds cover the window, nothing is permanently lost).
+      - name: famille-matrix
+        webhook_configs:
+          - url: http://alertmanager-matrix-webhook-famille.kube-prometheus.svc.cluster.local:8080
             send_resolved: true
             max_alerts: 100
       - name: "null"
