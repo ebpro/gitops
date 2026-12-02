@@ -13,8 +13,8 @@
 | Keycloak | https://keycloak.ebruno.fr | console admin | SSO central, realm `platform` |
 | Vault | https://vault.ebruno.fr | Keycloak (OIDC) / root (break-glass) | coffre à secrets de la plateforme |
 | Harbor | https://harbor.ebruno.fr | Keycloak ; API `/v2/` native `401 Bearer` | registre d'images OCI |
-| Nexus | https://nexus.ebruno.fr · `nexus-api` | fwd-auth `Gap-Auth` ; Basic local (CI) | proxy d'artefacts Maven/npm |
-| Reposilite | https://repo.ebruno.fr · `repo-api` | à confirmer | dépôt Maven (complément de Nexus) |
+| Nexus ⚠️ en cours de remplacement par Reposilite (décision 2026-12-02) — checklist: docs/nexus-decommission.md | https://nexus.ebruno.fr · `nexus-api` | fwd-auth `Gap-Auth` ; Basic local (CI) | proxy d'artefacts Maven/npm |
+| Reposilite | https://repo.ebruno.fr (humains) · `repo-api.ebruno.fr` (voie machine — route + DNS en place depuis 2026-12-02) | humains : SSO fwd-auth → Keycloak ; `repo-api` : 401-app sur `/api/*`, lecture artefacts anonyme (mesuré) ; CI interne : tokens Vault | dépôt Maven — remplacera Nexus (checklist: docs/nexus-decommission.md) |
 | SonarQube | https://sonarqube.ebruno.fr · `sonarqube-api` | fwd-auth `Gap-Auth` ; token CI | analyse statique / quality gates |
 | Backstage | https://backstage.ebruno.fr | Keycloak (OIDC) | portail développeur, catalogue de services |
 | Grafana | https://grafana.ebruno.fr | Keycloak (OIDC) | dashboards ; porte d'entrée logs & traces |
@@ -62,9 +62,14 @@ OIDC, ou root token (Secret K8s `vault-init`, break-glass). Chemins connus : `se
 OIDC est épinglé en base core après l'install — rotation Vault/Keycloak sans UPDATE DB = secret périmé côté Harbor.
 
 ### Nexus (+ Reposilite)
+> ⚠️ Nexus en cours de remplacement par Reposilite (décision 2026-12-02) — checklist: docs/nexus-decommission.md.
+
 Proxy Maven/npm. Humains : fwd-auth `Gap-Auth` → capability `rutauth`, groupes miroités /15 min (sso-sync). CI : Basic
 local via `nexus-api.ebruno.fr` (route sans fwd-auth). `settings.xml` : mirror `…/repository/maven-public`. Pièges :
-negative-cache 15 min ; le host public n'est pas la vérité terrain. Reposilite (`repo.ebruno.fr`) : accès à confirmer.
+negative-cache 15 min ; le host public n'est pas la vérité terrain. Reposilite : **Maven uniquement**. Humains :
+`repo.ebruno.fr` via SSO (fwd-auth → Keycloak, depuis 2026-12-02) ; voie machine : `repo-api.ebruno.fr` (401-app sur
+`/api/*`, lecture artefacts anonyme — mesuré) ; CI en interne : `reposilite.reposilite.svc:8080` (tokens Vault,
+rotation `kubernetes/ci-rotation/`).
 
 ### SonarQube
 UI : header `Gap-Auth` (natif CE 26+, provisioning JIT — compte créé au premier login). CI : token `sonar-qa` (secret

@@ -1,0 +1,70 @@
+# Nexus → Reposilite — checklist jour J (decommission)
+
+> Décision humaine 2026-12-02 : Nexus OSS sort, Reposilite prend Maven. npm/nuget/snapshots **non requis** (même décision).
+> Ceci est la checklist d'exécution, pas un état fait. Les références `fichier:ligne` ont été re-vérifiées au grep sur le tip
+> courant — les recalculer avant chaque geste, l'ajout reposilite a fait bouger les voisins. Règle maison : tout se fait par git,
+> **zéro commande live** sur une ressource ArgoCD-managed (les seules exceptions possibles sont des actes d'hôte, signalés comme tels).
+
+## 0. Déjà acquis (fait — ne pas refaire)
+
+- [x] Porte egress CI → Reposilite **LIVE** : `kubernetes/cilium/ci-network-policies.yaml:176-184` — sélecteurs
+      `app.kubernetes.io/instance: reposilite` + `k8s:io.kubernetes.pod.namespace: reposilite`, port 8080 ; sélecteur et port
+      validés contre le live le 2026-12-02 (commit `f85f78b`). Aucun default-deny entrant sur le namespace `reposilite` — prouvé.
+- [x] Parité des 4 ids Maven côté Reposilite : `helm/releases/reposilite/values.yaml:76-114` — `maven-releases` (hosted),
+      `maven-central` + `maven-confluent` (proxies), `maven-public` (group drop-in du `maven-public` Nexus).
+- [x] Tokens CI provisionnés + en rotation : `kubernetes/ci-rotation/` — `rotation-cronjob.yaml` +
+      `fanout-registry-configmap.yaml:33-52` (`ci-reader`, `ci-deployer`, racine management hors cycle), Vault `secret/data/reposilite`.
+
+## 1. Consommateurs audités
+
+- **Seul consommateur prouvé** : `bruno/link-shortener`, `.woodpecker.yaml` L75/L168/L287 —
+  `http://nexus-nexus3.nexus.svc.cluster.local:8081/repository/maven-public/` (audit Gitea authentifié 2026-12-02).
+- `bruno/k8s-quarkus` : **réfuté** — 0 occurrence sur 12 mesures.
+- Face GitHub `ebpro/*` : **non auditée** (hors Gitea). À faire via `githubToken` sur une recherche code si besoin avant le jour J.
+
+## 2. Cases ouvertes avant le jour J
+
+- [ ] **Inventaire des artefacts HOSTED `maven-releases`** — copie **unique** sur le PVC 50Gi, `writePolicy: ALLOW_ONCE` :
+      rien ne les recrée. Via API/loopback Nexus uniquement (`nexus-nexus3.nexus.svc.cluster.local:8081`) — jamais de patch live.
+- [ ] **Bascule link-shortener** : les 3 lignes → base Reposilite, commit dans le repo applicatif (**hors gitops**), puis
+      run CI vert prouvé via la nouvelle base.
+- [ ] **Secret `nexus-backup-s3`** : référencé `kubernetes/postgresql/nexus-db.yaml:19,22,25`, **jamais défini en git**
+      (0 autre occurrence) → s'il existe, il est hors bande. Vérifier son existence/l'impact avant de retirer la chaîne DB (§3.5).
+
+## 3. Jour J — ordre forcé
+
+1. **Supprimer `bootstrap/app-nexus.yaml`** → l'App prune le release Helm entier : StatefulSet, services, config Job
+   (`helm/releases/nexus/values.yaml:347`, `ttlSecondsAfterFinished: 0` — jamais réapéré, il part avec l'App),
+   sso-sync CronJob, ServiceMonitor. Zéro geste live.
+2. **Le quinet atomique — un seul commit.** Retirer l'un sans les autres = `SSOCanaryRedirectDrift` critical contre une
+   route volontairement morte, ou cécité de canari sur une route vivante :
+   - callback `nexus.ebruno.fr/oauth2/callback` hors des **deux** sources :
+     `kubernetes/keycloak-realm/platform-realm-configmap.yaml:1425` + `bootstrap/keycloak-reconciler/configmap.yaml:457` ;
+   - sonde `sso-canary-proxy-nexus` hors de `kubernetes/observability/sso-canary-probes.yaml` (:469) ;
+   - sonde `edge-fwd-nexus` hors de `kubernetes/observability/fwd-dns-canary-probes.yaml` (:60) ;
+   - module `fwd-nexus` hors de `kubernetes/observability/blackbox-exporter.yaml` (:55) ;
+   - **bump de l'annotation `configRevision` du Deployment blackbox** (:210, valeur `"2"` → `"3"`) : blackbox ne recharge
+     pas son CM à chaud — sans le bump, le module retiré reste en mémoire et la sonde fantôme continue de sonder.
+3. **Retirer `--whitelist-domain=nexus.ebruno.fr`** (`kubernetes/oauth2-proxy/oauth2-proxy.yaml:52`) + les 4 fichiers
+   `kubernetes/ingress/{nexus-ingress,nexus-api-ingress,nexus-middleware,middleware-strip-spoofable-identity-nexus}.yaml`.
+4. **Retirer les ESO** `nexus-ci-credentials-external-secret.yaml` et `nexus-keycloak-admin-external-secret.yaml`
+   (`kubernetes/postgresql/`) — après le piège SAML ci-dessous §4.1, qui se décide ici.
+5. **Après** migration des artefacts (ou inventaire vide) **et** fin de soak Barman (`retentionPolicy: "14d"`,
+   `nexus-db.yaml:13` — le filet de 14 jours doit être purgé exprès, pas par accident) : retirer la chaîne DB —
+   `kubernetes/postgresql/nexus-db*.yaml`, le `DatabaseRole` (`database-roles.yaml:19`), le `ScheduledBackup`
+   (`scheduled-backups.yaml:33`), l'ESO `nexus-postgresql-external-secret.yaml` (`postgresql/nexus`).
+6. **En dernier** : retirer `- nexus` de la liste des namespaces de backup (`helm/releases/velero/values.yaml:36`).
+7. **Docs** : AGENTS.md — matrice SSO, table CNPG, section « Nexus OSS SSO (RUT) » → note historique ;
+   `docs/services.md` — ligne/fiche Nexus supprimées (cette page reste comme archive).
+
+## 4. Pièges nommés
+
+1. **`CLIENT_SECRET_NEXUS_SAML`** — vit dans le *template* du Secret : `kubernetes/postgresql/keycloak-external-secret.yaml:31`
+   (clé `clientSecretNexusSaml` → Vault `oidc/nexus`, :82-85). Le retirer **modifie l'objet Secret `keycloak-secrets`** :
+   vérifier d'abord si un env Keycloak live y souscrit — un consumer lu au boot = rollout Keycloak = SSO plateforme entière.
+   Si oui : coordonner le retrait au rollout ; sinon geste anodin au §3.4.
+2. **`persistence.retainDeleted: true`** (`helm/releases/nexus/values.yaml:67`) — les PV de blobs **survivent** à la
+   suppression de l'App : le nettoyage est un acte d'hôte (chemins local-path), hors ArgoCD, à planifier exprès.
+3. **`kubernetes/docker-hub/nexus/`** — n'est dans aucun chemin ArgoCD : orphelin hors-gitops, à purger avec le reste.
+4. **Purge DNS `nexus.ebruno.fr` / `nexus-api.ebruno.fr`** — geste de registre (OVH), hors git. La faire en bout de chaîne :
+   un DNS orphelin sans route est un fantôme (cf. `harbor-api.ebruno.fr`, AGENTS.md).
