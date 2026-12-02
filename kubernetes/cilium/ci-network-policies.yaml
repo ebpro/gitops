@@ -173,6 +173,16 @@ spec:
             - port: "8081"
               protocol: TCP
     - toEndpoints:
+        # Prep for the Nexus->Reposilite migration (audit 2026-12-02: link-shortener = the only consumer to switch).
+        # No CI egress door to reposilite existed before this entry: Nexus prune day would have timed out Maven builds.
+        - matchLabels:
+            app.kubernetes.io/instance: reposilite
+            k8s:io.kubernetes.pod.namespace: reposilite
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    - toEndpoints:
         - matchLabels:
             app.kubernetes.io/name: harbor
             app.kubernetes.io/component: core
