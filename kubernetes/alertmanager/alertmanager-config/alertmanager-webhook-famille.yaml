@@ -16,7 +16,8 @@
 #     token. Le webhook sert malgré tout (thread daemon) : rien ne se perd,
 #     Alertmanager retente ses notifications.
 # Room cible (créée sur famillebruno.net, 2026-12-02) :
-#   !h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM:famillebruno.net
+#   !h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM
+#   Homeserver émet des IDs sans server_name (mesuré 2026-12-02 via joined_rooms du bot) — ne JAMAIS ajouter de suffixe, il déclenche un join federated-remote 404
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -36,7 +37,7 @@ data:
     from http.server import HTTPServer, BaseHTTPRequestHandler
     import requests as req
     TOKEN = os.environ["matrix-access-token"]
-    ROOM = os.environ.get("MATRIX_ROOM_ID", "!h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM:famillebruno.net")
+    ROOM = os.environ.get("MATRIX_ROOM_ID", "!h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM")
     SERVER = os.environ.get("MATRIX_SERVER", "https://matrix.famillebruno.net:8443")
     # Matrix clients (Element/Synapse) only render the org.matrix.custom.html
     # tag subset; headings and style attributes are stripped/shown raw, so the
@@ -104,7 +105,7 @@ data:
         # Self-healing boot join: the bot is invited by a human on the pi4
         # homeserver; until that happens /join answers 403. Retry every 30 s,
         # no hard cap. Outcome lines only — NEVER the token.
-        encoded = urllib.parse.quote(ROOM, safe="")  # %21…%3Afamillebruno.net
+        encoded = urllib.parse.quote(ROOM, safe="")  # %21… (bare room id — no %3A server_name, see header)
         url = f"{SERVER}/_matrix/client/v3/join/{encoded}"
         while True:
             try:
@@ -220,7 +221,7 @@ spec:
               pip install --no-cache-dir -q requests && python3 /opt/webhook/webhook.py
           env:
             - name: MATRIX_ROOM_ID
-              value: "!h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM:famillebruno.net"
+              value: "!h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM"
             - name: MATRIX_SERVER
               value: "https://matrix.famillebruno.net:8443"
             - name: matrix-access-token
