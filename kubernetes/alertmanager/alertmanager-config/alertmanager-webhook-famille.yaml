@@ -1,0 +1,246 @@
+# Miroir famille : COPIE de toutes les alertes non squashées vers le homeserver
+# famillebruno.net (Synapse pi4). Patron calqué sur alertmanager-webhook.yaml
+# (même ConfigMap-python inline, même image, mêmes ressources) avec DEUX
+# différences structurelles :
+#  1) Token dédié : Vault secret/data/matrix/famille-bot clé familleAccessToken
+#     (chemin écrit + vérifié 200 le 2026-12-02) via l'ExternalSecret
+#     alertmanager-matrix-famille-token — jamais de littéral ici.
+#  2) JOINTURE AU BOOT : contrairement aux webhooks ebpro (le bot avait été
+#     invité+joint par le job matrix-token-setup RETIRÉ d8200ea), le bot
+#     famille n'est PAS encore dans la room — un humain doit l'inviter une
+#     fois côté pi4. Le script tente donc POST /_matrix/client/v3/join/
+#     <room-id percent-encodé> (endpoint de jointure du spec C-S v3 ; la forme
+#     /rooms/{id}/join n'existe pas côté Synapse) en boucle toutes les 30 s
+#     sans plafond dur : c'est auto-correctif, l'invite arrive quand elle peut.
+#     Journalisation : "join: 200" / "join: pending invite (403)" — JAMAIS le
+#     token. Le webhook sert malgré tout (thread daemon) : rien ne se perd,
+#     Alertmanager retente ses notifications.
+# Room cible (créée sur famillebruno.net, 2026-12-02) :
+#   !h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM:famillebruno.net
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-matrix-webhook-famille
+  namespace: kube-prometheus
+  labels:
+    app: alertmanager-matrix-webhook-famille
+data:
+  webhook.py: |
+    import json
+    import os
+    import uuid
+    import threading
+    import time
+    import html as htmllib
+    import urllib.parse
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+    import requests as req
+    TOKEN = os.environ["matrix-access-token"]
+    ROOM = os.environ.get("MATRIX_ROOM_ID", "!h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM:famillebruno.net")
+    SERVER = os.environ.get("MATRIX_SERVER", "https://matrix.famillebruno.net:8443")
+    # Matrix clients (Element/Synapse) only render the org.matrix.custom.html
+    # tag subset; headings and style attributes are stripped/shown raw, so the
+    # template uses emoji for severity/status emphasis instead of colors.
+    SEVERITY_EMOJI = {"critical": "🔴", "warning": "🟠", "info": "ℹ️"}
+    STATUS_EMOJI = {"firing": "🔥", "resolved": "✅"}
+    def esc(value):
+        return htmllib.escape(str(value), quote=True)
+    def sev_emoji(severity):
+        return SEVERITY_EMOJI.get(severity, "ℹ️")
+    def status_emoji(status):
+        return STATUS_EMOJI.get(status, "❓")
+    def link_annotations(annotations):
+        # Annotation values that look like URLs (e.g. dashboard_url,
+        # runbook_url) become clickable links — <a href> is in the subset.
+        links = []
+        for key, value in annotations.items():
+            k = key.lower()
+            if isinstance(value, str) and value.startswith(("http://", "https://")) and ("url" in k or "link" in k):
+                label = k.replace("_", " ").replace("-", " ").strip().title()
+                links.append((label, value))
+        return links
+    def fmt(alert):
+        labels = alert.get("labels", {})
+        annotations = alert.get("annotations", {})
+        status = alert.get("status", "unknown")
+        name = labels.get("alertname", "Unknown")
+        severity = labels.get("severity", "info")
+        summary = annotations.get("summary", "")
+        details = annotations.get("description", "")
+        instance = labels.get("instance", "")
+        title = f"{status_emoji(status)} <b>{esc(status.upper())}</b> — {esc(name)}"
+        rows = [(esc("Severity"), f"{sev_emoji(severity)} {esc(severity)}")]
+        rows.append((esc("Status"), esc(status)))
+        if instance:
+            rows.append((esc("Instance"), f"<code>{esc(instance)}</code>"))
+        if summary:
+            rows.append((esc("Summary"), esc(summary)))
+        if details:
+            rows.append((esc("Details"), esc(details)))
+        for label, url in link_annotations(annotations):
+            rows.append((esc(label), f'<a href="{esc(url)}">{esc(url)}</a>'))
+        table = "<table>" + "".join(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>" for k, v in rows) + "</table>"
+        return f"<p>{title}</p>{table}"
+    def summarize(alerts):
+        # Compact plain-text fallback line, e.g.
+        # "🔥 FIRING x3: NodePVCDiskCritical on /mnt/disk (critical)"
+        groups = {}
+        order = []
+        for alert in alerts:
+            labels = alert.get("labels", {})
+            key = (alert.get("status", "unknown"), labels.get("alertname", "Unknown"), labels.get("severity", "info"))
+            if key not in groups:
+                groups[key] = {"count": 0, "instance": labels.get("instance", "")}
+                order.append(key)
+            groups[key]["count"] += 1
+        lines = []
+        for status, name, severity in order:
+            g = groups[(status, name, severity)]
+            times = f" x{g['count']}" if g["count"] > 1 else ""
+            where = f" on {g['instance']}" if g["instance"] else ""
+            lines.append(f"{status_emoji(status)} {status.upper()}{times}: {name}{where} ({severity})")
+        return "; ".join(lines) if lines else "No alerts"
+    def join_room_forever():
+        # Self-healing boot join: the bot is invited by a human on the pi4
+        # homeserver; until that happens /join answers 403. Retry every 30 s,
+        # no hard cap. Outcome lines only — NEVER the token.
+        encoded = urllib.parse.quote(ROOM, safe="")  # %21…%3Afamillebruno.net
+        url = f"{SERVER}/_matrix/client/v3/join/{encoded}"
+        while True:
+            try:
+                r = req.post(url, json={}, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=10)
+                if r.status_code == 200:
+                    print(f"join: 200 room_id={r.json().get('room_id', '')}")
+                    return
+                if r.status_code == 403:
+                    print("join: pending invite (403)")
+                else:
+                    print(f"join: {r.status_code} {r.text[:100]}")
+            except Exception as e:
+                print(f"join: error {type(e).__name__}: {str(e)[:100]}")
+            time.sleep(30)
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            data = json.loads(self.rfile.read(length))
+            alerts = data.get("alerts", [])
+            html = "<hr/>".join(fmt(a) for a in alerts) if alerts else "<p>No alerts</p>"
+            txn = str(uuid.uuid4()).replace("-", "")
+            url = f"{SERVER}/_matrix/client/v3/rooms/{ROOM}/send/m.room.message/{txn}"
+            # Matrix spec: only msgtype m.text/m.notice (+format,formatted_body)
+            # triggers HTML rendering. "m.html" is not a valid msgtype — clients
+            # fell back to printing body verbatim, so body must stay plain text.
+            body = summarize(alerts)
+            msg = {"msgtype": "m.text", "body": body, "format": "org.matrix.custom.html", "formatted_body": html}
+            try:
+                r = req.put(url, json=msg, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=10)
+                print(f"Sent to Matrix: {r.status_code} {r.text[:100]}")
+            except Exception as e:
+                print(f"Failed to send to Matrix: {e}")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+        def log_message(self, fmt, *args):
+            print(f"webhook: {args}")
+    if __name__ == "__main__":
+        print("Alertmanager Matrix Webhook (famille mirror) starting on 8080")
+        threading.Thread(target=join_room_forever, daemon=True).start()
+        HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+---
+# Vault matrix/famille-bot (clé familleAccessToken, écrit + relecture 200
+# vérifiée 2026-12-02) -> Secret kube-prometheus. Patron ESO frère :
+# kubernetes/matrix/synapse/external-secret.yaml
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: alertmanager-matrix-famille-token
+  namespace: kube-prometheus
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  target:
+    name: alertmanager-matrix-famille-token
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+    - secretKey: famille-access-token
+      remoteRef:
+        key: matrix/famille-bot
+        property: familleAccessToken
+        conversionStrategy: Default
+        decodingStrategy: None
+        metadataPolicy: None
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager-matrix-webhook-famille
+  namespace: kube-prometheus
+  labels:
+    app: alertmanager-matrix-webhook-famille
+spec:
+  selector:
+    app: alertmanager-matrix-webhook-famille
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager-matrix-webhook-famille
+  namespace: kube-prometheus
+  labels:
+    app: alertmanager-matrix-webhook-famille
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alertmanager-matrix-webhook-famille
+  template:
+    metadata:
+      labels:
+        app: alertmanager-matrix-webhook-famille
+      annotations:
+        # Same config-version pattern as the ebpro webhooks: bump whenever
+        # this ConfigMap's webhook.py changes (dedicated ConfigMap — the two
+        # ebpro deployments mount the shared one and are NOT affected).
+        config-version: "2026-12-02-famille-v1"
+    spec:
+      containers:
+        - name: webhook
+          image: python:3.13-alpine
+          command:
+            - sh
+            - -ec
+          args:
+            - |
+              pip install --no-cache-dir -q requests && python3 /opt/webhook/webhook.py
+          env:
+            - name: MATRIX_ROOM_ID
+              value: "!h7Wqh6DtEu3npmgDKDvwBt2qdzp4__BbsHaPFwfWNCM:famillebruno.net"
+            - name: MATRIX_SERVER
+              value: "https://matrix.famillebruno.net:8443"
+            - name: matrix-access-token
+              valueFrom:
+                secretKeyRef:
+                  name: alertmanager-matrix-famille-token
+                  key: famille-access-token
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: webhook
+              mountPath: /opt/webhook
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+      volumes:
+        - name: webhook
+          configMap:
+            name: alertmanager-matrix-webhook-famille
