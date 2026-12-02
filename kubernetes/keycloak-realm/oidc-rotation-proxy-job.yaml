@@ -1,0 +1,133 @@
+# Rotation client OIDC « proxy » (oauth2-proxy = fwd-auth de la flotte) : copie du pilote
+# oidc-rotation-plane, command:+script BYTE-IDENTIQUES SAUF la ligne vpath. Seules divergences :
+# (a) env VAULT_CLIENT_PATH=oidc/oauth2-proxy + get('VAULT_CLIENT_PATH','oidc/'+CN) — le defaut
+# preserve la semantique des 9 jumeaux ; (b) rien d'autre, PAS de branche 404 (dict existant,
+# 200 mesure ce jour). Client KC « proxy » != path Vault oidc/oauth2-proxy
+# (oauth2-proxy-external-secret.yaml:19-20) ; le marqueur realm platform-realm-configmap.yaml:1465
+# dit « oidc-proxy » = FAUX (consigne ici, historique public non touche). RMW : dict reecrit entier,
+# seule clientSecret mutee -> cookieSecret conserve intact (contrat du pilote). Consumer AU BOOT :
+# kubernetes/oauth2-proxy/oauth2-proxy.yaml:63-67 OAUTH2_PROXY_CLIENT_SECRET <- valueFrom.secretKeyRef
+# oauth2-proxy-secrets#CLIENT_SECRET (ns oauth2-proxy ; valueFrom, pas d'envFrom) ; ESO 5m live
+# (ea8e6d2, oauth2-proxy-external-secret.yaml:12) rajeunit le Secret K8s, jamais le process.
+# CHEMIN CRITIQUE : entre la rotation (ce job) et le restart (commit B = bump d'un env TRIGGER dans
+# kubernetes/oauth2-proxy/oauth2-proxy.yaml, git-path, pas de ?v= ; l'heure de fermeture est un choix
+# humain), TOUTES les nouvelles sessions fwd-auth de la flotte (sonarqube/nexus/pactbroker/opencode/
+# repo ; plane = redirectUri sans --whitelist-domain, hors fenetre) echouent au token-exchange — les
+# sessions existantes survivent jusqu'a leur refresh. Les 7 canaris sso-canary-proxy* et les 5
+# edge-fwd* doivent rester a 1 : redirectUris non touchees. Preuve attendue : kubectl describe secret
+# oauth2-proxy-secrets -n oauth2-proxy -> taille de cle 86 avant / 58 apres = len(token_urlsafe(43)),
+# visible en <=5 min apres ce job.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: oidc-rotation-proxy
+  namespace: vault
+  labels:
+    app.kubernetes.io/name: oidc-rotation-proxy
+    app.kubernetes.io/component: oidc-secret-rotation
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+      containers:
+        - name: rotate
+          image: python:3.12-alpine
+          env:
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: vault-init
+                  key: root_token
+            - name: CLIENT_NAME
+              value: proxy
+            - name: VAULT_CLIENT_PATH
+              value: oidc/oauth2-proxy
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          command:
+            - python
+            - "-c"
+            - |
+              import hashlib, json, os, secrets, sys
+              import urllib.parse, urllib.request
+
+              VAULT = "http://vault-active.vault.svc.cluster.local:8200"
+              KC = "http://keycloak-http.keycloak.svc.cluster.local:80"
+              CN = os.environ["CLIENT_NAME"]
+              VT = os.environ["VAULT_TOKEN"]
+
+              def jcall(url, method="GET", payload=None, headers=None):
+                  data = json.dumps(payload).encode() if payload is not None else None
+                  h = {"Accept": "application/json"}
+                  h.update(headers or {})
+                  if data is not None:
+                      h["Content-Type"] = "application/json"
+                  req = urllib.request.Request(url, data=data, headers=h, method=method)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                  return json.loads(raw) if raw else {}
+
+              def sha12(s):
+                  return hashlib.sha256(s.encode()).hexdigest()[:12]
+
+              try:
+                  # 1) mot de passe admin Vault (jamais printe)
+                  admin_pw = jcall(f"{VAULT}/v1/secret/data/keycloak",
+                                   headers={"X-Vault-Token": VT})["data"]["data"]["adminPassword"]
+
+                  # 2) dict complet du client (base du RMW) ; clientSecret absent -> diagnostic noms seuls
+                  vpath = f"{VAULT}/v1/secret/data/{os.environ.get('VAULT_CLIENT_PATH', 'oidc/' + CN)}"
+                  cur = jcall(vpath, headers={"X-Vault-Token": VT})["data"]["data"]
+                  if "clientSecret" not in cur:
+                      print(f"keys={','.join(sorted(cur))}")
+                      sys.exit(1)
+
+                  # 3) rotation cote Vault : seul clientSecret est remplace, relecture = preuve
+                  new = secrets.token_urlsafe(43)
+                  cur["clientSecret"] = new
+                  jcall(vpath, method="PUT", payload={"data": cur}, headers={"X-Vault-Token": VT})
+                  vgot = jcall(vpath, headers={"X-Vault-Token": VT})["data"]["data"]["clientSecret"]
+                  v_sha = sha12(vgot)
+                  print(f"vault: OK prefix6={new[:6]} len={len(new)} sha12={v_sha}")
+
+                  # 4) token admin Keycloak via admin-cli (jamais printe)
+                  form = urllib.parse.urlencode({
+                      "grant_type": "password", "client_id": "admin-cli",
+                      "username": "admin", "password": admin_pw}).encode()
+                  req = urllib.request.Request(
+                      f"{KC}/realms/master/protocol/openid-connect/token", data=form, method="POST")
+                  req.add_header("Content-Type", "application/x-www-form-urlencoded")
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      tok = json.loads(r.read())["access_token"]
+                  auth = {"Authorization": "Bearer " + tok}
+
+                  # 5) rotation cote Keycloak : PUT du dict complet relu, seul secret remplace
+                  uuid = jcall(f"{KC}/admin/realms/platform/clients?clientId={CN}", headers=auth)[0]["id"]
+                  cli = jcall(f"{KC}/admin/realms/platform/clients/{uuid}", headers=auth)
+                  old = cli.get("secret", "")
+                  print(f"keycloak-old: prefix6={old[:6]} len={len(old)}")
+                  cli["secret"] = new
+                  jcall(f"{KC}/admin/realms/platform/clients/{uuid}", method="PUT", payload=cli, headers=auth)
+                  kgot = jcall(f"{KC}/admin/realms/platform/clients/{uuid}", headers=auth)["secret"]
+                  k_sha = sha12(kgot)
+                  print(f"keycloak-new: {'OK' if k_sha == v_sha else 'MISMATCH'} prefix6={kgot[:6]} len={len(kgot)} sha12={k_sha}")
+                  if k_sha != v_sha:
+                      sys.exit(1)
+              except Exception as e:
+                  # type + message tronque : JAMAIS un body de reponse
+                  print(f"ERROR {type(e).__name__}: {str(e)[:200]}")
+                  sys.exit(1)
