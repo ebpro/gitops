@@ -106,7 +106,7 @@ helm/releases/microcks/values.yaml ; auth & pièges = AGENTS.md, docs/cluster.md
 1. **SSO natif Keycloak** — l'app redirige vers `keycloak.ebruno.fr` (realm `platform`) : ArgoCD, Harbor, Gitea, Grafana,
    Vault, Backstage, Microcks, Matrix, link-shortener ; Woodpecker et Plane *via Gitea*. Un compte unique, créé par un admin.
 2. **fwd-auth oauth2-proxy** — middleware Traefik `fwd-auth` → oauth2-proxy → header `Gap-Auth` (email) injecté en
-   upstream. Exactement 4 apps : **sonarqube, nexus, pactbroker, opencode**. Fragilité = les redirectUris du client Keycloak
+   upstream. Exactement 5 apps : **sonarqube, nexus, pactbroker, opencode, repo** (mesuré `--whitelist-domain` ×5, kubernetes/oauth2-proxy/oauth2-proxy.yaml:51-55 ; repo ajouté 2026-12-02). Fragilité = les redirectUris du client Keycloak
    `proxy` : une dérive = `invalid_redirect_uri` silencieux, d'où les canaries blackbox SSO déployés 2026-11-30.
 3. **Comptes locaux / machines** — robots CI (`robot$…`, PAT Gitea, `sonar-qa`) et break-glass (admin Keycloak, root Vault,
    loopback `Gap-Auth` sur SonarQube/Nexus). Uniquement des emplacements à montrer (Vault `secret/data/...`), jamais des valeurs.
