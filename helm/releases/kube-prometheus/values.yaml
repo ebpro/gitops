@@ -223,14 +223,12 @@ grafana:
     existingSecret: grafana-admin-password
   initChownData:
     enabled: false
-  extraEnv:
-    - name: GF_AUTH_BASIC_ENABLED
-      value: "true"
-    - name: GRAFANA_RESTART_TRIGGER
-      # Rollout lever (vague 2c'): forces pod-template change so grafana restarts
-      # onto the rotated grafana-oidc-secret after the rotation job. Bump the date
-      # only, never repurpose.
-      value: "2026-12-02-12"
+  # grafana chart 10.4.0 ne connaît PAS extraEnv (0 occurrence dans KPS 80.6.0 —
+  # oracle tgz 2026-12-02) ; la clé vivante est `env:` en MAP NOM: valeur.
+  # GF_AUTH_BASIC_ENABLED y était mort depuis 4743041 : NON migré volontairement
+  # (le ranimer changerait la surface de login — décision docs-pass séparée).
+  env:
+    GRAFANA_RESTART_TRIGGER: "2026-12-02-13"
   extraSecretMounts:
     - name: grafana-oidc-secrets
       mountPath: /etc/grafana/secrets
