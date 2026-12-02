@@ -58,6 +58,11 @@ spec:
             - --skip-auth-route=/healthz
             - --skip-auth-route=/healthcheck
           env:
+            # Rotation proxy 2026-12-03 (job oidc-rotation-proxy 6d3e04a Complete, sha12 Vault==KC b95efd5acc5c).
+            # oauth2-proxy lit CLIENT_SECRET uniquement au boot -> ce trigger = fermeture de la fenetre
+            # de rotation (rollout par changement de template git-path). A RETIRER dans une passe de nettoyage.
+            - name: SECRET_ROTATION_TRIGGER
+              value: "2026-12-03-proxy-b95efd"
             - name: OAUTH2_PROXY_CLIENT_ID
               value: proxy
             - name: OAUTH2_PROXY_CLIENT_SECRET
