@@ -1,0 +1,27 @@
+# Jumeau de nexus-middleware.yaml, porté en ns reposilite : les middlewares
+# Traefik sont scoped au namespace, la route (b) de reposilite-ingress.yaml ne
+# peut pas référencer ceux de la ns nexus.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: fwd-auth
+  namespace: reposilite
+spec:
+  forwardAuth:
+    address: http://oauth2-proxy.oauth2-proxy.svc.cluster.local:4180/checkauth
+    trustForwardHeader: true
+    authResponseHeaders:
+      - Gap-Auth
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: fwd-auth-headers
+  namespace: reposilite
+spec:
+  headers:
+    sslRedirect: true
+    sslHost: repo.ebruno.fr
+    stsSeconds: 63072000
+    stsIncludeSubdomains: true
+    stsPreload: true
