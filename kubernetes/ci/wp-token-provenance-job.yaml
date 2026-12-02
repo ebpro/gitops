@@ -1,0 +1,108 @@
+# Provenance (pre-requis vague 2d microcks-ci) : nommer le proprietaire du token WP du
+# Vault secret/data/opencode. Le token est un kill-switch (DELETE /api/user/token re-tire
+# le hash user et tue token+sessions) => lecture seule stricte ; rend login+admin de
+# /api/user et X-Total-Count de /api/user/repos. One-shot, jamais re-pousse apres reponse.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: wp-token-provenance
+  namespace: vault
+  labels:
+    app.kubernetes.io/name: wp-token-provenance
+    app.kubernetes.io/component: wp-token-provenance
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+      containers:
+        - name: provenance
+          image: python:3.12-alpine
+          env:
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: vault-init
+                  key: root_token
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          command:
+            - python
+            - "-c"
+            - |
+              import json
+              import os
+              import sys
+              import urllib.error
+              import urllib.request
+
+              VAULT = "http://vault-active.vault.svc.cluster.local:8200"
+              WP = "http://woodpecker-server.ci.svc.cluster.local:80"
+              VT = os.environ["VAULT_TOKEN"]
+
+              def get(url, headers=None):
+                  req = urllib.request.Request(url, headers=headers or {}, method="GET")
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return r.status, r.headers, r.read()
+
+              # 1) token lu dans Vault — jamais printe, jamais loggue
+              try:
+                  _, _, body = get(f"{VAULT}/v1/secret/data/opencode",
+                                   {"X-Vault-Token": VT})
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      print("abSENT-cle")
+                      sys.exit(0)
+                  print(f"vault: ERROR HTTP {e.code}: {str(e)[:100]}")
+                  sys.exit(1)
+              except Exception as e:
+                  print(f"vault: ERROR {type(e).__name__}: {str(e)[:100]}")
+                  sys.exit(1)
+              inner = (json.loads(body).get("data") or {}).get("data") or {}
+              tok = inner.get("woodpeckerToken")
+              if not tok:
+                  print("abSENT-cle")
+                  sys.exit(0)
+
+              # 2) qui est-ce ? /api/user : seuls login + admin sont rendus
+              auth = {"Authorization": "Bearer " + tok}
+              try:
+                  _, _, body = get(f"{WP}/api/user", auth)
+              except urllib.error.HTTPError as e:
+                  if e.code == 401:
+                      print("wp: 401 token-invalide")
+                      sys.exit(0)
+                  print(f"wp: ERROR HTTP {e.code}: {str(e)[:100]}")
+                  sys.exit(1)
+              except Exception as e:
+                  print(f"wp: ERROR {type(e).__name__}: {str(e)[:100]}")
+                  sys.exit(1)
+              user = json.loads(body)
+              print(f"wp: login={user.get('login')} admin={user.get('admin')}")
+
+              # 3) portee reelle : 1 requete de plus, seul le header X-Total-Count est
+              # rendu (corps ignore). Echec non bloquant : le owner est deja nomme.
+              try:
+                  _, hd, _ = get(f"{WP}/api/user/repos?starred=false&pagination=on"
+                                 f"&limit=1", auth)
+                  total = hd.get("X-Total-Count")
+                  if total is None:
+                      print("scope: X-Total-Count absent")
+                  else:
+                      print(f"scope: X-Total-Count={total}")
+              except Exception as e:
+                  print(f"scope: ERROR {type(e).__name__}: {str(e)[:100]}")
+              sys.exit(0)
