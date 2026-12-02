@@ -1462,7 +1462,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "ROTATED-2026-11-30-PENDING-ROTATION-source-of-truth-Vault-secret-oidc-proxy-live-realm-wins"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-03-source-of-truth-Vault-secret-oidc-proxy-live-realm-wins"
         },
         {
           "clientId": "realm-management",
