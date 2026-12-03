@@ -6,6 +6,7 @@
 | Method | live read-only kubectl sweep + repository analysis |
 | Scope | whole K3s cluster + GitOps repo (github.com/ebpro/gitops) |
 | Status | 50/50 ArgoCD apps Synced/Healthy |
+> **⚠️ Annoté 2026-12-03** — relevé daté du 2026-09-08, NON réécrit (ses valeurs restent la preuve de septembre). La section §16 porte la re-prise read-only du 2026-12-03 ; en cas de divergence entre §2-§13 et §16, §16 a raison pour l'ÉTAT, ce document reste la preuve de l'état de septembre.
 
 ## 1. Overview
 
@@ -696,3 +697,15 @@ git status --porcelain
 ```
 
 This document supersedes the 2026-08-20 snapshot in `docs/deep-audit.md`, which is retained as a historical record.
+
+## 16. Re-prise 2026-12-03 (sweep read-only, 10 appels bornés — la voie openssl+objets DOUBLE pour chaque cert)
+
+**Comptes corrigés (mesurés live)** : Applications **60** (59 Synced/Healthy + `alertmanager` OutOfSync/Healthy by-design ; `nexus` absent du registre) ; clusters CNPG **12** (+ `ci/link-shortener-ci-db`) ; ExternalSecrets **46**, Ready **46/46** ; Vault `sealed=False`, raft, v1.21.2, actif depuis 2026-11-13.
+
+**TLS — finding #3 ROOT-CAUSED et REFERMÉ sous un autre nom** : le trafic sert des Let's Encrypt valides jusqu'au **2027-02-02** (mesuré `openssl s_client` sur gitea/harbor) — émis par **l'ACME propre à Traefik en DNS-01 OVH** (`helm/releases/traefik/values.yaml`, certResolver `letsencrypt-ovh`, storage `/data/acme.json`), PAS par cert-manager : `gitea-tls`/`harbor-tls` sont `Ready=False/Expired` **depuis le 2026-10-04**, leurs Order/Challenge échouent en HTTP-01 avec `DNSSEC: RRSIGs Missing` sur la zone `ebruno.fr` (et les A ne résolvent qu'en LAN → HTTP-01 injoignable de toute façon) ; le ClusterIssuer n'a **aucun solver DNS-01**. Zéro consommateur des Secrets `gitea-tls`/`harbor-tls` (Ingress `secretName: null`, aucun `certSecret` d'IngressRoute). Conséquences : le « backstop cert-manager » est **mort par construction** ; tout le HTTPS dépend d'**un seul blob** `/data/acme.json`, **non sauvegardé** (Velero non installé : 0 CRD, 0 deploy, 0 App — les values git ne sont câblées à rien, le `❌ Planned` d'AGENTS.md est VALIDÉ) ; l'alerte `Expired` sur les deux Certificate est du bruit réel mais non-servi. Les CertificateRequest échoués « de septembre » sont en fait RE-CRÉÉS (02-12 et 03-12) : la boucle d'échec respire encore.
+
+**Findings de septembre, re-jugés** : **#1 CLOS** (`ScheduledBackup link-shortener-ci-db-backup` du git == appliqué live, `0 30 5 * * *`, backups `completed` dont un à 17 h) ; **#4 clos par rollout** (pod apicurio neuf 2 j, restartCount=0 — mais voir F-A) ; **#6 survit** (`velero-upgrade-crds` Terminating **149 j** ; mesuré contradictoire dans la même seconde : `get ns velero`→NotFound vs `get job -n velero`→rendu — classe ns-en-suppression retenu par finalizer, à trancher en lecture AVANT toute suppression) ; **#7 confirmé hors-GitOps** (deploy reloader : labels Helm seuls, zéro label/ `argocd`, zéro App — inadoptable sans import).
+
+**Nouveaux findings (2026-12-03)** : **F-A apicurio UI nue** — `https://apicurio.ebruno.fr/ui/` → **200 sans aucun challenge d'auth** (les chemins registry v2/v3 → 404 : la surface DONNÉES n'est pas exposée par ces chemins ; la racine fait **302 vers `http://`** — déclassement TLS dans la cible du redirect). Arbitrage humain : volontaire (registre de test) ou trou ; la voie motif B existe (fwd-auth, cf. reposilite). **F-B TLS single-point** : ci-dessus (`acme.json` unique, non backupé). **F-C nexus orphelin** : STS/pod 4/4 vivants (108 j), CronJob `sso-sync` `*/15` encore au crochet (dernier job 17:15:00Z `CreateContainerConfigError` ; suspect le Secret `keycloak-admin-creds` retiré par 97997e0 — non mesuré), vagues A/B non poussées.
+
+**Non mesuré (ne pas relire comme vérifié)** : contenu de `/data/acme.json` ; balayage complet des consommateurs des Secrets TLS ; cause exacte du CreateContainerConfigError ; les 51/32 restarts nexus-db/nexus-nexus3 ; flags live du déploiement Traefik (la config du resolver est prouvée par git + annotations d'Ingress + cert SERVIE, pas par les flags du conteneur).
