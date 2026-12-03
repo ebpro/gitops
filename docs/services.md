@@ -62,7 +62,7 @@ OIDC, ou root token (Secret K8s `vault-init`, break-glass). Chemins connus : `se
 OIDC est épinglé en base core après l'install — rotation Vault/Keycloak sans UPDATE DB = secret périmé côté Harbor.
 
 ### Nexus (+ Reposilite)
-> ⚠️ Nexus en cours de remplacement par Reposilite (décision 2026-12-02) — checklist: docs/nexus-decommission.md.
+> ⚠️ Nexus en cours de remplacement par Reposilite (décision 2026-12-02) — checklist: docs/nexus-decommission.md — inventaire 2026-12-03 : hosted VIDES prouvés au niveau admin ; rebase de la chaîne GitHub (shared-workflow→ci-utils-java) = prérequis de la poussée.
 
 Proxy Maven/npm. Humains : fwd-auth `Gap-Auth` → capability `rutauth`, groupes miroités /15 min (sso-sync). CI : Basic
 local via `nexus-api.ebruno.fr` (route sans fwd-auth). `settings.xml` : mirror `…/repository/maven-public`. Pièges :

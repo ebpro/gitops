@@ -70,7 +70,7 @@ DNS pattern: `<cluster-name>-rw.<namespace>.svc.cluster.local:5432` (read-write/
 |---|---|---|---|
 | `pact-broker-db` | `pact-broker` | 5Gi | 200 |
 | `sonarqube-db` | `sonarqube` | 20Gi | 400 |
-| `nexus-db` | `nexus` | 20Gi | 300 |
+| `nexus-db` | `nexus` | 20Gi — en fin de vie : étape 5 après soak Barman 14j | 300 |
 | `backstage-db` | `backstage` | 10Gi | 200 |
 | `keycloak-db` | `keycloak` | 20Gi | 500 |
 | `harbor-db` | `harbor` | 20Gi | 300 |
@@ -201,7 +201,7 @@ Platform is migrating to **Keycloak as single source of identity**. Central auth
 | Backstage | OIDC | ✅ | — |
 | Plane | OIDC/SAML | ✅ | — |
 | Microcks | Keycloak | ✅ | — |
-| Nexus OSS | RUT (`Gap-Auth`) | ✅ (RUT + sso-sync) | Local Basic for CI/break-glass |
+| Nexus OSS | RUT (`Gap-Auth`) | ⚠️ DÉMANTÈLEMENT EN COURS (docs/nexus-decommission.md ; push gated par le rebase ci-utils-java GitHub) | Local Basic — MORT mesuré 2026-12-03 (401×2, silence depuis des mois) |
 | SonarQube CE | HTTP header (`Gap-Auth`) | ✅ (native CE 26+ header SSO) | Manual permissions (Phase 1) |
 | Woodpecker CI | Gitea OAuth | ❌ | Gitea OAuth (indirect SSO via Keycloak) |
 
@@ -242,7 +242,7 @@ ArgoCD v3.5.1 logs in via Keycloak realm `platform`, client `argocd`. Two distin
 - **Built-in roles only:** `role:admin` and `role:readonly` are ArgoCD built-ins (implicit grants). `role:projects-admin` is NOT built-in — it grants nothing until defined with explicit `p,` lines in `argocd-rbac-cm` `policy.csv`, so the `platform-engineers` binding is currently inert.
 
 ### Nexus OSS SSO (RUT)
-Nexus has no native OIDC. SSO is achieved with a custom `rutauth` capability: oauth2-proxy emits a `Gap-Auth` header (Keycloak user email) which Nexus authenticates as a local user; authorization comes from local roles.
+**[EN DÉMANTELEMENT 2026-12-03 — cette section devient historique au push des commits e5a585c..97997e0 ; le remplacement est Reposilite, motif B — docs/services.md]** Nexus has no native OIDC. SSO is achieved with a custom `rutauth` capability: oauth2-proxy emits a `Gap-Auth` header (Keycloak user email) which Nexus authenticates as a local user; authorization comes from local roles.
 - Realms active order: `["rutauth-realm", "NexusAuthenticatingRealm"]` — local Basic is kept for in-cluster CI/machines and break-glass.
 - `nexus-nexus3-sso-sync` CronJob (every 15 min in `helm/releases/nexus/values.yaml` → `ssoSync`): mirrors `platform` realm group membership into local Nexus users + roles (`ssoSync.groups` mapping `group:role`), creates missing users with a random unusable password, prunes local users no longer in any mapped group. It never touches passwords; `ssoSync.protectedUsers` (admin, anonymous, machine accounts) are never pruned.
 - Capability PUT through the REST API requires the server-side `id` + `version` in the payload (otherwise 500 NPE); GET-by-id is 405 — merge from the `GET /capabilities` list (see `scripts/configure.sh`).
