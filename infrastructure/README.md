@@ -70,6 +70,11 @@ PostgreSQL instances are deployed via **CloudNativePG (CNPG)** operator as `Clus
 - CPU: 250m/500m (req/limit), Memory: 512Mi/1Gi
 - Service: `open-webui-db-rw`
 
+**link-shortener-ci-db** (`ci` namespace)
+- 4Gi PVC with `local-path` storage
+- 100 max connections
+- ScheduledBackup `0 30 5 * * *` — ajouté post-audit, finding #1 clos 2026-12-03
+
 ### CNPG Management
 - Managed via raw K8s manifests in `kubernetes/postgresql/`, synced by ArgoCD
 - ExternalSecrets for app-user credentials, Vault-backed
