@@ -62,7 +62,7 @@ OIDC, ou root token (Secret K8s `vault-init`, break-glass). Chemins connus : `se
 OIDC est épinglé en base core après l'install — rotation Vault/Keycloak sans UPDATE DB = secret périmé côté Harbor.
 
 ### Nexus (+ Reposilite)
-> ⚠️ Nexus en cours de remplacement par Reposilite (décision 2026-12-02) — checklist: docs/nexus-decommission.md — inventaire 2026-12-03 : hosted VIDES prouvés au niveau admin ; rebase de la chaîne GitHub (shared-workflow→ci-utils-java) : LA POUSSÉE EST FAITE SANS LUI — prérequis devenu dépannage urgent (§5).
+> ⚠️ Nexus en cours de remplacement par Reposilite (décision 2026-12-02) — checklist: docs/nexus-decommission.md — inventaire 2026-12-03 : hosted VIDES prouvés au niveau admin ; rebase de la chaîne GitHub (shared-workflow→ci-utils-java) : LA POUSSÉE EST FAITE SANS LUI — prérequis devenu dépannage urgent (§5). État 2026-12-03 : poussée du jour J faite (`acb05e7..91307c4`) ; cascade du release en attente vagues A/B (leçon finalizer — docs/nexus-decommission.md §6) ; hosted VIDES prouvés admin-level ; comptes CI morts 401 (la RUT local-basic ne servait plus la CI depuis des mois).
 
 Proxy Maven/npm. Humains : fwd-auth `Gap-Auth` → capability `rutauth`, groupes miroités /15 min (sso-sync). CI : Basic
 local via `nexus-api.ebruno.fr` (route sans fwd-auth). `settings.xml` : mirror `…/repository/maven-public`. Pièges :
@@ -70,6 +70,7 @@ negative-cache 15 min ; le host public n'est pas la vérité terrain. Reposilite
 `repo.ebruno.fr` via SSO (fwd-auth → Keycloak, depuis 2026-12-02) ; voie machine : `repo-api.ebruno.fr` (401-app sur
 `/api/*`, lecture artefacts anonyme — mesuré) ; CI en interne : `reposilite.reposilite.svc:8080` (tokens Vault,
 rotation `kubernetes/ci-rotation/`).
+ CI Maven de l'org (GitHub) : en attente du repoint du secret `MAVEN_PROXY_URL` → `https://repo-api.ebruno.fr/maven-central` (voie machine, lecture anonyme) — dépannage post-push, §6 de docs/nexus-decommission.md.
 
 ### SonarQube
 UI : header `Gap-Auth` (natif CE 26+, provisioning JIT — compte créé au premier login). CI : token `sonar-qa` (secret
@@ -78,7 +79,7 @@ changée (`/api/users/who_am_i` supprimé) ; tout reset de la DB efface grants e
 
 ### Pact Broker
 Contrats consumer-driven. UI derrière fwd-auth ; CI anonyme **in-cluster** (`http://pact-broker.pact-broker.svc`).
-Piège : `PACT_BROKER_BASE_URL` = double URL volontaire (in-cluster en premier, publique ensuite) — liens HAL et UI chacun chez eux.
+Piège : `PACT_BROKER_BASE_URL` = double URL volontaire (in-cluster en premier, publique ensuite) — liens HAL et UI chacun chez eux. État 2026-12-03 : write-user en place (Vault `secret/data/pact-broker-write-user` + ESO live) ; secrets GLOBAUX Woodpecker `PACT_BROKER_USERNAME`/`PASSWORD` créés par le seed-job (Complete 17:07:21Z). Flip basicAuth en attente du patch link-shortener + run vert (docs/pact-broker-flip-runbook.md).
 
 ### Plane
 Gestion de projet, login **Gitea OAuth** (pas de fwd-auth ; absent de `--whitelist-domain` — à corriger avant toute bascule).

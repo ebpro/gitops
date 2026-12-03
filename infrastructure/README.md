@@ -7,7 +7,7 @@ All database credentials and sensitive configuration are managed via External Se
 | Vault Path | Key | Used By |
 |---|---|---|
 | `secret/data/postgresql/harbor` | `password` | Harbor, harbor-postgresql |
-| `secret/data/postgresql/nexus` | `password` | Nexus, nexus-postgresql |
+| `secret/data/postgresql/nexus` | `password` | Nexus, nexus-postgresql — les ESO nexus-ci-credentials/keycloak-admin sont RETIRÉS (97997e0, inerts post-prune) ; ne reste que la chaîne DB nexus-postgresql (fin de vie étape 5) |
 | `secret/data/postgresql/keycloak` | `password` | Keycloak, keycloak-db |
 | `secret/data/postgresql/backstage` | `password` | Backstage, backstage-db |
 | ~~`secret/data/postgresql/pact-broker`~~ | `password` | RETIRÉ (3b65bc6, 2026-09-07) — le broker consomme le secret convention `pact-broker-db-app` géré par l'opérateur CNPG ; le dict Vault n'est câblé par aucun ESO |
@@ -17,6 +17,8 @@ All database credentials and sensitive configuration are managed via External Se
 | `secret/data/sonarqube/monitoring` | `passcode` | SonarQube |
 | `secret/data/backstage` | `jwtSecret` + `giteaToken` | Backstage |
 | `secret/data/keycloak` | `adminPassword` + `realmSecret` | Keycloak admin |
+| `secret/data/ci-runner` | `token` | Jobs one-shot via API Woodpecker (bot `ci-runner` — JAMAIS le compte humain) |
+| `secret/data/pact-broker-write-user` | `username` + `password` | ESO `pact-broker-write-user` (ns pact-broker) + job seed `pact-credentials-to-woodpecker` → globaux Woodpecker |
 
 ## CloudNativePG Clusters
 
@@ -35,6 +37,7 @@ PostgreSQL instances are deployed via **CloudNativePG (CNPG)** operator as `Clus
 - 300 max connections
 - CPU: 250m/500m (req/limit), Memory: 512Mi/1Gi
 - Service: `nexus-db-rw`
+- **En fin de vie** — étape 5 de docs/nexus-decommission.md, après soak Barman 14j.
 
 **backstage-db** (`backstage` namespace)
 - 10Gi PVC with `local-path` storage
