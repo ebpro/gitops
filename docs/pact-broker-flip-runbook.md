@@ -27,12 +27,26 @@
 
 ## 1. Préconditions humaines (avant le flip)
 
-1. **Pousser les 4 commits non poussés** (`22e3886`…`c0ada12`, inclus — `22e3886` retire les 9 Jobs `oidc-rotation` clos,
+1. ~~**Pousser les 4 commits non poussés** (`22e3886`…`c0ada12`, inclus — `22e3886` retire les 9 Jobs `oidc-rotation` clos,
    effet live propre sans lien avec pact), puis vérifier le Job `pact-write-user-setup` **Complete** : logs
    `vault-write: OK` + `len=58` + un `sha12=` (`kubectl logs job/pact-write-user-setup -n vault`) ; et
-   `kubectl get secret pact-broker-write-user -n pact-broker -o jsonpath='{.data}' | jq -r 'keys[]'` → les DEUX clés **par nom** (`username`, `password`), jamais décodées.
+   `kubectl get secret pact-broker-write-user -n pact-broker -o jsonpath='{.data}' | jq -r 'keys[]'` → les DEUX clés **par nom** (`username`, `password`), jamais décodées.~~
+   **✅ 2026-12-03 — REMPLIE et mesurée** : job `pact-write-user-setup` `succeeded=1`, startTime `2026-12-03T10:25:53Z` ;
+   logs `vault-write: OK keys=password,username` + `password: OK len=58 sha12=6e64ecc3df4d` ; Secret `pact-broker-write-user`
+   présent, 2 clés, owner=ExternalSecret ; apps `keycloak-realm` / `ci` / `ci-rotation` Synced/Healthy sur `f9bd309` ;
+   les 9 Jobs `oidc-rotation` prunés (la liste du ns `vault` ne contient plus que `setup`) ; `DatabaseRole` pact pruné ;
+   cluster CNPG `pact-broker-db` sain, ZÉRO restart (pod `db-1` inchangé depuis 2026-08-17).
 2. **Vérifier l'opérateur reloader VIVANT dans le cluster** (une lecture) : sans lui, le flip garde un **trigger
    manuel à la classe Harbor** pour chaque rotation future — le benefit « rotation → restart auto » en dépend.
+   **✅ 2026-12-03 — REMPLIE sous 3 nuances** :
+   - a. Le mécanisme reloader n'a **jamais déclenché de restart en prod** (aucun `last-restarted-on` au cluster) →
+        à la première rotation post-flip, **vérifier l'annotation sur le Deployment** ou retomber sur la classe
+        trigger manuel Harbor.
+   - b. Fenêtre `forbidden` mesurée **~05:1x-05:5x UTC quotidienne** (redémarrage apiserver k3s, cache RBAC froid —
+        4 occurrences en 3 semaines, pas un défaut de policy, `can-i yes` entre) : une rotation dans cette fenêtre
+        peut manquer le restart → **ne pas programmer le flip ni les rotations à cet horaire**, et relire (a) après chacune.
+   - c. reloader v1.4.21 (ns `reloader`, chart 2.2.16) **n'EST PAS managé par ArgoCD** (aucune App) — survit selfHeal,
+        ne survit pas un restore : dépendance implicite du runbook, à onboarder un jour.
 3. **Le patch app §2 appliqué et poussé SUR LES 5 BRANCHES**, ou mergé `main`→branches. Sinon toute branche
    réintroduit des écritures anonymes et le flip est un faux sentiment de sécurité.
 4. **Les 2 repo-secrets Woodpecker `PACT_BROKER_USERNAME` / `PACT_BROKER_PASSWORD` créés** (UI Settings → Secrets ;
