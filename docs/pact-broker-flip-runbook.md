@@ -5,6 +5,8 @@
 > audit Gitea des consommateurs, psql de `pact_broker`. Les `fichier:ligne` se re-calculent au grep avant chaque geste.
 > Règle maison : tout par git, **zéro commande live**. Le flip est un geste humain conditionné par §1 ; **ce commit ne touche aucune value**.
 
+> **Statut 2026-12-03 (mesuré)** : items de précondition 1, 2 et 4 — CLOS. Le 4 est clos par le job one-shot `kubernetes/keycloak-realm/pact-credentials-to-woodpecker-job.yaml` (Complete, startTime 2026-12-03T17:07:21Z, log `created PACT_BROKER_USERNAME` + `created PACT_BROKER_PASSWORD`, relançable idempotent). **Décision lead ratifiée** : les secrets sont des **GLOBAUX org 0** (le mot « repo-secrets » de l'item 4 est historiquement daté — `from_secret` résout le global, évite le multi-branches). RESTE : le patch link-shortener (§2, humain, éditeur Gitea) + UN run vert → alors seulement le commit C (bloc basicAuth dans `helm/releases/pact-broker/values.yaml` + bump `?v=5→6` dans `bootstrap/appset-helm.yaml`) et les 6 preuves §4. Fenêtre : éviter 05:1x–05:5x UTC.
+
 ## 0. État acquis (fait — ne pas refaire)
 
 - [x] **Oracle tgz chart 6.1.0** — digest `deaa2451…`, sha256 vérifié sur le paquet. `writeUser` = auth **en mémoire**,
