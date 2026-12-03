@@ -14,6 +14,10 @@
       `maven-central` + `maven-confluent` (proxies), `maven-public` (group drop-in du `maven-public` Nexus).
 - [x] Tokens CI provisionnés + en rotation : `kubernetes/ci-rotation/` — `rotation-cronjob.yaml` +
       `fanout-registry-configmap.yaml:33-52` (`ci-reader`, `ci-deployer`, racine management hors cycle), Vault `secret/data/reposilite`.
+- [x] **hosted VIDES PRÉALABLEMENT PROUVÉS (2026-12-03)** : anonyme items:[]+continuationToken:null sur les 3 hosted,
+      SONDE DE CONTRÔLE POSITIVE sur maven-central (la recherche n'est pas aveugle), comptes CI ESO 401×2, puis ADMIN
+      auth=200 counts 0/0/0 sans troncature ; **nexus-backup-s3 PRÉSENT** (3 clés, contenu non testé) ; /dev/sdb1 porte
+      d'autres locataires — le nettoyage PV est un geste d'hôte distinct, jamais un effet de bord du prune.
 
 ## 1. Consommateurs audités
 
@@ -68,3 +72,22 @@
 3. **`kubernetes/docker-hub/nexus/`** — n'est dans aucun chemin ArgoCD : orphelin hors-gitops, à purger avec le reste.
 4. **Purge DNS `nexus.ebruno.fr` / `nexus-api.ebruno.fr`** — geste de registre (OVH), hors git. La faire en bout de chaîne :
    un DNS orphelin sans route est un fantôme (cf. `harbor-api.ebruno.fr`, AGENTS.md).
+5. **orphelinat post-prune (étape 7.5)** : `kubernetes/observability/instrumentation-nexus.yaml` +
+   `nexus-metrics-username-secret.yaml` maintiendront le ns `nexus` VIDE en vie (`CreateNamespace=true` non supprimé
+   par ArgoCD) — à retirer dans la foulée du push, pas avant.
+
+## 5. Addendum GitHub — PRÉALABLE ABSOLU au push (mesuré 2026-12-03)
+
+**Chaîne mesurée** : `ebpro/gh-actions-shared-java` passe `--settings ci-utils-java/ci-settings.xml` en sous-module ;
+mirror `nexus-proxy → ${env.MAVEN_PROXY_URL}` ; secrets `NEXUS_*`. La valeur nexus de `MAVEN_PROXY_URL` est une
+**inférence forte, pas mesurée**.
+
+**Les 4 maillons de rebase** — aucun ne peut rester côté Nexus au moment du push qui prune :
+
+1. `ci-settings.xml` : mirror + server → `https://repo-api.ebruno.fr` (voie machine Reposilite, lecture maven anonyme prouvée) ;
+2. `shared-workflow` : env `NEXUS_*` retirés/renomés vers les `MAVEN_PROXY_*` déjà là et inutilisés ;
+3. secrets GitHub : valeur(s) à rebaser ;
+4. re-pins du sous-module par repo consommateur — **liste N NON CLOSE** (la commande `gh api search/code` a été rendue à l'humain).
+
+**Règle découverte** : un miroir dont les READS anonymes répondent et dont les PUSHES font 401 depuis des mois passe
+pour vivant — « le chemin de lecture répond » est un faux test de vie.
