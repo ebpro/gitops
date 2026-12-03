@@ -76,7 +76,9 @@
    `nexus-metrics-username-secret.yaml` maintiendront le ns `nexus` VIDE en vie (`CreateNamespace=true` non supprimé
    par ArgoCD) — à retirer dans la foulée du push, pas avant.
 
-## 5. Addendum GitHub — PRÉALABLE ABSOLU au push (mesuré 2026-12-03)
+## 5. Addendum GitHub — PRÉALABLE RATÉ : le push est passé avant (2026-12-03, acb05e7..91307c4) — les 4 maillons sont désormais du dépannage
+
+**Statut : Nexus pruné, mirror mort. Symptôme attendu : builds Maven GitHub en échec (mirror `nexus-proxy` injoignable). Les READS du cache qui faisaient croire le miroir vivant étaient le faux-test documenté ci-dessous.**
 
 **Chaîne mesurée** : `ebpro/gh-actions-shared-java` passe `--settings ci-utils-java/ci-settings.xml` en sous-module ;
 mirror `nexus-proxy → ${env.MAVEN_PROXY_URL}` ; secrets `NEXUS_*`. La valeur nexus de `MAVEN_PROXY_URL` est une

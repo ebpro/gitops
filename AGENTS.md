@@ -201,7 +201,7 @@ Platform is migrating to **Keycloak as single source of identity**. Central auth
 | Backstage | OIDC | ✅ | — |
 | Plane | OIDC/SAML | ✅ | — |
 | Microcks | Keycloak | ✅ | — |
-| Nexus OSS | RUT (`Gap-Auth`) | ⚠️ DÉMANTÈLEMENT EN COURS (docs/nexus-decommission.md ; push gated par le rebase ci-utils-java GitHub) | Local Basic — MORT mesuré 2026-12-03 (401×2, silence depuis des mois) |
+| Nexus OSS | RUT (`Gap-Auth`) | ⚠️ DÉMANTÈLEMENT EN COURS — POUSSÉ 2026-12-03 (8 commits acb05e7..91307c4) SANS rebase ci-utils-java préalable : builds Java GitHub en échec sur le mirror nexus-proxy jusqu'aux 4 maillons de docs/nexus-decommission.md §5 (décision humaine assumée au push) | Local Basic — MORT mesuré 2026-12-03 (401×2, silence depuis des mois) |
 | SonarQube CE | HTTP header (`Gap-Auth`) | ✅ (native CE 26+ header SSO) | Manual permissions (Phase 1) |
 | Woodpecker CI | Gitea OAuth | ❌ | Gitea OAuth (indirect SSO via Keycloak) |
 
