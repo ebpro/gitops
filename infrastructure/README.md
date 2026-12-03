@@ -10,7 +10,7 @@ All database credentials and sensitive configuration are managed via External Se
 | `secret/data/postgresql/nexus` | `password` | Nexus, nexus-postgresql |
 | `secret/data/postgresql/keycloak` | `password` | Keycloak, keycloak-db |
 | `secret/data/postgresql/backstage` | `password` | Backstage, backstage-db |
-| `secret/data/postgresql/pact-broker` | `password` | Pact Broker, pact-broker-db (CNPG `pactbroker` app user) |
+| ~~`secret/data/postgresql/pact-broker`~~ | `password` | RETIRÉ (3b65bc6, 2026-09-07) — le broker consomme le secret convention `pact-broker-db-app` géré par l'opérateur CNPG ; le dict Vault n'est câblé par aucun ESO |
 | `secret/data/postgresql/link-shortener` | `url` + `username` + `password` | link-shortener deployment, link-shortener-db (CNPG `linkshortener` app user) |
 | `secret/data/velero/s3` | `accessKeyId` + `secretAccessKey` | Velero |
 | `secret/data/grafana` | `adminPassword` | Kube-Prometheus-Stack |

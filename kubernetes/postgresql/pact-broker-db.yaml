@@ -7,18 +7,11 @@ metadata:
 spec:
   instances: 1
 
+  # role + password gérés par initdb.owner → secret -app opérateur ; managed: était un reliquat mort pointant un secret inexistant (-ap typo)
   bootstrap:
     initdb:
       database: pact_broker
       owner: pactbroker
-
-  managed:
-    roles:
-      - name: pactbroker
-        ensure: present
-        login: true
-        passwordSecret:
-          name: pact-broker-db-ap
 
   backup:
     retentionPolicy: "14d"
