@@ -181,6 +181,8 @@ spec:
   template:
     metadata:
       name: '{{app}}'
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
       annotations:
         argocd.argoproj.io/sync-wave: '{{syncWave}}'
     spec:
