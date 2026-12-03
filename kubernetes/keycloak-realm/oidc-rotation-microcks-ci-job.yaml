@@ -105,10 +105,10 @@ spec:
                   except Exception as e:
                       print(f"ci-runner: GET Vault 404/absent ({type(e).__name__}) — AUCUNE ecriture effectuee")
                       sys.exit(1)
-                  if not str(crun.get("woodpeckerToken", "")).strip():
-                      print(f"ci-runner: cle 'woodpeckerToken' absente ou vide keys={','.join(sorted(crun))} — AUCUNE ecriture")
+                  if not str(crun.get("token", "")).strip():
+                      print(f"ci-runner: cle 'token' absente ou vide keys={','.join(sorted(crun))} — AUCUNE ecriture")
                       sys.exit(1)
-                  wp_tok = crun["woodpeckerToken"]
+                  wp_tok = crun["token"]
 
                   # 3) rotation cote Vault : seul clientSecret est remplace, relecture = preuve
                   new = secrets.token_urlsafe(43)
