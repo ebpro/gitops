@@ -1,0 +1,120 @@
+# Job d'AMORCAGE du dict Vault `secret/data/pact-broker-write-user` : pré-requis du FLIP basicAuth du
+# broker pact (chart 6.1.0, `broker.config.basicAuth.writeUser` — le flip des values est un commit
+# distinct, conditionné par l'audit pact publishers en cours). Design oracle tgz 6.1.0 (2026-12-03) :
+# writeUser = auth EN MÉMOIRE portée par l'env du Deployment ; aucun user dans la base `pact_broker`,
+# aucun Job côté chart, et le chart ne crée AUCUN Secret — d'où CE job + l'ExternalSecret qui le suit,
+# les 3 clés existingSecret/existingSecretUsernameKey/existingSecretPasswordKey devant être renseignées
+# ENSEMBLE au flip (leurs défauts vides → secretKeyRef invalide → rejet bruyant, jamais un fallback).
+# Idempotence : GET 404 = dict NEUF à créer avec les DEUX clés (username = constante en dur, un login
+# n'est pas un secret ; password = token_urlsafe(43) → 58 chars) ; dict déjà posé avec un password =
+# NOOP strict, jamais réécrit — divergence assumée avec le pilote (re-run d'une rotation la pourrit).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pact-write-user-setup
+  namespace: vault
+  labels:
+    app.kubernetes.io/name: pact-write-user-setup
+    app.kubernetes.io/component: pact-broker-write-user
+spec:
+  # PAS de ttlSecondsAfterFinished : sous selfHeal le GC supprimerait l'objet, ArgoCD le recréerait et
+  # le Job re-tournerait. Patron des Jobs one-shot de ce repo : Completed persiste sans TTL.
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+      containers:
+        - name: setup
+          image: python:3.12-alpine
+          env:
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: vault-init
+                  key: root_token
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          command:
+            - python
+            - "-c"
+            - |
+              import hashlib, json, os, secrets, sys
+              import urllib.request
+
+              VAULT = "http://vault-active.vault.svc.cluster.local:8200"
+              VT = os.environ["VAULT_TOKEN"]
+              USERNAME = "ci-pact-writer"
+              VPATH = f"{VAULT}/v1/secret/data/pact-broker-write-user"
+
+              def jcall(url, method="GET", payload=None, headers=None):
+                  data = json.dumps(payload).encode() if payload is not None else None
+                  h = {"Accept": "application/json"}
+                  h.update(headers or {})
+                  if data is not None:
+                      h["Content-Type"] = "application/json"
+                  req = urllib.request.Request(url, data=data, headers=h, method=method)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                  return json.loads(raw) if raw else {}
+
+              def sha12(s):
+                  return hashlib.sha256(s.encode()).hexdigest()[:12]
+
+              try:
+                  # 1) etat du dict cible. 404 = branche creation (celle du pilote microcks-app, seul
+                  #    de la campagne a creer un dict neuf) ; toute autre erreur = abort.
+                  try:
+                      cur = jcall(VPATH, headers={"X-Vault-Token": VT})["data"]["data"]
+                  except Exception as e:
+                      if getattr(e, "code", None) != 404:
+                          raise
+                      cur = {}
+
+                  # 2) DIVERGENCE vs le pilote rotation : un password deja pose n'est JAMAIS reecrit.
+                  #    Le re-run de ce Job est un no-op prouve (len/sha12 relus depuis Vault).
+                  if cur.get("password"):
+                      print(f"idempotent: dict exists keys={','.join(sorted(cur))}")
+                      print(f"password: PRESERVED len={len(cur['password'])} "
+                            f"sha12={sha12(cur['password'])}")
+                      print("vault-write: NOOP")
+                      sys.exit(0)
+
+                  # 3) un login different dans un dict existant = derive : on n'ecrase pas, on sort.
+                  if "username" in cur and cur["username"] != USERNAME:
+                      print(f"keys={','.join(sorted(cur))} username=DRIFT expected={USERNAME}")
+                      sys.exit(1)
+
+                  # 4) RMW conservatif : les cles deja presentes survivent, seules username/password
+                  #    sont posees. token_urlsafe(43) -> 58 chars (base64url sans padding).
+                  new = secrets.token_urlsafe(43)
+                  cur["username"] = USERNAME
+                  cur["password"] = new
+                  jcall(VPATH, method="PUT", payload={"data": cur}, headers={"X-Vault-Token": VT})
+
+                  # 5) relecture = preuve : ce qui est logge vient de Vault, pas de la memoire. Rien du
+                  #    password ne sort a part len/sha12 (regle prefix6, AGENTS.md).
+                  got = jcall(VPATH, headers={"X-Vault-Token": VT})["data"]["data"]
+                  pw = got.get("password", "")
+                  ok = pw == new and got.get("username") == USERNAME
+                  print(f"username: {got.get('username')}")
+                  print(f"password: {'OK' if ok else 'MISMATCH'} len={len(pw)} sha12={sha12(pw)}")
+                  print(f"vault-write: {'OK' if ok else 'MISMATCH'} keys={','.join(sorted(got))}")
+                  if not ok:
+                      sys.exit(1)
+              except Exception as e:
+                  # type + message tronque : JAMAIS un body de reponse
+                  print(f"ERROR {type(e).__name__}: {str(e)[:200]}")
+                  sys.exit(1)
