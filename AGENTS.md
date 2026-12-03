@@ -91,6 +91,7 @@ DNS pattern: `<cluster-name>-rw.<namespace>.svc.cluster.local:5432` (read-write/
 4. Secret inspection: `kubectl get secret <name> -n <ns> -o jsonpath='{.data.<key>}' | base64 -d` (mind unencoded special characters in connection strings — see Troubleshooting Patterns)
 
 ## Troubleshooting Patterns
+- **Supprimer une Application ArgoCD sans `resources-finalizer.argocd.argoproj.io` n'ORPHELINE le workload — il ne le prune PAS** (mesuré 2026-12-03, nexus : pod+STS+CronJob en échec périodique survécus 43 min+ au retrait de l'App, registry propre, ns Actif ; correction = ré-créer l'App → adoption via tracking-id → re-supprimer AVEC finalizer). Tous les bootstrap-apps portent le finalizer depuis `5b302af`. Un ns peut survivre volontairement à son app (orphelinat observability nexus = étape 7.5 de docs/nexus-decommission.md) : « ns Actif après prune » n'est pas une anomalie en soi, `kubectl get sts,deploy -n <ns>` si.
 - **App stuck in Progressing**: Check pod logs, then check resource status
 - **App OutOfSync**: `kubectl argocd app <app> diff` to see drift, fix in git
 - **ArgoCD not picking up changes**: Verify the full reconciliation chain: `gitops-platform` (sync status) → `helm-apps`/`kubernetes-manifests` AppSets → individual Application → live resource. If AppSet wasn't updated, refresh `gitops-platform`: `kubectl annotate application gitops-platform -n argocd argocd.argoproj.io/refresh=hard --overwrite`. If Application wasn't updated, annotate it similarly. **Never patch the live resource** — fix the source files, commit, push, and refresh the chain.
