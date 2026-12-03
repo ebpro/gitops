@@ -31,7 +31,7 @@
 | opencode | https://opencode.ebruno.fr | fwd-auth (client `proxy`) | UI web OpenCode |
 | link-shortener | https://link.ebruno.fr | Keycloak (OIDC) | raccourcisseur de liens interne |
 | Open WebUI | https://openwebui.ebruno.fr | Keycloak OIDC **natif dans l'app** (`ENABLE_OAUTH_SIGNUP=true`, provider `platform` ; signup local fermé) ; admin local via Secret | interface LLM |
-| Apicurio | https://apicurio.ebruno.fr | **AUCUNE auth en git** — route nue, aucun middleware, aucun env OIDC/`REGISTRY_AUTH` (`kubernetes/ingress/apicurio-ingress.yaml`, `kubernetes/declarative/apicurio.yaml`) | registre de schémas d'API — exposition nue = décision à prendre |
+| Apicurio | https://apicurio.ebruno.fr | fwd-auth motif B (depuis 2026-12-04 ; avant : route nue mesurée) — middlewares `apicurio-middleware.yaml` + annotation `router.middlewares` sur l'Ingress + bypass `/oauth2/` (IngressRoute priority 20, précédent reposilite) | registre de schémas d'API — humains via Keycloak (client `proxy`) |
 
 ## 2. Fiches services
 
@@ -100,7 +100,7 @@ décision 2026-11-29 ; le DNS résout partout, c'est la route qui filtre). **Lok
 ### Backstage · Microcks · opencode · link-shortener
 Backstage : portail + catalogue (`kubernetes/backstage-catalog/`), SSO. Microcks : mocking d'API, clients `microcks*`, gRPC sur
 route Content-Type. opencode : pure app fwd-auth — son callback doit figurer exactement dans les redirectUris du client `proxy`
-(dérive restée silencieuse ≥12 j ; canari `SSOCanaryRedirectDrift`). link-shortener : Quarkus OIDC. Divers : `openwebui` = OIDC natif Keycloak dans l'app (signup fermé) ; `apicurio` = **AUCUNE auth en git** (route nue — décision d'exposition à prendre) ; `oauth2proxy.ebruno.fr` (callback central, infra).
+(dérive restée silencieuse ≥12 j ; canari `SSOCanaryRedirectDrift`). link-shortener : Quarkus OIDC. Divers : `openwebui` = OIDC natif Keycloak dans l'app (signup fermé) ; `apicurio` = sous fwd-auth motif B depuis 2026-12-04 (avant : route nue mesurée — voir §1) ; `oauth2proxy.ebruno.fr` (callback central, infra).
 
 <!-- Sources §1-2 : routes = kubernetes/ingress/*.yaml (Host()/hosts), kubernetes/opencode/ingress.yaml, bootstrap/app-reposilite.yaml,
 helm/releases/microcks/values.yaml ; auth & pièges = AGENTS.md, docs/cluster.md §5/7/8/10 ; LAN = kubernetes/ingress/{prometheus,alloy}-lan-middleware.yaml. -->
@@ -110,7 +110,7 @@ helm/releases/microcks/values.yaml ; auth & pièges = AGENTS.md, docs/cluster.md
 1. **SSO natif Keycloak** — l'app redirige vers `keycloak.ebruno.fr` (realm `platform`) : ArgoCD, Harbor, Gitea, Grafana,
    Vault, Backstage, Microcks, Matrix, link-shortener ; Woodpecker et Plane *via Gitea*. Un compte unique, créé par un admin.
 2. **fwd-auth oauth2-proxy** — middleware Traefik `fwd-auth` → oauth2-proxy → header `Gap-Auth` (email) injecté en
-   upstream. Exactement 4 apps : **sonarqube, pactbroker, opencode, repo** (mesuré `--whitelist-domain` ×4, kubernetes/oauth2-proxy/oauth2-proxy.yaml:51-54 ; nexus retiré 2026-12-03 avec sa route ; repo ajouté 2026-12-02). Fragilité = les redirectUris du client Keycloak
+   upstream. Exactement 5 apps : **sonarqube, pactbroker, opencode, repo, apicurio** (mesuré `--whitelist-domain` ×5, kubernetes/oauth2-proxy/oauth2-proxy.yaml:51-55 ; nexus retiré 2026-12-03 avec sa route ; repo ajouté 2026-12-02 ; apicurio ajouté 2026-12-04 — motif B COMPLET avec bypass /oauth2/, précédent reposilite). Fragilité = les redirectUris du client Keycloak
    `proxy` : une dérive = `invalid_redirect_uri` silencieux, d'où les canaries blackbox SSO déployés 2026-11-30.
 3. **Comptes locaux / machines** — robots CI (`robot$…`, PAT Gitea, `sonar-qa`) et break-glass (admin Keycloak, root Vault,
    loopback `Gap-Auth` sur SonarQube/Nexus). Uniquement des emplacements à montrer (Vault `secret/data/...`), jamais des valeurs.
