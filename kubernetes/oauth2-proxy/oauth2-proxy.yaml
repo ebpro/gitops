@@ -52,6 +52,7 @@ spec:
             - --whitelist-domain=pactbroker.ebruno.fr
             - --whitelist-domain=opencode.ebruno.fr
             - --whitelist-domain=repo.ebruno.fr
+            - --whitelist-domain=apicurio.ebruno.fr
             - --reverse-proxy=true
             - --skip-auth-route=/ready
             - --skip-auth-route=/healthz

@@ -578,6 +578,35 @@ spec:
 apiVersion: monitoring.coreos.com/v1
 kind: Probe
 metadata:
+  name: sso-canary-proxy-apicurio
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    sso_canary: client
+    sso_client: proxy
+spec:
+  jobName: sso-canary
+  module: sso-login
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      labels:
+        sso_canary: client
+        sso_client: proxy
+      static:
+        # URI littérale https://apicurio.ebruno.fr/oauth2/callback — paire (client
+        # proxy, ce callback) enregistrée dans les DEUX sources keycloak par le
+        # commit amont ; saine = 200, dérive = 400 'Invalid parameter: redirect_uri'.
+        - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=proxy&redirect_uri=https%3A%2F%2Fapicurio.ebruno.fr%2Foauth2%2Fcallback&response_type=code&scope=openid&state=canary"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
   name: sso-canary-synapse
   namespace: kube-prometheus
   labels:
