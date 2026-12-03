@@ -1014,7 +1014,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "ROTATED-2026-11-30-PENDING-ROTATION-source-of-truth-Vault-secret-oidc-gitea-live-realm-wins"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-gitea-live-realm-wins"
         },
         {
           "clientId": "grafana",
@@ -1059,7 +1059,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "ROTATED-2026-11-30-PENDING-ROTATION-source-of-truth-Vault-secret-oidc-grafana-live-realm-wins"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-grafana-live-realm-wins"
         },
         {
           "clientId": "harbor",
