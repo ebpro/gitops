@@ -49,7 +49,6 @@ spec:
             - --pass-access-token
             - --skip-provider-button
             - --whitelist-domain=sonarqube.ebruno.fr
-            - --whitelist-domain=nexus.ebruno.fr
             - --whitelist-domain=pactbroker.ebruno.fr
             - --whitelist-domain=opencode.ebruno.fr
             - --whitelist-domain=repo.ebruno.fr
