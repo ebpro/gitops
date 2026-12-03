@@ -93,3 +93,17 @@ mirror `nexus-proxy → ${env.MAVEN_PROXY_URL}` ; secrets `NEXUS_*`. La valeur n
 
 **Règle découverte** : un miroir dont les READS anonymes répondent et dont les PUSHES font 401 depuis des mois passe
 pour vivant — « le chemin de lecture répond » est un faux test de vie.
+
+## 6. Post-push J+0 — mesuré 2026-12-03 (sweep de la vague acb05e7..91307c4)
+
+**Descendu propre (6/7)** : registre 60 apps, App nexus NotFound, gitops-platform Synced sur 91307c4 ; sondes 35 (24 sso-canary + 11 edge), séries nexus disparues de Prometheus au scrape suivant (36→35) ; oauth2-proxy pod neuf 17:10:06Z avec whitelist 4 hosts ; ingress/middleware nexus absents ; jobs one-shot ns vault propres (seed seul, les 2 retirés partis).
+
+**Anomalie unique — le prune n'a pas pruné** : sans `resources-finalizer.argocd.argoproj.io`, le retrait de l'App a ORPHELINÉ le release : STS/pod 4/4/services vivants, `deletionTimestamp=None` à 43 min post-push, observedGeneration figé depuis 2026-08-17, et le CronJob `nexus-nexus3-sso-sync` échoue toutes les 15 min (`CreateContainerConfigError: secret "keycloak-admin-creds" not found`, coupé par 97997e0). Rien dans le git de l'époque ne pouvait nettoyer ça. Leçon systémique → loi dans AGENTS.md (Troubleshooting) + finalizers posés par 5b302af (plane/vault/templates AppSets).
+
+**Remédiation en 2 vagues locales** : A = `d619dcc` (App ré-introduite AVEC finalizer → ArgoCD RÉ-ADOPTE les orphelins via leurs tracking-id intacts) ; B = `171fcaf` (suppression → cascade réelle, PVC `data-nexus-nexus3-0` inclus — hosted=0 prouvé admin-level e5a585c) + `5b302af`/`724557d`/`6e61efa`. GARDE : pousser B sans avoir PRUVÉ l'adoption de A re-orphanne (l'atomicité ici est l'ennemie) : `git push origin d619dcc:main` → vérif App Synced/objets repris → `git push origin main`.
+
+**Checklist chiffrée** : étapes 1-4 POUSSÉES (fichiers retirés du git) — la cascade des ressources du release est en attente des vagues A/B ; étape 5 (chaîne DB `nexus-db*`) intacte par design, après soak Barman 14j ; étape 6 velero intacte ; étape 7 (DNS `nexus.ebruno.fr`) = geste hors-git ; étape 7.5 orphelinat observability (`instrumentation-nexus.yaml` + `nexus-metrics-username-secret.yaml` = les 2 objets qui maintiennent le ns `nexus` VIDE vivant) — à retirer APRÈS la cascade, pas avant.
+
+**CI GitHub — statut réel** : la poussée a devancé le rebase §5 ; le dépannage tient dans UN secret : `MAVEN_PROXY_URL` → `https://repo-api.ebruno.fr/maven-central` (le settings consomme l'ENV, pas l'URL littérale → les maillons 1/2/4 deviennent du rangement, pas l'urgence). Trap : si un build fait 401 après le repoint, vider les secrets `NEXUS_USERNAME`/`NEXUS_PASSWORD` — la lecture Reposilite est anonyme, le Basic mort ferait fuir un 401.
+
+**FAIT DÉCLARÉ par l'humain (2026-12-03, non mesuré par les agents)** : l'org GitHub `ebpro` est en plan Free au lieu de Pro ; résolution en cours. IMPACT SUPPOSÉ (étiqueté comme supposition, à confirmer) : les secrets GitHub Actions au niveau ORG (classe de `MAVEN_PROXY_URL` si elle y vit) peuvent être gated par le plan — repli documenté : définir le secret par repo consommateur.
