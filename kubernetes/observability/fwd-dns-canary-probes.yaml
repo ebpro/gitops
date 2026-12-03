@@ -1,7 +1,7 @@
 # Lot B edge-canaries — Probes prometheus-operator (CRD monitoring.coreos.com/v1).
 #
 # Trois classes, oracle mesuré 2026-12-01 :
-#  * fwd (5 sondes) : les 4 apps derrière oauth2-proxy (sonarqube/nexus/pactbroker/
+#  * fwd (4 sondes) : les 3 apps derrière oauth2-proxy (sonarqube/pactbroker/
 #    opencode, racines) répondent 302 avec Location → authorize Keycloak portant
 #    leur propre redirect_uri ; oauth2-proxy lui-même répond 401 sur /oauth2/auth
 #    sans session. Le 302/401 attendu EST le preuve que le fwd-auth est en place :
@@ -53,33 +53,6 @@ spec:
         edge_target: sonarqube
       static:
         - "https://sonarqube.ebruno.fr/"
----
-apiVersion: monitoring.coreos.com/v1
-kind: Probe
-metadata:
-  name: edge-fwd-nexus
-  namespace: kube-prometheus
-  labels:
-    release: kube-prometheus
-    edge_canary: fwd
-    edge_target: nexus
-spec:
-  jobName: edge-canary
-  module: fwd-nexus
-  interval: 60s
-  scrapeTimeout: 10s
-  prober:
-    url: blackbox.kube-prometheus:9115
-    scheme: HTTP
-    path: /probe
-  targets:
-    staticConfig:
-      labels:
-        release: kube-prometheus
-        edge_canary: fwd
-        edge_target: nexus
-      static:
-        - "https://nexus.ebruno.fr/"
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: Probe

@@ -52,17 +52,6 @@ data:
             - header: Location
               allow_missing: false
               regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)sonarqube\.ebruno\.fr'
-      fwd-nexus:
-        prober: http
-        timeout: 8s
-        http:
-          valid_status_codes: [302]
-          follow_redirects: false
-          preferred_ip_protocol: ip4
-          fail_if_header_not_matches:
-            - header: Location
-              allow_missing: false
-              regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)nexus\.ebruno\.fr'
       fwd-pactbroker:
         prober: http
         timeout: 8s
@@ -207,7 +196,7 @@ spec:
         app.kubernetes.io/name: prometheus-blackbox-exporter
       # Édit du blob modules sans helm ⇒ reload manuel : bumpers cette valeur à 3, 4…
       annotations:
-        configRevision: "2"
+        configRevision: "3"
     spec:
       securityContext:
         runAsNonRoot: true
