@@ -2,6 +2,7 @@
 
 > Généré 2026-12-01 depuis git (tip `9e3d52d`) + AGENTS.md. **Source = le repo ; vérité vivante = le cluster** :
 > cette page décrit l'intention commise en GitOps, pas un état vérifié en runtime — en cas de divergence, le cluster a raison.
+> **Révisé 2026-12-03** (git tip `4965637`) : ligne Nexus retirée du vivant, fwd-auth 5→4, hosts `garage`/`short` ajoutés, les « à confirmer » résolus par preuve fichier.
 
 ## 1. Table maître
 
@@ -13,8 +14,10 @@
 | Keycloak | https://keycloak.ebruno.fr | console admin | SSO central, realm `platform` |
 | Vault | https://vault.ebruno.fr | Keycloak (OIDC) / root (break-glass) | coffre à secrets de la plateforme |
 | Harbor | https://harbor.ebruno.fr | Keycloak ; API `/v2/` native `401 Bearer` | registre d'images OCI |
-| Nexus ⚠️ en cours de remplacement par Reposilite (décision 2026-12-02) — checklist: docs/nexus-decommission.md | https://nexus.ebruno.fr · `nexus-api` | fwd-auth `Gap-Auth` ; Basic local (CI) | proxy d'artefacts Maven/npm |
+| Nexus ⚠️ RETIRÉ DU GIT 2026-12-03 (routes + App + ESO CI supprimés ; docs/nexus-decommission.md) | plus aucune route (`nexus.ebruno.fr` = DNS orphelin, purge = étape 7) | — (fwd-auth retiré ; Basic local MORT mesuré 401×2) | proxy d'artefacts — démantèlement en cours |
 | Reposilite | https://repo.ebruno.fr (humains) · `repo-api.ebruno.fr` (voie machine — route + DNS en place depuis 2026-12-02) | humains : SSO fwd-auth → Keycloak ; `repo-api` : 401-app sur `/api/*`, lecture artefacts anonyme (mesuré) ; CI interne : tokens Vault | dépôt Maven — remplacera Nexus (checklist: docs/nexus-decommission.md) |
+| Garage | https://garage.ebruno.fr (+ buckets `*.web.ebruno.fr`) | API S3 signée AWS (clés Vault — `helm/releases/garage/values.yaml:21,57`) | objet-store S3 — cible des backups CNPG |
+| link-shortener (2ᵉ hôte) | https://short.ebruno.fr | aucune auth déclarée en git sur CETTE route (values du chart, `helm/releases/link-shortener/values.yaml:21`) | seconde entrée de la même app Quarkus |
 | SonarQube | https://sonarqube.ebruno.fr · `sonarqube-api` | fwd-auth `Gap-Auth` ; token CI | analyse statique / quality gates |
 | Backstage | https://backstage.ebruno.fr | Keycloak (OIDC) | portail développeur, catalogue de services |
 | Grafana | https://grafana.ebruno.fr | Keycloak (OIDC) | dashboards ; porte d'entrée logs & traces |
@@ -27,20 +30,20 @@
 | Pact Broker | https://pactbroker.ebruno.fr | fwd-auth (UI) ; anonyme in-cluster (CI) | contrats consumer-driven |
 | opencode | https://opencode.ebruno.fr | fwd-auth (client `proxy`) | UI web OpenCode |
 | link-shortener | https://link.ebruno.fr | Keycloak (OIDC) | raccourcisseur de liens interne |
-| Open WebUI | https://openwebui.ebruno.fr | à confirmer | interface LLM |
-| Apicurio | https://apicurio.ebruno.fr | à confirmer | registre de schémas d'API |
+| Open WebUI | https://openwebui.ebruno.fr | Keycloak OIDC **natif dans l'app** (`ENABLE_OAUTH_SIGNUP=true`, provider `platform` ; signup local fermé) ; admin local via Secret | interface LLM |
+| Apicurio | https://apicurio.ebruno.fr | **AUCUNE auth en git** — route nue, aucun middleware, aucun env OIDC/`REGISTRY_AUTH` (`kubernetes/ingress/apicurio-ingress.yaml`, `kubernetes/declarative/apicurio.yaml`) | registre de schémas d'API — exposition nue = décision à prendre |
 
 ## 2. Fiches services
 
 ### Gitea
 Compte Keycloak suffit : le premier login OIDC crée le compte local (auto-registration). Clonage HTTPS, ou SSH après
-déclaration de la clé dans le profil (port SSH : à confirmer). Piège : Gitea 1.26 ne migre pas les clients OAuth hérités
+déclaration de la clé dans le profil (SSH : **aucune route git-managed** — `service.type: ClusterIP` port 3000, `SSH_LISTEN_PORT: 22` interne seul, aucune NodePort/LB/TCPRoute : le clonage SSH n'est pas exposé par le repo). Piège : Gitea 1.26 ne migre pas les clients OAuth hérités
 (`redirect_uris` JSON, secret bcrypt) — une ligne legacy cassée emporte les logins Woodpecker et Plane.
 
 ### Woodpecker CI
 Login « via Gitea » (pas d'OIDC natif). Pour un dépôt : activer le repo dans l'UI puis pousser `.woodpecker.yaml` ; secrets par
 repo (robot Harbor, token `sonar-qa`…) via l'UI/CLI. Piège : le token Gitea du login expire (~1 an, config actuelle) et n'est
-jamais refresh → toutes les pipelines meurent d'un coup ; fix = PAT longue durée (AGENTS.md). Agents : gRPC `woodpecker.ebruno.fr:443` (route Traefik `Content-Type: application/grpc`).
+jamais refresh → toutes les pipelines meurent d'un coup ; fix = PAT longue durée (AGENTS.md). Admins (values déployées) : `bruno` + le bot `ci-runner`. Agents : gRPC `woodpecker.ebruno.fr:443` (route Traefik `Content-Type: application/grpc`).
 
 ### ArgoCD
 Login Keycloak, rôles par groups. **Le cluster ne se modifie que par git** (Golden Rules — jamais de `kubectl apply`).
@@ -49,7 +52,7 @@ Pièges : binding `platform-engineers` inerte (`role:projects-admin` non built-i
 
 ### Keycloak
 Le realm `platform` porte toutes les identités (users, groups, clients). Comptes créés par les admins —
-**self-registration à confirmer** (le repo n'en montre aucune) ; le reconciler (CronJob */15) re-PUT les clients,
+**self-registration désactivée** (`registrationAllowed: false`, realm — `kubernetes/keycloak-realm/platform-realm-configmap.yaml:36`) ; le reconciler (CronJob */15) re-PUT les clients,
 redirectUris inclus. Pièges : import `IGNORE_EXISTING` (le live ne se resync pas du git seul) ; KC 26.x exige firstName/lastName.
 
 ### Vault
@@ -79,7 +82,7 @@ changée (`/api/users/who_am_i` supprimé) ; tout reset de la DB efface grants e
 
 ### Pact Broker
 Contrats consumer-driven. UI derrière fwd-auth ; CI anonyme **in-cluster** (`http://pact-broker.pact-broker.svc`).
-Piège : `PACT_BROKER_BASE_URL` = double URL volontaire (in-cluster en premier, publique ensuite) — liens HAL et UI chacun chez eux. État 2026-12-03 : write-user en place (Vault `secret/data/pact-broker-write-user` + ESO live) ; secrets GLOBAUX Woodpecker `PACT_BROKER_USERNAME`/`PASSWORD` créés par le seed-job (Complete 17:07:21Z). Flip basicAuth en attente du patch link-shortener + run vert (docs/pact-broker-flip-runbook.md).
+Piège : `PACT_BROKER_BASE_URL` = double URL volontaire (in-cluster en premier, publique ensuite) — liens HAL et UI chacun chez eux. État 2026-12-03 : write-user en place (Vault `secret/data/pact-broker-write-user` + ESO live) ; secrets GLOBAUX Woodpecker `PACT_BROKER_USERNAME`/`PASSWORD` créés par le seed-job (Complete 17:07:21Z). Flip basicAuth en attente du patch link-shortener + run vert (docs/pact-broker-flip-runbook.md). NB valeurs : `helm/releases/pact-broker/values.yaml` ne porte AUCUNE clé basicAuth — le flip C est un AJOUT de bloc, pas une bascule.
 
 ### Plane
 Gestion de projet, login **Gitea OAuth** (pas de fwd-auth ; absent de `--whitelist-domain` — à corriger avant toute bascule).
@@ -97,7 +100,7 @@ décision 2026-11-29 ; le DNS résout partout, c'est la route qui filtre). **Lok
 ### Backstage · Microcks · opencode · link-shortener
 Backstage : portail + catalogue (`kubernetes/backstage-catalog/`), SSO. Microcks : mocking d'API, clients `microcks*`, gRPC sur
 route Content-Type. opencode : pure app fwd-auth — son callback doit figurer exactement dans les redirectUris du client `proxy`
-(dérive restée silencieuse ≥12 j ; canari `SSOCanaryRedirectDrift`). link-shortener : Quarkus OIDC. Divers : `openwebui`/`apicurio` (accès à confirmer), `oauth2proxy.ebruno.fr` (callback central, infra).
+(dérive restée silencieuse ≥12 j ; canari `SSOCanaryRedirectDrift`). link-shortener : Quarkus OIDC. Divers : `openwebui` = OIDC natif Keycloak dans l'app (signup fermé) ; `apicurio` = **AUCUNE auth en git** (route nue — décision d'exposition à prendre) ; `oauth2proxy.ebruno.fr` (callback central, infra).
 
 <!-- Sources §1-2 : routes = kubernetes/ingress/*.yaml (Host()/hosts), kubernetes/opencode/ingress.yaml, bootstrap/app-reposilite.yaml,
 helm/releases/microcks/values.yaml ; auth & pièges = AGENTS.md, docs/cluster.md §5/7/8/10 ; LAN = kubernetes/ingress/{prometheus,alloy}-lan-middleware.yaml. -->
@@ -107,7 +110,7 @@ helm/releases/microcks/values.yaml ; auth & pièges = AGENTS.md, docs/cluster.md
 1. **SSO natif Keycloak** — l'app redirige vers `keycloak.ebruno.fr` (realm `platform`) : ArgoCD, Harbor, Gitea, Grafana,
    Vault, Backstage, Microcks, Matrix, link-shortener ; Woodpecker et Plane *via Gitea*. Un compte unique, créé par un admin.
 2. **fwd-auth oauth2-proxy** — middleware Traefik `fwd-auth` → oauth2-proxy → header `Gap-Auth` (email) injecté en
-   upstream. Exactement 5 apps : **sonarqube, nexus, pactbroker, opencode, repo** (mesuré `--whitelist-domain` ×5, kubernetes/oauth2-proxy/oauth2-proxy.yaml:51-55 ; repo ajouté 2026-12-02). Fragilité = les redirectUris du client Keycloak
+   upstream. Exactement 4 apps : **sonarqube, pactbroker, opencode, repo** (mesuré `--whitelist-domain` ×4, kubernetes/oauth2-proxy/oauth2-proxy.yaml:51-54 ; nexus retiré 2026-12-03 avec sa route ; repo ajouté 2026-12-02). Fragilité = les redirectUris du client Keycloak
    `proxy` : une dérive = `invalid_redirect_uri` silencieux, d'où les canaries blackbox SSO déployés 2026-11-30.
 3. **Comptes locaux / machines** — robots CI (`robot$…`, PAT Gitea, `sonar-qa`) et break-glass (admin Keycloak, root Vault,
    loopback `Gap-Auth` sur SonarQube/Nexus). Uniquement des emplacements à montrer (Vault `secret/data/...`), jamais des valeurs.
