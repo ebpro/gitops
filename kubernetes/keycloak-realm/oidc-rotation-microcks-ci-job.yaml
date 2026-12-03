@@ -1,0 +1,204 @@
+# Rotation secret client OIDC « microcks-ci » — campagne 2026-12-02, 10e des 12 marqueurs
+# PENDING-ROTATION. Copie du pilote oidc-rotation-microcks : spec.template + jcall/sha12/RMW/logs
+# BYTE-IDENTIQUES (dict Vault oidc/microcks-ci mesure 2026-12-03 : 200, len 86, cle clientSecret —
+# le nom du client EST le path, pas de VAULT_CLIENT_PATH). DIVERGENCE UNIQUE : un 3e sink APRES la
+# preuve Keycloak — ordre Vault -> Keycloak -> Woodpecker, secret MICROCKS_CLIENT_SECRET GLOBAL sur
+# /api/orgs/0/secrets/{name} (gate MustAdmin CONFIRMEE par mesure 2026-12-03 ; FENETRE microcks-ci
+# entre sink 2 et sink 3 = secondes, echec du sink 3 = exit 1 + rattrapage manuel noir sur blanc).
+# GET WP ne rend JAMAIS la value (preuve = 2xx + DB externe) ; « events » repris VERBATIM (mesure
+# ["manual","push"]) ; token bot lu dans Vault secret/data/ci-runner ; 200+HTML du SPA = ECHEC.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: oidc-rotation-microcks-ci
+  namespace: vault
+  labels:
+    app.kubernetes.io/name: oidc-rotation-microcks-ci
+    app.kubernetes.io/component: oidc-secret-rotation
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+      containers:
+        - name: rotate
+          image: python:3.12-alpine
+          env:
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: vault-init
+                  key: root_token
+            - name: CLIENT_NAME
+              value: microcks-ci
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          command:
+            - python
+            - "-c"
+            - |
+              import hashlib, json, os, secrets, sys
+              import urllib.parse, urllib.request
+
+              VAULT = "http://vault-active.vault.svc.cluster.local:8200"
+              KC = "http://keycloak-http.keycloak.svc.cluster.local:80"
+              CN = os.environ["CLIENT_NAME"]
+              VT = os.environ["VAULT_TOKEN"]
+
+              def jcall(url, method="GET", payload=None, headers=None):
+                  data = json.dumps(payload).encode() if payload is not None else None
+                  h = {"Accept": "application/json"}
+                  h.update(headers or {})
+                  if data is not None:
+                      h["Content-Type"] = "application/json"
+                  req = urllib.request.Request(url, data=data, headers=h, method=method)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                  return json.loads(raw) if raw else {}
+
+              def sha12(s):
+                  return hashlib.sha256(s.encode()).hexdigest()[:12]
+
+              def rcall(url, method="GET", payload=None, headers=None):
+                  # comme jcall, mais rend aussi status + Content-Type : indispensable a la regle
+                  # anti-200-HTML du sink Woodpecker (le catch-all SPA rend 200+HTML, pas du JSON)
+                  data = json.dumps(payload).encode() if payload is not None else None
+                  h = {"Accept": "application/json"}
+                  h.update(headers or {})
+                  if data is not None:
+                      h["Content-Type"] = "application/json"
+                  req = urllib.request.Request(url, data=data, headers=h, method=method)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return r.status, (r.headers.get("Content-Type") or ""), r.read()
+
+              try:
+                  # 1) mot de passe admin Vault (jamais printe)
+                  admin_pw = jcall(f"{VAULT}/v1/secret/data/keycloak",
+                                   headers={"X-Vault-Token": VT})["data"]["data"]["adminPassword"]
+
+                  # 2) dict complet du client (base du RMW) ; clientSecret absent -> diagnostic noms seuls
+                  vpath = f"{VAULT}/v1/secret/data/oidc/{CN}"
+                  cur = jcall(vpath, headers={"X-Vault-Token": VT})["data"]["data"]
+                  if "clientSecret" not in cur:
+                      print(f"keys={','.join(sorted(cur))}")
+                      sys.exit(1)
+
+                  # 2b) token bot Woodpecker : lu dans Vault secret/data/ci-runner AVANT toute
+                  # ecriture — 404, cle absente ou vide => exit 1 sans aucun effet de bord (le
+                  # pilote a deja ce reflexe). La valeur du token n'est jamais printee.
+                  try:
+                      crun = jcall(f"{VAULT}/v1/secret/data/ci-runner",
+                                   headers={"X-Vault-Token": VT})["data"]["data"]
+                  except Exception as e:
+                      print(f"ci-runner: GET Vault 404/absent ({type(e).__name__}) — AUCUNE ecriture effectuee")
+                      sys.exit(1)
+                  if not str(crun.get("woodpeckerToken", "")).strip():
+                      print(f"ci-runner: cle 'woodpeckerToken' absente ou vide keys={','.join(sorted(crun))} — AUCUNE ecriture")
+                      sys.exit(1)
+                  wp_tok = crun["woodpeckerToken"]
+
+                  # 3) rotation cote Vault : seul clientSecret est remplace, relecture = preuve
+                  new = secrets.token_urlsafe(43)
+                  cur["clientSecret"] = new
+                  jcall(vpath, method="PUT", payload={"data": cur}, headers={"X-Vault-Token": VT})
+                  vgot = jcall(vpath, headers={"X-Vault-Token": VT})["data"]["data"]["clientSecret"]
+                  v_sha = sha12(vgot)
+                  print(f"vault: OK prefix6={new[:6]} len={len(new)} sha12={v_sha}")
+
+                  # 4) token admin Keycloak via admin-cli (jamais printe)
+                  form = urllib.parse.urlencode({
+                      "grant_type": "password", "client_id": "admin-cli",
+                      "username": "admin", "password": admin_pw}).encode()
+                  req = urllib.request.Request(
+                      f"{KC}/realms/master/protocol/openid-connect/token", data=form, method="POST")
+                  req.add_header("Content-Type", "application/x-www-form-urlencoded")
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      tok = json.loads(r.read())["access_token"]
+                  auth = {"Authorization": "Bearer " + tok}
+
+                  # 5) rotation cote Keycloak : PUT du dict complet relu, seul secret remplace
+                  uuid = jcall(f"{KC}/admin/realms/platform/clients?clientId={CN}", headers=auth)[0]["id"]
+                  cli = jcall(f"{KC}/admin/realms/platform/clients/{uuid}", headers=auth)
+                  old = cli.get("secret", "")
+                  print(f"keycloak-old: prefix6={old[:6]} len={len(old)}")
+                  cli["secret"] = new
+                  jcall(f"{KC}/admin/realms/platform/clients/{uuid}", method="PUT", payload=cli, headers=auth)
+                  kgot = jcall(f"{KC}/admin/realms/platform/clients/{uuid}", headers=auth)["secret"]
+                  k_sha = sha12(kgot)
+                  print(f"keycloak-new: {'OK' if k_sha == v_sha else 'MISMATCH'} prefix6={kgot[:6]} len={len(kgot)} sha12={k_sha}")
+                  if k_sha != v_sha:
+                      sys.exit(1)
+
+                  # 6) 3e SINK — Woodpecker : secret GLOBAL MICROCKS_CLIENT_SECRET (org_id=0,
+                  # gate MustAdmin CONFIRMEE par mesure 2026-12-03). La fenetre microcks-ci est
+                  # ouverte ici : Vault et Keycloak portent deja le nouveau secret. Tout echec
+                  # sort par wp_fail() — exit 1 + consigne de rattrapage dans le log.
+                  def wp_fail(why):
+                      print(f"woodpecker: ECHEC {why}")
+                      print("woodpecker: FENETRE OUVERTE — sink 1 (Vault) et sink 2 (Keycloak) appliques, sink 3 (Woodpecker) NON")
+                      print("woodpecker: les pipelines microcks-ci echouent au token-exchange jusqu'au rattrapage")
+                      print("woodpecker: rattrapage manuel = relire le dict Vault secret/data/oidc/microcks-ci et re-PATCH "
+                            "Woodpecker avec la VALEUR ACTUELLE du dict, PAS une nouvelle")
+                      print("woodpecker: NE PAS relancer ce job — un re-run re-roterait Vault+Keycloak et laisserait "
+                            "Woodpecker sur une 3e valeur (classe TTL-bullet)")
+                      sys.exit(1)
+
+                  WPU = "https://woodpecker.ebruno.fr/api/orgs/0/secrets/MICROCKS_CLIENT_SECRET"
+                  WPA = {"Authorization": "Bearer " + wp_tok}
+
+                  try:
+                      st, ct, raw = rcall(WPU, headers=WPA)
+                      if st != 200 or raw.lstrip()[:1] != b"{":
+                          wp_fail(f"GET status={st} content_type={ct!r} — un 200 sans JSON est un ECHEC, pas un succes")
+                      sec = json.loads(raw)
+                  except Exception as e:
+                      wp_fail(f"GET {type(e).__name__}: {str(e)[:200]}")
+                  manque = [k for k in ("name", "events", "images") if k not in sec]
+                  if manque:
+                      wp_fail(f"GET sans champs {','.join(manque)} (rendus: {','.join(sorted(sec))})")
+                  # corps EXACT a 4 cles : id/org_id/repo_id NE sont pas renvoyes, events/images
+                  # sont repris verbatim du GET (un corps {value} seul retrecirait la portee)
+                  body_wp = {"name": sec["name"], "value": new,
+                             "events": sec["events"], "images": sec["images"]}
+                  print(f"woodpecker: GET OK name={body_wp['name']} events={json.dumps(body_wp['events'])} "
+                        f"images={json.dumps(body_wp['images'])} (value jamais rendue par l'API)")
+
+                  try:
+                      st, ct, raw = rcall(WPU, method="PATCH", payload=body_wp, headers=WPA)
+                      if not 200 <= st < 300:
+                          wp_fail(f"PATCH status={st}")
+                      if raw.strip() and ct and "json" not in ct.lower():
+                          wp_fail(f"PATCH status={st} content_type={ct!r} — corps non JSON rendu")
+                  except Exception as e:
+                      wp_fail(f"PATCH {type(e).__name__}: {str(e)[:200]}")
+                  print("woodpecker: OK patched MICROCKS_CLIENT_SECRET")
+
+                  # 7) preuve finale : SELECT en DB est INTERDIT au job (aucun credential cross-ns)
+                  # -> re-qualification par GET (2xx + JSON). length(value)=58 est mesure par une
+                  # sonde ops separee, pas ici.
+                  try:
+                      st, ct, raw = rcall(WPU, headers=WPA)
+                      if st != 200 or raw.lstrip()[:1] != b"{":
+                          wp_fail(f"verify GET status={st} content_type={ct!r}")
+                      chk = json.loads(raw)
+                  except Exception as e:
+                      wp_fail(f"verify GET {type(e).__name__}: {str(e)[:200]}")
+                  print(f"woodpecker: verify GET 200 json OK name={chk.get('name')} "
+                        f"events={json.dumps(chk.get('events'))} updated={chk.get('updated')}")
+              except Exception as e:
+                  # type + message tronque : JAMAIS un body de reponse
+                  print(f"ERROR {type(e).__name__}: {str(e)[:200]}")
+                  sys.exit(1)
