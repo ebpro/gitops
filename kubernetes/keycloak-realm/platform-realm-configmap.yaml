@@ -368,7 +368,6 @@ data:
           "argocd": [],
           "harbor": [],
           "account-console": [],
-          "synapse": [],
           "broker": [
             {
               "name": "read-token",
@@ -1572,128 +1571,6 @@ data:
             "organization",
             "microprofile-jwt"
           ]
-        },
-        {
-          "clientId": "synapse",
-          "surrogateAuthRequired": false,
-          "enabled": true,
-          "alwaysDisplayInConsole": false,
-          "clientAuthenticatorType": "client-secret",
-          "redirectUris": [
-            "https://matrix.ebruno.fr/*"
-          ],
-          "webOrigins": [
-            "*"
-          ],
-          "notBefore": 0,
-          "bearerOnly": false,
-          "consentRequired": false,
-          "standardFlowEnabled": true,
-          "implicitFlowEnabled": false,
-          "directAccessGrantsEnabled": true,
-          "serviceAccountsEnabled": false,
-          "publicClient": false,
-          "frontchannelLogout": false,
-          "protocol": "openid-connect",
-          "attributes": {
-            "realm_client": "false",
-            "client.secret.creation.time": "1784968620",
-            "backchannel.logout.session.required": "true",
-            "backchannel.logout.revoke.offline.tokens": "false"
-          },
-          "authenticationFlowBindingOverrides": {},
-          "fullScopeAllowed": true,
-          "nodeReRegistrationTimeout": -1,
-          "protocolMappers": [
-            {
-              "name": "synapse-email",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-attribute-mapper",
-              "consentRequired": false,
-              "config": {
-                "introspection.token.claim": "true",
-                "userinfo.token.claim": "true",
-                "user.attribute": "email",
-                "id.token.claim": "true",
-                "access.token.claim": "true",
-                "claim.name": "email",
-                "jsonType.label": "String"
-              }
-            },
-            {
-              "name": "synapse-preferred-username",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-attribute-mapper",
-              "consentRequired": false,
-              "config": {
-                "introspection.token.claim": "true",
-                "userinfo.token.claim": "true",
-                "user.attribute": "username",
-                "id.token.claim": "true",
-                "access.token.claim": "true",
-                "claim.name": "preferred_username",
-                "jsonType.label": "String"
-              }
-            },
-            {
-              "name": "synapse-given-name",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-attribute-mapper",
-              "consentRequired": false,
-              "config": {
-                "introspection.token.claim": "true",
-                "userinfo.token.claim": "true",
-                "user.attribute": "firstName",
-                "id.token.claim": "true",
-                "access.token.claim": "true",
-                "claim.name": "given_name",
-                "jsonType.label": "String"
-              }
-            },
-            {
-              "name": "synapse-family-name",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-attribute-mapper",
-              "consentRequired": false,
-              "config": {
-                "introspection.token.claim": "true",
-                "userinfo.token.claim": "true",
-                "user.attribute": "lastName",
-                "id.token.claim": "true",
-                "access.token.claim": "true",
-                "claim.name": "family_name",
-                "jsonType.label": "String"
-              }
-            },
-            {
-              "name": "synapse-full-name",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-full-name-mapper",
-              "consentRequired": false,
-              "config": {
-                "id.token.claim": "true",
-                "introspection.token.claim": "true",
-                "access.token.claim": "true",
-                "userinfo.token.claim": "true"
-              }
-            }
-          ],
-          "defaultClientScopes": [
-            "web-origins",
-            "acr",
-            "roles",
-            "profile",
-            "basic",
-            "email"
-          ],
-          "optionalClientScopes": [
-            "address",
-            "phone",
-            "offline_access",
-            "organization",
-            "microprofile-jwt"
-          ],
-          "secret": "ROTATED-2026-11-30-PENDING-ROTATION-source-of-truth-Vault-secret-oidc-synapse-live-realm-wins"
         },
         {
           "clientId": "vault",

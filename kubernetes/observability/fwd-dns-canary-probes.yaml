@@ -7,7 +7,7 @@
 #    sans session. Le 302/401 attendu EST le preuve que le fwd-auth est en place :
 #    un 200 = protection retirée, un 4xx/5xx d'ingress = edge cassé.
 #    Grafana/microcks ne sont PAS en fwd-auth → exclus (sonde inutile).
-#  * dns (6 sondes) : keycloak / matrix / gitea / harbor / oauth2proxy /
+#  * dns (5 sondes) : keycloak / gitea / harbor / oauth2proxy /
 #    microcks-grpc .ebruno.fr doivent résoudre (→ 10.2.248.31). Les deux derniers
 #    viennent d'être publiés par l'opérateur → leur disparition = panne.
 #    microcks-grpc.ebruno.fr en HTTP = 502 NORMAL (backend h2c) → on ne sonde que
@@ -160,33 +160,6 @@ spec:
         release: kube-prometheus
         edge_canary: dns
         edge_target: keycloak
-      static:
-        - "kube-dns.kube-system.svc.cluster.local:53"
----
-apiVersion: monitoring.coreos.com/v1
-kind: Probe
-metadata:
-  name: edge-dns-matrix
-  namespace: kube-prometheus
-  labels:
-    release: kube-prometheus
-    edge_canary: dns
-    edge_target: matrix
-spec:
-  jobName: edge-canary
-  module: dns-matrix
-  interval: 60s
-  scrapeTimeout: 10s
-  prober:
-    url: blackbox.kube-prometheus:9115
-    scheme: HTTP
-    path: /probe
-  targets:
-    staticConfig:
-      labels:
-        release: kube-prometheus
-        edge_canary: dns
-        edge_target: matrix
       static:
         - "kube-dns.kube-system.svc.cluster.local:53"
 ---

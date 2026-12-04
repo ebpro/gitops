@@ -464,16 +464,6 @@ data:
           "vaultSecretKey": "clientSecretProxy"
         },
         {
-          "clientId": "synapse",
-          "publicClient": false,
-          "standardFlowEnabled": true,
-          "directAccessGrantsEnabled": true,
-          "serviceAccountsEnabled": false,
-          "redirectUris": ["https://matrix.ebruno.fr/*"],
-          "webOrigins": ["*"],
-          "vaultSecretKey": "clientSecretSynapse"
-        },
-        {
           "clientId": "vault",
           "publicClient": false,
           "standardFlowEnabled": true,

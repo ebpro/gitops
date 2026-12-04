@@ -607,33 +607,6 @@ spec:
 apiVersion: monitoring.coreos.com/v1
 kind: Probe
 metadata:
-  name: sso-canary-synapse
-  namespace: kube-prometheus
-  labels:
-    release: kube-prometheus
-    sso_canary: client
-    sso_client: synapse
-spec:
-  jobName: sso-canary
-  module: sso-login
-  interval: 60s
-  scrapeTimeout: 10s
-  prober:
-    url: blackbox.kube-prometheus:9115
-    scheme: HTTP
-    path: /probe
-  targets:
-    staticConfig:
-      labels:
-        sso_canary: client
-        sso_client: synapse
-      static:
-        # wildcard https://matrix.ebruno.fr/* — sonde à chemin concret (voir en-tête)
-        - "https://keycloak.ebruno.fr/realms/platform/protocol/openid-connect/auth?client_id=synapse&redirect_uri=https%3A%2F%2Fmatrix.ebruno.fr%2Fsso-canary-probe&response_type=code&scope=openid&state=canary"
----
-apiVersion: monitoring.coreos.com/v1
-kind: Probe
-metadata:
   name: sso-canary-vault
   namespace: kube-prometheus
   labels:
