@@ -72,20 +72,6 @@ spec:
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
 metadata:
-  name: matrix-db-backup
-  namespace: synapse
-spec:
-  # Backup method explicit (CRD enum: barmanObjectStore|volumeSnapshot|plugin;
-  # default is barmanObjectStore). Backup-level retention GC in
-  # spec.backup.retentionPolicy only runs for barmanObjectStore backups.
-  method: barmanObjectStore
-  cluster:
-    name: matrix-db
-  schedule: "0 0 4 * * *"
----
-apiVersion: postgresql.cnpg.io/v1
-kind: ScheduledBackup
-metadata:
   name: pact-broker-db-backup
   namespace: pact-broker
 spec:
