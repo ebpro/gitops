@@ -80,16 +80,16 @@
 
 **Statut : Nexus pruné, mirror mort. Symptôme attendu : builds Maven GitHub en échec (mirror `nexus-proxy` injoignable). Les READS du cache qui faisaient croire le miroir vivant étaient le faux-test documenté ci-dessous.**
 
-**Chaîne mesurée** : `ebpro/gh-actions-shared-java` passe `--settings ci-utils-java/ci-settings.xml` en sous-module ;
+**Chaîne mesurée (corrigée 2026-12-04, audit HTTPS)** : le workflow partagé `ebpro/gh-actions-shared-java` n'a AUCUN sous-module (racine = `.github` + `.gitignore`, mesuré) — `--settings ci-utils-java/ci-settings.xml` n'est que le DÉFAUT de l'input `maven-args` (surchargeable par consommateur) et c'est CHAQUE repo consommateur qui matérise le sous-module par `actions/checkout@v7 submodules: recursive` → **le pin vit repo par repo** ;
 mirror `nexus-proxy → ${env.MAVEN_PROXY_URL}` ; secrets `NEXUS_*`. La valeur nexus de `MAVEN_PROXY_URL` est une
-**inférence forte, pas mesurée**.
+**inférence forte, pas mesurée**. Les 5 env du workflow sont toutes `secrets.*` (MAVEN_PROXY_URL/USERNAME/TOKEN + NEXUS_USERNAME/PASSWORD, mesuré) → le repoint du miroir reste UN geste de secret.
 
 **Les 4 maillons de rebase** — aucun ne peut rester côté Nexus au moment du push qui prune :
 
 1. `ci-settings.xml` : mirror + server → `https://repo-api.ebruno.fr` (voie machine Reposilite, lecture maven anonyme prouvée) ;
 2. `shared-workflow` : env `NEXUS_*` retirés/renomés vers les `MAVEN_PROXY_*` déjà là et inutilisés ;
 3. secrets GitHub : valeur(s) à rebaser ;
-4. re-pins du sous-module par repo consommateur — **liste N NON CLOSE** (la commande `gh api search/code` a été rendue à l'humain).
+4. re-pins du sous-module par repo consommateur — **liste N NON CLOSE** : `search/code` exige une session authentifiée (401 anonyme mesuré) ; les privés sont invisibles sans droits → tout N sans token est un MINORANT. Convention échantillonnée dans l'org : `.gitmodules` SANS `branch =` (3/3 mesurés — indice, PAS la preuve du bloc ci-utils-java) → si confirmée sur les vrais porteurs, le rebase central NE SE PROPAGE PAS seul : N commits de re-pin. Références mesurées : branche cible = `develop` (défaut de ci-utils-java, la tête s'y lit ; `raw…/HEAD/…` → 404, piège rendu) ; la commande gh complète est dans les logs du porteur 2026-12-04.
 
 **Règle découverte** : un miroir dont les READS anonymes répondent et dont les PUSHES font 401 depuis des mois passe
 pour vivant — « le chemin de lecture répond » est un faux test de vie.
@@ -106,5 +106,7 @@ pour vivant — « le chemin de lecture répond » est un faux test de vie.
 - **2026-12-04 (vague B poussée, cascade PRUVÉE)** : release nexus supprimé par ArgoCD (STS `No resources found`), `nexus-db` intact (étape 5 à venir), ns maintenu par l'orphelinat 7.5 (à retirer après la vague B — C'EST FAIT : il survit volontairement). Restent ouverts : étape 5 (DB post-soak Barman 14 j), 6 (velero), 7 (DNS `nexus.ebruno.fr`), et le dépannage §5/§6 côté GitHub (`MAVEN_PROXY_URL`).
 
 **CI GitHub — statut réel** : la poussée a devancé le rebase §5 ; le dépannage tient dans UN secret : `MAVEN_PROXY_URL` → `https://repo-api.ebruno.fr/maven-central` (le settings consomme l'ENV, pas l'URL littérale → les maillons 1/2/4 deviennent du rangement, pas l'urgence). Trap : si un build fait 401 après le repoint, vider les secrets `NEXUS_USERNAME`/`NEXUS_PASSWORD` — la lecture Reposilite est anonyme, le Basic mort ferait fuir un 401.
+
+**Statut 2026-12-04 soir** : maillon miroir = repoint `MAVEN_PROXY_URL` (1 secret, otage du plan Free→Pro déclaré) ; maillons 2/3 = rangement (env secrets déjà là) ; maillon 4 = N à chiffrer par le `gh api search/code` humain AVANT toute campagne de re-pin.
 
 **FAIT DÉCLARÉ par l'humain (2026-12-03, non mesuré par les agents)** : l'org GitHub `ebpro` est en plan Free au lieu de Pro ; résolution en cours. IMPACT SUPPOSÉ (étiqueté comme supposition, à confirmer) : les secrets GitHub Actions au niveau ORG (classe de `MAVEN_PROXY_URL` si elle y vit) peuvent être gated par le plan — repli documenté : définir le secret par repo consommateur.
