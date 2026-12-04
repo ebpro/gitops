@@ -25,7 +25,7 @@
 | Alloy | https://alloy.ebruno.fr | aucune — **LAN-only** (IpAllowList) | collecteur OTel |
 | Loki · Tempo · Alertmanager | pas de route publique | — | logs, traces, alerting — via Grafana |
 | Plane | https://plane.ebruno.fr | Gitea OAuth (pas de fwd-auth) | gestion de projet |
-| Element + Synapse | https://element.ebruno.fr · `matrix.ebruno.fr` | Keycloak — **SSO-only** | chat d'équipe |
+| Element + Synapse ⚠️ RETIRÉS — démantèlement commité 2026-12-04 (apps cascaded dès la vague 2A poussée ; runbook docs/matrix-decommission.md) | — | — | chat d'équipe — ne survit que comme miroir d'alertes famillebruno.net |
 | Microcks | https://microcks.ebruno.fr | Keycloak | mocking & tests de contrat d'API |
 | Pact Broker | https://pactbroker.ebruno.fr | fwd-auth (UI) ; anonyme in-cluster (CI) | contrats consumer-driven |
 | opencode | https://opencode.ebruno.fr | fwd-auth (client `proxy`) | UI web OpenCode |
@@ -89,7 +89,7 @@ Gestion de projet, login **Gitea OAuth** (pas de fwd-auth ; absent de `--whiteli
 API : tokens `plane_api_*`, header `X-Api-Key` uniquement, surface `/api/v1/` seulement (la web API `/api/` 401e tout token).
 
 ### Element / Synapse
-Chat : client `element.ebruno.fr`, serveur `matrix.ebruno.fr`. **SSO-only** — password auth désactivée (2026-11-28), le compte =
+**[DÉMANTELEMENT COMMITÉ 2026-12-04 — runbook docs/matrix-decommission.md ; ce qui suit devient historique]** Chat : client `element.ebruno.fr`, serveur `matrix.ebruno.fr`. **SSO-only** — password auth désactivée (2026-11-28), le compte =
 un compte Keycloak. Ré-émission de tokens bot (exceptionnelle) : `kubernetes/matrix/synapse/README.md` ; changer `macaroon_secret_key` invalide toutes les sessions.
 
 ### Observabilité
@@ -108,7 +108,7 @@ helm/releases/microcks/values.yaml ; auth & pièges = AGENTS.md, docs/cluster.md
 ## 3. « Comment je me connecte ici ? » — les 3 patterns de la maison
 
 1. **SSO natif Keycloak** — l'app redirige vers `keycloak.ebruno.fr` (realm `platform`) : ArgoCD, Harbor, Gitea, Grafana,
-   Vault, Backstage, Microcks, Matrix, link-shortener ; Woodpecker et Plane *via Gitea*. Un compte unique, créé par un admin.
+   Vault, Backstage, Microcks, link-shortener ; Woodpecker et Plane *via Gitea*. Un compte unique, créé par un admin.
 2. **fwd-auth oauth2-proxy** — middleware Traefik `fwd-auth` → oauth2-proxy → header `Gap-Auth` (email) injecté en
    upstream. Exactement 5 apps : **sonarqube, pactbroker, opencode, repo, apicurio** (mesuré `--whitelist-domain` ×5, kubernetes/oauth2-proxy/oauth2-proxy.yaml:51-55 ; nexus retiré 2026-12-03 avec sa route ; repo ajouté 2026-12-02 ; apicurio ajouté 2026-12-04 — motif B COMPLET avec bypass /oauth2/, précédent reposilite). Fragilité = les redirectUris du client Keycloak
    `proxy` : une dérive = `invalid_redirect_uri` silencieux, d'où les canaries blackbox SSO déployés 2026-11-30.

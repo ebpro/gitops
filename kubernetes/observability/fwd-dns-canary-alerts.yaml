@@ -4,9 +4,9 @@
 # de blackbox-exporter.yaml via les Probe de fwd-dns-canary-probes.yaml,
 # classées par edge_canary=fwd|dns|tcp + edge_target=<nom-court>.
 #
-# Routage : severity=critical → receiver matrix-critical
+# Routage : severity=critical → receiver famille-matrix
 # (helm/releases/kube-prometheus/values.yaml:49-54), group_wait 10s ;
-# warning → receiver matrix. Conventions de labels/format calquées sur
+# warning → receiver famille-matrix. Conventions de labels/format calquées sur
 # sso-canary-alerts.yaml.
 #
 # Les trois règles absent() sont l'anti-silence par classe : série absente ≠
@@ -46,7 +46,7 @@ items:
               severity: critical
             annotations:
               summary: "Résolution DNS publique échouée pour {{ $labels.edge_target }} ({{ $labels.instance }})"
-              description: "{{ $labels.edge_target }} ne résout plus (ou plus en A) via kube-dns pendant 5min+5min. keycloak/matrix/gitea/harbor = enregistrements historiques ; oauth2proxy et microcks-grpc viennent d'être publiés par l'opérateur (2026-12-01) → leur disparition = panne, pas un retrait voulu. NB : microcks-grpc en HTTP rend 502 (backend h2c) — c'est normal, seule sa résolution est sondée. dashboard_url: https://grafana.ebruno.fr"
+              description: "{{ $labels.edge_target }} ne résout plus (ou plus en A) via kube-dns pendant 5min+5min. keycloak/gitea/harbor = enregistrements historiques ; oauth2proxy et microcks-grpc viennent d'être publiés par l'opérateur (2026-12-01) → leur disparition = panne, pas un retrait voulu. NB : microcks-grpc en HTTP rend 502 (backend h2c) — c'est normal, seule sa résolution est sondée. dashboard_url: https://grafana.ebruno.fr"
 
           - alert: FamillebrunoUnreachable
             expr: probe_success{job="edge-canary",edge_canary="tcp"} == 0

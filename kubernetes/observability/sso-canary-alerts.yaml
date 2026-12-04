@@ -4,7 +4,7 @@
 # blackbox-exporter de blackbox-exporter.yaml via les Probe de
 # sso-canary-probes.yaml (une cible = une paire client/redirect du reconciler).
 #
-# Routage : severity=critical → receiver matrix-critical
+# Routage : severity=critical → receiver famille-matrix
 # (helm/releases/kube-prometheus/values.yaml:49-54), group_wait 10s.
 # Convention de labels/format : prometheus/release/role=alert-rules (standard kube-prometheus).
 #
