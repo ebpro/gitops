@@ -1,0 +1,56 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: sonarqube-access-policy
+  namespace: sonarqube
+  labels:
+    app.kubernetes.io/name: sonarqube
+    app.kubernetes.io/component: network-policy
+spec:
+  description: >-
+    Restrict SonarQube API ingress to proven consumers only (blueprint PR-1 hygiene
+    follow-up; closes the "Gap-Auth forgeable in-cluster" residual risk documented in
+    AGENTS.md). Ingress-only on purpose: egress (sonar -> postgres, ES inside pod) is
+    untouched so the policy cannot strand the database connection.
+  endpointSelector:
+    matchLabels:
+      app: sonarqube
+      release: sonarqube
+  ingress:
+    # 1) Traefik ingress controller: serves https://sonarqube-api.ebruno.fr and injects
+    #    Gap-Auth via forwardAuth; the starter quality job scans through this path.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            app.kubernetes.io/name: traefik
+      toPorts:
+        - ports:
+            - port: "9000"
+              protocol: TCP
+    # 2) ARC runners (scale sets ebpro-org/arm/large/ai-review): the platform repo scans
+    #    use vars.SONAR_HOST_URL = svc.cluster.local:9000 directly.
+    #    actions-runner-controller ns is included for the listener/controller pods that
+    #    share the runner identity labels (verified 2026-11-30 via pod label dump).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: arc-runners
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: actions-runner-controller
+    # 3) kube-prometheus stack: ServiceMonitor `sonarqube/sonarqube` scrapes :9000 metrics.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-prometheus
+      toPorts:
+        - ports:
+            - port: "9000"
+              protocol: TCP
+    # 4) In-namespace consumers: sonarqube-sonarqube-mcp talks to the core API
+    #    (and intra-cluster health probes from the pod's own companion containers).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: sonarqube
+      toPorts:
+        - ports:
+            - port: "9000"
+              protocol: TCP
