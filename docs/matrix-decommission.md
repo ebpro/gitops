@@ -73,3 +73,9 @@ Le marqueur `synapse` (`platform-realm-configmap.yaml:1696`, littéral PENDING-R
 party meurt, la rotation n'a plus d'objet. Note honnête : **supprimer n'annule pas l'exposition historique** du
 littéral dans l'historique git — mais supprime l'exploitabilité (plus de client qui l'accepte). La **fenêtre macaroon**
 (AGENTS.md, condition sine qua non d'une rotation synapse) n'a plus jamais lieu d'être planifiée.
+
+## 7. J+1 EXÉCUTÉ — mesuré 2026-12-04
+
+Tout ce qui devait mourir est mort et chaque mort a sa sortie : app alertmanager-config Synced après `8bc1aa1` et le prune a emporté les 8 resources pendues (les 2 webhooks locaux + services + CM — ArgoCD les revendiquait via ANNOTATION de tracking-id, voir le bullet AGENTS.md du même jour) ; Secret `alertmanager-matrix-token` (114 d, hors-bande, jamais tracké) delete à la main ; `kubectl get pv | grep -iE 'synapse|matrix'` → AUCUN : local-path (reclaim Delete) a purgé les dossiers hôtes lui-même, la « purge PVC host dirs » du §4 est clos-sans-objet ; ns `synapse` + `element` supprimés à la main (vides, plus aucune App) ; routes `matrix.ebruno.fr`/`element.ebruno.fr` → 404 ; flotte `Probe` = 34, zéro résidu matrix/synapse ; CNPG `matrix-db` détruit par son opérateur (NotFound sur cluster/scheduledbackup/es) ; client Keycloak VIVANT `synapse` (id b22c4304-…) DELETE via kcadm realm master → ORACLE authorize `200 → 400` mesuré — le 11ᵉ marqueur est clos avec preuve live, et le realm (sans git) ne porte la trace que dans la présente section.
+
+**Restent à faire (hors portée kubectl/git, ce jour)** : purge garage préfixe `s3://backups/matrix-db` ; suppression feuilles Vault `secret/data/matrix/synapse` + `secret/data/oidc/synapse` ; zones DNS OVH `matrix.ebruno.fr` + `element.ebruno.fr`.

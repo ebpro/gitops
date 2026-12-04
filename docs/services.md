@@ -25,7 +25,7 @@
 | Alloy | https://alloy.ebruno.fr | aucune — **LAN-only** (IpAllowList) | collecteur OTel |
 | Loki · Tempo · Alertmanager | pas de route publique | — | logs, traces, alerting — via Grafana |
 | Plane | https://plane.ebruno.fr | Gitea OAuth (pas de fwd-auth) | gestion de projet |
-| Element + Synapse ⚠️ RETIRÉS — démantèlement commité 2026-12-04 (apps cascaded dès la vague 2A poussée ; runbook docs/matrix-decommission.md) | — | — | chat d'équipe — ne survit que comme miroir d'alertes famillebruno.net |
+| Element + Synapse ✅ RETIRÉS 2026-12-04 (exécuté : routes 404, ns supprimés, client realm mort — preuve §7 docs/matrix-decommission.md) | — | — | chat d'équipe — ne survit que comme miroir d'alertes famillebruno.net |
 | Microcks | https://microcks.ebruno.fr | Keycloak | mocking & tests de contrat d'API |
 | Pact Broker | https://pactbroker.ebruno.fr | fwd-auth (UI) ; anonyme in-cluster (CI) | contrats consumer-driven |
 | opencode | https://opencode.ebruno.fr | fwd-auth (client `proxy`) | UI web OpenCode |
@@ -89,7 +89,7 @@ Gestion de projet, login **Gitea OAuth** (pas de fwd-auth ; absent de `--whiteli
 API : tokens `plane_api_*`, header `X-Api-Key` uniquement, surface `/api/v1/` seulement (la web API `/api/` 401e tout token).
 
 ### Element / Synapse
-**[DÉMANTELEMENT COMMITÉ 2026-12-04 — runbook docs/matrix-decommission.md ; ce qui suit devient historique]** Chat : client `element.ebruno.fr`, serveur `matrix.ebruno.fr`. **SSO-only** — password auth désactivée (2026-11-28), le compte =
+**[DÉMANTELEMENT EXÉCUTÉ 2026-12-04 — preuves §7 docs/matrix-decommission.md ; ce qui suit est historique]** Chat : client `element.ebruno.fr`, serveur `matrix.ebruno.fr`. **SSO-only** — password auth désactivée (2026-11-28), le compte =
 un compte Keycloak. Ré-émission de tokens bot (exceptionnelle) : `kubernetes/matrix/synapse/README.md` ; changer `macaroon_secret_key` invalide toutes les sessions.
 
 ### Observabilité
