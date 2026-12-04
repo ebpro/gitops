@@ -22,8 +22,6 @@ spec:
           - path: kubernetes/garage-storage
           - path: kubernetes/arc
           - path: kubernetes/keycloak-realm
-          - path: kubernetes/matrix/element
-          - path: kubernetes/matrix/synapse
           - path: kubernetes/alertmanager
           - path: kubernetes/alertmanager/alertmanager-config
           - path: kubernetes/observability
