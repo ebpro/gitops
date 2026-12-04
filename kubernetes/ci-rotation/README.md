@@ -26,3 +26,15 @@ PR-3 lira ce ConfigMap + le secret d'AppRole, écrira `secret/rotation/state`,
 poussera les valeurs vers GitHub via l'API (org + repos listés). PR-4 ajoutera
 CronJob + heartbeat/alerting. Aucun des deux ne doit modifier ce registre sans
 PR dédiée (la registry est le contrat de fan-out).
+
+## Règle du root token après boot (heredoc)
+
+Le root token n'est **JAMAIS** porté par le heredoc de boot (règle D8). Après
+un restart du pod Reposilite, le heredoc ne recrée que les tokens qu'il déclare
+(`ci_reader`, `ci_deployer`) — nulle part le root. Le root post-boot se lit :
+- Vault `secret/reposilite#token` — toute écriture = **RMW complet exigé**
+  (lire le JSON, fusionner, réécrire en entier ; jamais de patch partiel) ;
+- ou, côté cluster, le secret k8s `reposilite-management`.
+
+La **rotation du root** suit la **procédure R2** du README — jamais le heredoc.
+Dernière rotation root consignée : `rootRotated=2026-11-30`.
