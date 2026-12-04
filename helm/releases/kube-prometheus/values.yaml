@@ -38,7 +38,7 @@ alertmanager:
       - target_matchers:
           - alertname = InfoInhibitor
     route:
-      receiver: matrix
+      receiver: famille-matrix
       group_by: ['alertname', 'namespace', 'cluster']
       group_wait: 30s
       group_interval: 5m
@@ -48,9 +48,6 @@ alertmanager:
             - alertname = "KubeStatefulSetUpdateNotRolledOut"
             - namespace = "synapse"
           receiver: "null"
-          # gate humain délibéré : sts synapse en updateStrategy partition:1 jusqu'à la
-          # fenêtre de rotation macaroon_secret_key (kubernetes/matrix/synapse/synapse-deployment.yaml L12-25).
-          # L'alerte dit vrai mais ne demande rien — silence ciblé, À RETIRER quand partition passera à 0.
         # Miroir famille : toute alerte notifiée (critical|warning) est COPIÉE
         # vers la room famille puis continue:true la laisse retomber vers les
         # routes existantes — la copie ne vole rien à personne. Placée APRÈS la
@@ -66,19 +63,6 @@ alertmanager:
             - severity =~ "critical|warning"
             - alertname != "Watchdog"
           continue: true
-        # First-match wins in Alertmanager: critical is routed to its own
-        # room BEFORE the combined matrix route below (that route still
-        # matches warning only in practice, but is left byte-unchanged).
-        - receiver: matrix-critical
-          matchers:
-            - severity = "critical"
-          group_wait: 10s
-          repeat_interval: 30m
-        - receiver: matrix
-          matchers:
-            - severity =~ "critical|warning"
-          group_wait: 10s
-          repeat_interval: 1h
         - receiver: "null"
           matchers:
             - severity = "info"
@@ -86,23 +70,6 @@ alertmanager:
           matchers:
             - alertname = "Watchdog"
     receivers:
-      - name: matrix
-        webhook_configs:
-          - url: http://alertmanager-matrix-webhook.kube-prometheus.svc.cluster.local:8080
-            send_resolved: true
-            max_alerts: 100
-      # Critical alerts only (routed by the severity=critical route above).
-      # Backed by the -critical Deployment/Service in
-      # kubernetes/alertmanager/alertmanager-config/alertmanager-webhook.yaml.
-      # TODO(after room creation): the -critical Deployment ships with
-      # MATRIX_ROOM_ID=REPLACE-AFTER-ROOM-CREATION — create the critical room
-      # via the bot (POST /create_room), JOIN the bot to it, then a mini-commit
-      # replaces the placeholder.
-      - name: matrix-critical
-        webhook_configs:
-          - url: http://alertmanager-matrix-webhook-critical.kube-prometheus.svc.cluster.local:8080
-            send_resolved: true
-            max_alerts: 100
       # Miroir famille — backed by the -famille Deployment/Service + ESO in
       # kubernetes/alertmanager/alertmanager-config/alertmanager-webhook-famille.yaml
       # (bot NOT yet in the room: a human must invite it once on pi4; the
