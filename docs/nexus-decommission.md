@@ -67,6 +67,9 @@
    (clé `clientSecretNexusSaml` → Vault `oidc/nexus`, :82-85). Le retirer **modifie l'objet Secret `keycloak-secrets`** :
    vérifier d'abord si un env Keycloak live y souscrit — un consumer lu au boot = rollout Keycloak = SSO plateforme entière.
    Si oui : coordonner le retrait au rollout ; sinon geste anodin au §3.4.
+   **RÉSOLU 2026-12-04** : inertie prouvée (audit git 4 hits + sonde live 0 consommateur), clé retirée par le commit
+   parent (template+data ensemble) ; résidu hors-git nommé : la feuille Vault `secret/data/oidc/nexus` n'a plus AUCUN
+   consommateur dans le repo → purge à joindre à la liste §4 (comme les feuilles matrix du runbook jumeau).
 2. **`persistence.retainDeleted: true`** (`helm/releases/nexus/values.yaml:67`) — les PV de blobs **survivent** à la
    suppression de l'App : le nettoyage est un acte d'hôte (chemins local-path), hors ArgoCD, à planifier exprès.
 3. **`kubernetes/docker-hub/nexus/`** — n'est dans aucun chemin ArgoCD : orphelin hors-gitops, à purger avec le reste.
