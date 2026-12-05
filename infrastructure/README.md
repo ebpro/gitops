@@ -12,7 +12,7 @@ All database credentials and sensitive configuration are managed via External Se
 | `secret/data/postgresql/backstage` | `password` | Backstage, backstage-db |
 | ~~`secret/data/postgresql/pact-broker`~~ | `password` | RETIRÉ (3b65bc6, 2026-09-07) — le broker consomme le secret convention `pact-broker-db-app` géré par l'opérateur CNPG ; le dict Vault n'est câblé par aucun ESO |
 | `secret/data/postgresql/link-shortener` | `url` + `username` + `password` | link-shortener deployment, link-shortener-db (CNPG `linkshortener` app user) |
-| `secret/data/velero/s3` | `accessKeyId` + `secretAccessKey` | Velero |
+| ~~`secret/data/velero/s3`~~ | `accessKeyId` + `secretAccessKey` | ABSENT mesuré 2026-12-05 (feuille jamais semée) ; remplacé par `secret/garage/backup-creds` consommé par le CronJob `traefik-acme-backup` (kubernetes/observability/traefik-acme-backup.yaml) |
 | `secret/data/grafana` | `adminPassword` | Kube-Prometheus-Stack |
 | `secret/data/sonarqube/monitoring` | `passcode` | SonarQube |
 | `secret/data/backstage` | `jwtSecret` + `giteaToken` | Backstage |
@@ -83,7 +83,7 @@ PostgreSQL instances are deployed via **CloudNativePG (CNPG)** operator as `Clus
 ## Storage Classes
 - **local-path** — Primary storage for most stateful workloads (CNPG, Nexus, etc.)
 - **nfs-client** — For shared/file-based workloads that need cross-node access
-- **garage** (future) — S3-compatible remote storage for Velero backups and CNPG Barman
+- **garage** — bucket `backups` VIVANT (mesuré 2026-12-05, plus « future ») : 11 destinations barman CNPG (`kubernetes/postgresql/*.yaml`, endpoint `http://garage.garage.svc:3900`) + sauvegarde `traefik-acme` (CronJob `kubernetes/observability/traefik-acme-backup.yaml`) ; l'app Velero elle-même n'a jamais été installée (`helm/releases/velero/` = artefact mort référencé seulement par `gen-helm-apps-full.sh`)
 
 ## Operator Stack
 | Operator          | Status      | Namespace                      | Purpose                        |
