@@ -93,17 +93,17 @@ spec:
             # Tag résolu 2026-12-05 via api.github.com/repos/minio/mc/tags
             # (dernier tag RELEASE.* : RELEASE.2025-08-13T08-35-41Z, publié
             # sur GitHub le 2025-09-07). Jamais :latest (règle maison).
-            # Chemin = proxy-cache Docker Hub de Harbor (projet docker-hub-p2c,
-            # surveillé par renovate.json:23). ATTENUE mesurée : l'API
-            # hub.docker.com renvoie 404 sur repositories/minio/mc aujourd'hui
-            # (MinIO a quitté Docker Hub) -> ce path ne marche que si Harbor a
-            # déjà mis la tag en cache. Si le premier run live est en
-            # ImagePullBackOff, candidats dans l'ordre : (a) le path docker.io
-            # docker.io/minio/mc:RELEASE.2025-08-13T08-35-41Z (fallback
-            # demandé par le contrat, mais lui aussi amputé de son upstream),
-            # (b) quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z (upstream
-            # vivant). Le premier run live tranchera — ne pas deviner.
-            image: harbor.ebruno.fr/docker-hub-p2c/minio/mc:RELEASE.2025-08-13T08-35-41Z
+            # Chemin harbor.ebruno.fr/docker-hub-p2c RETIRÉ par la mesure
+            # 2026-12-05 : pull du premier run live -> ErrImagePull "... not
+            # found" (événements du pod acme-once-g97jv, ns kube-system).
+            # Cause racine : le repo minio/mc n'existe plus sur Docker Hub
+            # (404 mesuré sur hub.docker.com) — un proxy-cache ne peut pas
+            # matérialiser un upstream mort. Décision : quay.io/minio/mc =
+            # l'upstream réel, voie à précédents vivants dans le cluster
+            # (jobs kcadm, blackbox-exporter, oauth2-proxy tirent quay.io en
+            # direct) et egress *.quay.io ouvert par
+            # kubernetes/cilium/ci-network-policies.yaml:293. Tag inchangé.
+            image: quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z
             imagePullPolicy: IfNotPresent
             command:
             - /bin/sh
