@@ -1,0 +1,165 @@
+# Sauvegarde quotidienne du seul actif non-couvert du cluster : /data/acme.json
+# de Traefik (certs TLS *.ebruno.fr — le vrai point unique HTTPS, cf. AGENTS.md).
+# Mesures 2026-12-05 (terminal humain) : PVC kube-system/traefik 128Mi RWO, SC
+# local-path, PV /mnt/disk/k3s-storage/pvc-6f53d3c5-..._kube-system_traefik,
+# reclaim Delete (une perte du PV = perte de TOUS les certs), fichier 403 440 o,
+# owner uid/gid 65532 mode 600, pod traefik sur compute-lsis-2.
+# Feuille Vault consommée : secret/garage/backup-creds (clés minuscules), même
+# key garage que les 11 destinations barman CNPG (s3Credentials des clusters,
+# cf. kubernetes/postgresql/link-shortener-ci-db.yaml -> Secret ci/garage-backup-creds).
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: traefik-acme-backup-s3
+  namespace: kube-system
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  # Clé statique partagée garage (aucune campagne de rotation sur ce path) :
+  # 1 h suffit — ce ne sont pas les 5m des ESO OIDC de la rotation 2026-12.
+  refreshInterval: 1h
+  target:
+    name: traefik-acme-backup-s3
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  # Pas de target.template : les clés AWS_* passent en l'état (envFrom complet
+  # côté CronJob) et aucun label n'est requis — le pruning ESO v2.7 de
+  # spec.target.labels est documenté, on ne le provoque pas ici.
+  data:
+  - secretKey: AWS_ACCESS_KEY_ID
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_access_key_id
+  - secretKey: AWS_SECRET_ACCESS_KEY
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_secret_access_key
+  - secretKey: AWS_REGION
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_region
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: traefik-acme-backup
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: traefik-acme-backup
+spec:
+  # 04:00 UTC — hors de la fenêtre documentée 05:1x-05:5x UTC (ScheduledBackups CNPG).
+  schedule: "0 4 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  # AUCUN ttlSecondsAfterFinished : loi maison des jobs sous ArgoCD-selfHeal
+  # (le GC ferait recréer/recourner l'objet par selfHeal — éternité).
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: traefik-acme-backup
+        spec:
+          # Le PVC traefik est un local-path PV (hostPath /mnt/disk) avec
+          # nodeAffinity compute-lsis-2 (nœud où tourne traefik, mesuré
+          # 2026-12-05) : le pod doit se poser exactement là.
+          nodeName: compute-lsis-2
+          # compute-lsis-2 est le control-plane k3s -> taints NoSchedule.
+          # INCERTITUDE rendue : les taints exacts du nœud n'ont pas pu être
+          # mesurés en live (aucun accès au cluster sous ce mandat) ; les
+          # manifests du repo ne listent pas les taints de ce nœud. Les deux taints
+          # k3s historiques sont tolérés (master + control-plane) — le
+          # scheduler n'évalue pas les taints quand nodeName est posé, ces
+          # tolerations sont une assurance si le pin nodeName sautait.
+          tolerations:
+          - key: node-role.kubernetes.io/master
+            operator: Exists
+            effect: NoSchedule
+          - key: node-role.kubernetes.io/control-plane
+            operator: Exists
+            effect: NoSchedule
+          restartPolicy: Never
+          securityContext:
+            # /data/acme.json est mode 600 owner 65532:65532 (mesuré) ->
+            # le job doit tourner sous ce uid, pas root.
+            runAsUser: 65532
+            runAsGroup: 65532
+          containers:
+          - name: mc
+            # Tag résolu 2026-12-05 via api.github.com/repos/minio/mc/tags
+            # (dernier tag RELEASE.* : RELEASE.2025-08-13T08-35-41Z, publié
+            # sur GitHub le 2025-09-07). Jamais :latest (règle maison).
+            # Chemin = proxy-cache Docker Hub de Harbor (projet docker-hub-p2c,
+            # surveillé par renovate.json:23). ATTENUE mesurée : l'API
+            # hub.docker.com renvoie 404 sur repositories/minio/mc aujourd'hui
+            # (MinIO a quitté Docker Hub) -> ce path ne marche que si Harbor a
+            # déjà mis la tag en cache. Si le premier run live est en
+            # ImagePullBackOff, candidats dans l'ordre : (a) le path docker.io
+            # docker.io/minio/mc:RELEASE.2025-08-13T08-35-41Z (fallback
+            # demandé par le contrat, mais lui aussi amputé de son upstream),
+            # (b) quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z (upstream
+            # vivant). Le premier run live tranchera — ne pas deviner.
+            image: harbor.ebruno.fr/docker-hub-p2c/minio/mc:RELEASE.2025-08-13T08-35-41Z
+            imagePullPolicy: IfNotPresent
+            command:
+            - /bin/sh
+            - -c
+            - |
+              # Toute erreur non traitée tue le job (set -e) ; aucune variable
+              # non définie tolérée (set -u).
+              set -eu
+              # mc écrit sa config dans $HOME/.mc ; sous uid 65532 sans HOME
+              # dans l'image (ubi-micro), on cible /tmp (writable, pas de
+              # readOnlyRootFilesystem déclarée ici).
+              export HOME=/tmp
+              # Preuve de présence ; la taille en OCTETS seulement (wc -c),
+              # jamais le contenu du fichier de clés.
+              test -f /data/acme.json
+              LOCAL_SIZE="$(wc -c < /data/acme.json)"
+              echo "local /data/acme.json = ${LOCAL_SIZE} bytes (baseline mesurée 2026-12-05: 403440)"
+              # Alias vers garage — signature S3v4 (exigée par garage).
+              mc alias set bk "$S3_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" --api S3v4
+              # Copie horodatée UTC : chaque run crée un objet neuf, jamais d'écrasement.
+              DEST="bk/backups/traefik-acme/acme-$(date -u +%Y%m%dT%H%M%SZ).json"
+              mc cp /data/acme.json "$DEST"
+              # Preuve de round-trip : relire l'objet et comparer la taille.
+              # Test bruyant si diff -> job rouge, pas de faux vert.
+              REMOTE_SIZE="$(mc cat "$DEST" | wc -c)"
+              if [ "$LOCAL_SIZE" != "$REMOTE_SIZE" ]; then
+                echo "ROUND-TRIP MISMATCH: local=${LOCAL_SIZE} remote=${REMOTE_SIZE}" >&2
+                exit 1
+              fi
+              echo "round-trip OK: ${REMOTE_SIZE} bytes -> ${DEST}"
+              # Rétention 30 j : GC natif mc. Drapeaux --recursive/--force/
+              # --older-than vérifiés dans la SOURCE du tag épinglé
+              # (cmd/rm-main.go, RELEASE.2025-08-13T08-35-41Z). Si un drapeau
+              # manquait, mc sortirait non-zero -> job rouge : aucun no-op
+              # silencieux. (Écart rendu au rapport : pipeline find|xargs du
+              # contrat remplacé par l'appel natif — xargs n'est pas garanti
+              # dans ubi-micro, la voie native est vérifiable sans shell.)
+              mc rm --recursive --force --older-than 30d bk/backups/traefik-acme/
+              echo "backup + GC 30d done"
+            env:
+            # Endpoint S3 garage réel (bucket backups, 11 usages barman).
+            # Le svc.garage.hrsrv.local:8252 de helm/releases/velero est un
+            # fantôme (1 seul hit dans tout le repo).
+            - name: S3_ENDPOINT
+              value: "http://garage.garage.svc:3900"
+            # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION arrivent
+            # par envFrom complet (clés du Secret déjà nommées AWS_*).
+            envFrom:
+            - secretRef:
+                name: traefik-acme-backup-s3
+            volumeMounts:
+            - name: acme
+              mountPath: /data
+              # readOnly strict : ce job ne fait que lire le store de Traefik.
+              readOnly: true
+          volumes:
+          - name: acme
+            persistentVolumeClaim:
+              claimName: traefik
