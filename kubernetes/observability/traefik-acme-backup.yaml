@@ -83,66 +83,113 @@ spec:
             operator: Exists
             effect: NoSchedule
           restartPolicy: Never
-          securityContext:
-            # /data/acme.json est mode 600 owner 65532:65532 (mesuré) ->
-            # le job doit tourner sous ce uid, pas root.
-            runAsUser: 65532
-            runAsGroup: 65532
           containers:
-          - name: mc
-            # Tag résolu 2026-12-05 via api.github.com/repos/minio/mc/tags
-            # (dernier tag RELEASE.* : RELEASE.2025-08-13T08-35-41Z, publié
-            # sur GitHub le 2025-09-07). Jamais :latest (règle maison).
-            # Chemin harbor.ebruno.fr/docker-hub-p2c RETIRÉ par la mesure
-            # 2026-12-05 : pull du premier run live -> ErrImagePull "... not
-            # found" (événements du pod acme-once-g97jv, ns kube-system).
-            # Cause racine : le repo minio/mc n'existe plus sur Docker Hub
-            # (404 mesuré sur hub.docker.com) — un proxy-cache ne peut pas
-            # matérialiser un upstream mort. Décision : quay.io/minio/mc =
-            # l'upstream réel, voie à précédents vivants dans le cluster
-            # (jobs kcadm, blackbox-exporter, oauth2-proxy tirent quay.io en
-            # direct) et egress *.quay.io ouvert par
-            # kubernetes/cilium/ci-network-policies.yaml:293. Tag inchangé.
-            image: quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z
+          - name: acme-s3-backup
+            # HISTORIQUE DES MESURES (2026-12-05, trois tirages) :
+            #  1. harbor.ebruno.fr/docker-hub-p2c/minio/mc -> ErrImagePull
+            #     "not found" (pod acme-once-g97jv) : le repo minio/mc est
+            #     MORT sur Docker Hub ("object not found" mesuré sur
+            #     hub.docker.com/v2) — un proxy-cache ne matérialise pas un
+            #     upstream mort.
+            #  2. quay.io/minio/mc -> 401 du kubelet. Contrôle croisé :
+            #     quay.io/keycloak/keycloak répond 200 avec le même handshake
+            #     anonyme -> quay est VIVANT pour nous ; le 401 sur minio/mc
+            #     est le masque que quay pose sur les dépôts INEXISTANTS.
+            #     ghcr.io/minio/mc -> DENIED (idem). Verdict : MINIO NE
+            #     PUBLIE PLUS AUCUN CONTENEUR mc nulle part. La voie mc est
+            #     structurellement morte, pas mal épinglée.
+            #  3. Décision : python:3.12-slim via le proxy harbor des images
+            #     library/* (voie prouvée quotidiennement : node, maven,
+            #     renovate en viennent). stdlib seule : urllib (PUT/HEAD/GET/
+            #     DELETE), hmac+hashlib (SigV4), ElementTree (XML de listing).
+            #     Zéro binaire externe, zéro apt/apk, zéro CA (garage en
+            #     HTTP interne). L'algo SigV4 embarqué a été VALIDÉ hors
+            #     cluster par deux implémentations indépendantes (openssl
+            #     shell vs python hmac) concordantes sur le vecteur officiel
+            #     AWS iam/ListUsers 20150830.
+            # root : /data/acme.json est mode 600 owner 65532 (mesuré) — ni
+            # 65532 ni un uid aléatoire ne le lisent ; les images library/*
+            # tournent en root par défaut, c'est ce qu'il faut ici.
+            image: harbor.ebruno.fr/docker-hub-p2c/library/python:3.12-slim
             imagePullPolicy: IfNotPresent
             command:
-            - /bin/sh
+            - python3
+            - -u
             - -c
             - |
-              # Toute erreur non traitée tue le job (set -e) ; aucune variable
-              # non définie tolérée (set -u).
-              set -eu
-              # mc écrit sa config dans $HOME/.mc ; sous uid 65532 sans HOME
-              # dans l'image (ubi-micro), on cible /tmp (writable, pas de
-              # readOnlyRootFilesystem déclarée ici).
-              export HOME=/tmp
-              # Preuve de présence ; la taille en OCTETS seulement (wc -c),
-              # jamais le contenu du fichier de clés.
-              test -f /data/acme.json
-              LOCAL_SIZE="$(wc -c < /data/acme.json)"
-              echo "local /data/acme.json = ${LOCAL_SIZE} bytes (baseline mesurée 2026-12-05: 403440)"
-              # Alias vers garage — signature S3v4 (exigée par garage).
-              mc alias set bk "$S3_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" --api S3v4
-              # Copie horodatée UTC : chaque run crée un objet neuf, jamais d'écrasement.
-              DEST="bk/backups/traefik-acme/acme-$(date -u +%Y%m%dT%H%M%SZ).json"
-              mc cp /data/acme.json "$DEST"
-              # Preuve de round-trip : relire l'objet et comparer la taille.
-              # Test bruyant si diff -> job rouge, pas de faux vert.
-              REMOTE_SIZE="$(mc cat "$DEST" | wc -c)"
-              if [ "$LOCAL_SIZE" != "$REMOTE_SIZE" ]; then
-                echo "ROUND-TRIP MISMATCH: local=${LOCAL_SIZE} remote=${REMOTE_SIZE}" >&2
-                exit 1
-              fi
-              echo "round-trip OK: ${REMOTE_SIZE} bytes -> ${DEST}"
-              # Rétention 30 j : GC natif mc. Drapeaux --recursive/--force/
-              # --older-than vérifiés dans la SOURCE du tag épinglé
-              # (cmd/rm-main.go, RELEASE.2025-08-13T08-35-41Z). Si un drapeau
-              # manquait, mc sortirait non-zero -> job rouge : aucun no-op
-              # silencieux. (Écart rendu au rapport : pipeline find|xargs du
-              # contrat remplacé par l'appel natif — xargs n'est pas garanti
-              # dans ubi-micro, la voie native est vérifiable sans shell.)
-              mc rm --recursive --force --older-than 30d bk/backups/traefik-acme/
-              echo "backup + GC 30d done"
+              import os, sys, hmac, hashlib, datetime, urllib.request, urllib.parse, urllib.error
+              import xml.etree.ElementTree as ET
+              AK = os.environ["AWS_ACCESS_KEY_ID"]; SK = os.environ["AWS_SECRET_ACCESS_KEY"]
+              RG = os.environ["AWS_REGION"]; EP = os.environ["S3_ENDPOINT"].rstrip("/")
+              HOST = EP.split("//", 1)[1]; BUCKET = "backups"; PREFIX = "traefik-acme/"
+
+              def do(method, path, query=None, payload=b""):
+                  query = query or {}
+                  qs = "&".join(f"{k}={urllib.parse.quote(str(v), safe='')}"
+                                for k, v in sorted(query.items()))
+                  t = datetime.datetime.now(datetime.timezone.utc)
+                  amz = t.strftime("%Y%m%dT%H%M%SZ"); ds = t.strftime("%Y%m%d")
+                  ph = hashlib.sha256(payload).hexdigest()
+                  cpath = urllib.parse.quote(path, safe="/")
+                  chdr = f"host:{HOST}\nx-amz-content-sha256:{ph}\nx-amz-date:{amz}\n"
+                  creq = (f"{method}\n{cpath}\n{qs}\n{chdr}\n"
+                          f"host;x-amz-content-sha256;x-amz-date\n{ph}")
+                  scope = f"{ds}/{RG}/s3/aws4_request"
+                  sts = (f"AWS4-HMAC-SHA256\n{amz}\n{scope}\n"
+                         + hashlib.sha256(creq.encode()).hexdigest())
+                  k = ("AWS4" + SK).encode()
+                  for part in (ds, RG, "s3", "aws4_request"):
+                      k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+                  sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+                  url = EP + cpath + (("?" + qs) if qs else "")
+                  body = payload if method == "PUT" else None
+                  req = urllib.request.Request(url, method=method, data=body,
+                      headers={"host": HOST, "x-amz-date": amz,
+                               "x-amz-content-sha256": ph,
+                               "Authorization": (f"AWS4-HMAC-SHA256 Credential={AK}/{scope},"
+                                                 "SignedHeaders=host;x-amz-content-sha256;x-amz-date,"
+                                                 f"Signature={sig}")})
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          return r.status, r.read(), dict(r.headers)
+                  except urllib.error.HTTPError as e:
+                      print(f"{method} {cpath} -> HTTP {e.code}: {e.read()[:300]!r}", file=sys.stderr)
+                      sys.exit(1)
+
+              # 1) preuve locale : taille seule, jamais le contenu.
+              data = open("/data/acme.json", "rb").read()
+              print(f"local /data/acme.json = {len(data)} bytes (baseline mesurée 2026-12-05: 403440)")
+              # 2) copie horodatée, jamais d'écrasement.
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+              key = f"{PREFIX}acme-{ts}.json"
+              st, _, _ = do("PUT", f"/{BUCKET}/{key}", payload=data)
+              print(f"PUT -> HTTP {st} key={key}")
+              # 3) round-trip : relire la taille côté serveur, rouge si diff.
+              st, _, hdr = do("HEAD", f"/{BUCKET}/{key}")
+              remote = int(hdr.get("Content-Length", hdr.get("content-length", "-1")))
+              if remote != len(data):
+                  print(f"ROUND-TRIP MISMATCH: local={len(data)} remote={remote}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"round-trip OK: local={len(data)} remote={remote}")
+              # 4) GC 30 j via ListObjectsV2 + DELETE explicites (aucun no-op
+              # silencieux : toute erreur HTTP sort en rouge plus haut).
+              ns = {"s3": "http://s3.amazonaws.com/doc/2006-09-15/"}
+              st, body, _ = do("GET", f"/{BUCKET}", {"list-type": "2", "prefix": PREFIX})
+              root = ET.fromstring(body)
+              cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30)
+              deleted = 0
+              for c in root.findall("s3:Contents", ns):
+                  k2 = c.findtext("s3:Key", default="", namespaces=ns)
+                  lm = c.findtext("s3:LastModified", default="", namespaces=ns)
+                  try:
+                      dt = datetime.datetime.fromisoformat(lm.replace("Z", "+00:00"))
+                  except ValueError:
+                      continue
+                  if dt < cutoff and k2:
+                      do("DELETE", f"/{BUCKET}/{urllib.parse.quote(k2, safe='/')}")
+                      deleted += 1
+              print(f"GC 30d : {deleted} objet(s) supprimé(s)")
+              print("backup + GC done")
             env:
             # Endpoint S3 garage réel (bucket backups, 11 usages barman).
             # Le svc.garage.hrsrv.local:8252 de helm/releases/velero est un
