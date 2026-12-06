@@ -27,7 +27,7 @@
 | Plane | https://plane.ebruno.fr | Gitea OAuth (pas de fwd-auth) | gestion de projet |
 | Element + Synapse ✅ RETIRÉS 2026-12-04 (exécuté : routes 404, ns supprimés, client realm mort — preuve §7 docs/matrix-decommission.md) | — | — | chat d'équipe — ne survit que comme miroir d'alertes famillebruno.net |
 | Microcks | https://microcks.ebruno.fr | Keycloak | mocking & tests de contrat d'API |
-| Pact Broker | https://pactbroker.ebruno.fr | fwd-auth (UI) ; anonyme in-cluster (CI) | contrats consumer-driven |
+| Pact Broker | https://pactbroker.ebruno.fr | fwd-auth (UI) ; in-cluster : lecture anonyme + écriture HTTP Basic (write-user Vault) — flip exécuté 2026-12-06 | contrats consumer-driven |
 | opencode | https://opencode.ebruno.fr | fwd-auth (client `proxy`) | UI web OpenCode |
 | link-shortener | https://link.ebruno.fr | Keycloak (OIDC) | raccourcisseur de liens interne |
 | Open WebUI | https://openwebui.ebruno.fr | Keycloak OIDC **natif dans l'app** (`ENABLE_OAUTH_SIGNUP=true`, provider `platform` ; signup local fermé) ; admin local via Secret | interface LLM |
@@ -81,8 +81,8 @@ Woodpecker) contre `sonarqube-api.ebruno.fr`. Pièges : autorisations **manuelle
 changée (`/api/users/who_am_i` supprimé) ; tout reset de la DB efface grants et tokens.
 
 ### Pact Broker
-Contrats consumer-driven. UI derrière fwd-auth ; CI anonyme **in-cluster** (`http://pact-broker.pact-broker.svc`).
-Piège : `PACT_BROKER_BASE_URL` = double URL volontaire (in-cluster en premier, publique ensuite) — liens HAL et UI chacun chez eux. État 2026-12-03 : write-user en place (Vault `secret/data/pact-broker-write-user` + ESO live) ; secrets GLOBAUX Woodpecker `PACT_BROKER_USERNAME`/`PASSWORD` créés par le seed-job (Complete 17:07:21Z). Flip basicAuth en attente du patch link-shortener + run vert (docs/pact-broker-flip-runbook.md). NB valeurs : `helm/releases/pact-broker/values.yaml` ne porte AUCUNE clé basicAuth — le flip C est un AJOUT de bloc, pas une bascule.
+Contrats consumer-driven. UI derrière fwd-auth ; CI **in-cluster** : lecture anonyme (allowPublicRead — GET /pacts/… et POST for-verification mesurés 200 le 2026-12-06), écriture HTTP Basic obligatoire (PACT_BROKER_BASIC_AUTH_ENABLED=true au runtime ; write-user via Secret ESO pact-broker-write-user, zéro clair en git ; secrets GLOBAUX Woodpecker PACT_BROKER_USERNAME/PASSWORD consommés par le pas pact).
+Piège : `PACT_BROKER_BASE_URL` = double URL volontaire (in-cluster en premier, publique ensuite) — liens HAL et UI chacun chez eux. État 2026-12-03 : write-user en place (Vault `secret/data/pact-broker-write-user` + ESO live) ; secrets GLOBAUX Woodpecker `PACT_BROKER_USERNAME`/`PASSWORD` créés par le seed-job (Complete 17:07:21Z). Flip C EXÉCUTÉ ET PROUVÉ 2026-12-06 (commit c8490a9 ; rollout mesuré ~15:30Z ; PUT anonyme 401 à 18:29Z ; écriture authentifiée 2xx prouvée en base par verifications max 2026-12-06T18:35:06Z ; run main complet vert 8/8 #123 ; canaris 34/34 — détail des 9 preuves dans docs/pact-broker-flip-runbook.md). Loi de rendu chart (mesurée 2026-12-06) : les clés de broker.config sortent en variables d'environnement PRÉFIXÉES PACT_BROKER_* (PACT_BROKER_ALLOW_PUBLIC_READ, PACT_BROKER_BASIC_AUTH_USERNAME…) — sonder les env runtime par le préfixe, jamais par le nom nu de la clé values.
 
 ### Plane
 Gestion de projet, login **Gitea OAuth** (pas de fwd-auth ; absent de `--whitelist-domain` — à corriger avant toute bascule).
