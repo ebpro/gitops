@@ -8,7 +8,7 @@
 
 | Service | URL | Authentification | À quoi ça sert |
 |---|---|---|---|
-| Gitea | https://gitea.ebruno.fr | Keycloak (OIDC natif) ; SSH keys | forge git — source de tout le code |
+| Gitea | https://gitea.ebruno.fr | Keycloak (OIDC natif) ; SSH keys via NodePort 30022 (depuis 2026-12-07) | forge git — source de tout le code |
 | Woodpecker CI | https://woodpecker.ebruno.fr | Gitea OAuth (SSO indirect) | CI des dépôts Gitea |
 | ArgoCD | https://argocd.ebruno.fr | Keycloak (OIDC) + RBAC par groups | déploiement — seule voie d'entrée du cluster |
 | Keycloak | https://keycloak.ebruno.fr | console admin | SSO central, realm `platform` |
@@ -37,7 +37,7 @@
 
 ### Gitea
 Compte Keycloak suffit : le premier login OIDC crée le compte local (auto-registration). Clonage HTTPS, ou SSH après
-déclaration de la clé dans le profil (SSH : **aucune route git-managed** — `service.type: ClusterIP` port 3000, `SSH_LISTEN_PORT: 22` interne seul, aucune NodePort/LB/TCPRoute : le clonage SSH n'est pas exposé par le repo). Piège : Gitea 1.26 ne migre pas les clients OAuth hérités
+déclaration de la clé dans le profil (SSH : NodePort 30022 sur le Service `gitea-ssh` (chart-native `service.ssh.*`) **EXPOSÉ et PROUVÉ 2026-12-07** — handshake clé ed25519 « Hi there, bruno! » mesuré à 08:30Z ; fence = DNS LAN-only, pas de proxy TCP — le SSH ne fournit aucun critère L7 à Traefik et l'entrypoint 443 partagé éclipserait les routes HTTP). URLs de clone : `ssh://git@gitea.ebruno.fr:30022/...` (`SSH_PORT=30022` rendu). HTTP du forge inchangé : ClusterIP `gitea-http` derrière Traefik+fwd-auth. Piège : Gitea 1.26 ne migre pas les clients OAuth hérités
 (`redirect_uris` JSON, secret bcrypt) — une ligne legacy cassée emporte les logins Woodpecker et Plane.
 
 ### Woodpecker CI
