@@ -71,7 +71,7 @@ deployment:
       # Rollout lever (vague 2c'): forces pod-template change so gitea restarts
       # onto the rotated gitea-oidc-secret after the rotation job. Bump the date
       # only, never repurpose.
-      value: "2026-12-02-12"
+      value: "2026-12-07-01"
 
 gitea:
   admin:
@@ -101,6 +101,10 @@ gitea:
       DOMAIN: gitea.ebruno.fr
       HTTP_PORT: 3000
       SSH_LISTEN_PORT: 22
+      # Port publié aux clients (URLs de clone de l'UI) : le NodePort 30022 ouvert
+      # sur chaque nœud. SSH_LISTEN_PORT reste 22 (listener intra-pod = targetPort
+      # du Service gitea-ssh, loi du template ssh-svc.yaml).
+      SSH_PORT: 30022
       OFFLINE_MODE: false
       START_SSH_SERVER: true
     service:
@@ -138,8 +142,18 @@ ingress:
   enabled: false
 
 service:
-  type: ClusterIP
-  port: 3000
+  # Chart gitea 12.6.0 a renommé service.type/service.port en service.http.* /
+  # service.ssh.* ; la forme plate ci-avant était SILENCIEUSEMENT INERTE (prouvé
+  # 2026-12-07 par lecture helm-gitea@v12.6.0/7de27dea : deux Services distincts
+  # gitea-http + gitea-ssh, chacun son spec.type). L'intention est désormais
+  # exprimée dans les clés consommées.
+  http:
+    type: ClusterIP
+    port: 3000
+  ssh:
+    type: NodePort
+    port: 22
+    nodePort: 30022
 
 persistence:
   enabled: true
