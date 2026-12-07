@@ -12,7 +12,6 @@ declare -A NS=(
   [vault]=vault
   [woodpecker]=ci
   [garage]=garage
-  [velero]=velero
 )
 
 # Default namespace fallback
@@ -28,7 +27,6 @@ charts=(
   sonarqube
   tempo
   vault
-  velero
   traefik
   cert-manager
   external-secrets

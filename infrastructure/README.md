@@ -83,7 +83,7 @@ PostgreSQL instances are deployed via **CloudNativePG (CNPG)** operator as `Clus
 ## Storage Classes
 - **local-path** — Primary storage for most stateful workloads (CNPG, Nexus, etc.)
 - **nfs-client** — For shared/file-based workloads that need cross-node access
-- **garage** — bucket `backups` VIVANT (mesuré 2026-12-05, plus « future ») : 11 destinations barman CNPG (`kubernetes/postgresql/*.yaml`, endpoint `http://garage.garage.svc:3900`) + sauvegarde `traefik-acme` (CronJob `kubernetes/observability/traefik-acme-backup.yaml`) ; l'app Velero elle-même n'a jamais été installée (`helm/releases/velero/` = artefact mort référencé seulement par `gen-helm-apps-full.sh`)
+- **garage** — bucket `backups` VIVANT (mesuré 2026-12-05, plus « future ») : 11 destinations barman CNPG (`kubernetes/postgresql/*.yaml`, endpoint `http://garage.garage.svc:3900`) + sauvegarde `traefik-acme` (CronJob `kubernetes/observability/traefik-acme-backup.yaml`) ; **désarmé 2026-12-07** : artefacts `helm/releases/velero/` + entrées script + orphelins `kubernetes/docker-hub/velero` retirés du git ; le bucket garage `backups` est consommé par Barman (11 destinations) + le CronJob `traefik-acme-backup`
 
 ## Operator Stack
 | Operator          | Status      | Namespace                      | Purpose                        |
@@ -93,7 +93,7 @@ PostgreSQL instances are deployed via **CloudNativePG (CNPG)** operator as `Clus
 | Kyverno           | ✅ Deployed | kyverno                        | Policy enforcement             |
 | OpenTelemetry     | 🚧 Deployed | opentelemetry-operator-system  | Observability instrumentation  |
 | VPA               | 🚧 Deployed | vpa                            | Resource recommendations       |
-| Velero            | ❌ Planned  | velero                         | Backup & restore               |
+| Velero            | ❌ DÉARMÉ 2026-12-07 | —                         | backup = Barman→garage + CronJob traefik-acme |
 | KEDA              | ❌ Planned  | keda-system                    | Event-driven autoscaling       |
 | Descheduler       | ❌ Planned  | kubesphere                     | Pod placement optimization     |
 | Keycloak          | 🚧 Deployed  | keycloak                       | Central SSO / Identity Provider |
