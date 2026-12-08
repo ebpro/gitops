@@ -163,6 +163,15 @@ data:
           tls: false
           preferred_ip_protocol: ip4
           ip_protocol_fallback: false
+      # Module TCP générique (simple prise de connexion) — consommateur actuel :
+      # canari NodePort SSH gitea (gitea-ssh-canary-probes.yaml, port 30022 ouvert 2026-12-07).
+      tcp_connect:
+        prober: tcp
+        timeout: 5s
+        tcp:
+          tls: false
+          preferred_ip_protocol: ip4
+          ip_protocol_fallback: false
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -182,7 +191,7 @@ spec:
         app.kubernetes.io/name: prometheus-blackbox-exporter
       # Édit du blob modules sans helm ⇒ reload manuel : bumpers cette valeur à 3, 4…
       annotations:
-        configRevision: "4"
+        configRevision: "5"
     spec:
       securityContext:
         runAsNonRoot: true

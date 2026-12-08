@@ -1,0 +1,394 @@
+# Backup hors-CNPG n°1 : la base Postgres de Gitea. Trous du ledger cluster :
+# ni barman ni ScheduledBackup ne la couvrent — ce n'est PAS un cluster CNPG,
+# c'est un StatefulSet `postgres` brut dont les données ne vivent que sur son PVC
+# local-path 10Gi (un disque = une copie ; la suppression du PV = perte totale).
+#
+# FAITS CITÉS (relus dans le repo, rien depuis la mémoire) :
+#  - hôte/Port : gitea-postgresql.gitea.svc.cluster.local:5432
+#      kubernetes/declarative/gitea-postgresql.yaml:4 (name), :5 (namespace gitea),
+#      :12 (port 5432)  +  helm/releases/gitea/values.yaml:96 (HOST, même valeur).
+#  - user / db : gitea / gitea
+#      kubernetes/declarative/gitea-postgresql.yaml:51 (POSTGRES_USER=gitea),
+#      :53 (POSTGRES_DB=gitea)  +  helm/releases/gitea/values.yaml:97-98 (NAME/USER).
+#  - mot de passe : feuille Vault `postgresql/gitea`, clé `password` — c'est LA
+#      source du Secret gitea/gitea-postgresql-auth que Gitea consomme
+#      (kubernetes/postgresql/gitea-postgresql-external-secret.yaml:11-13 + :22 ;
+#       helm/releases/gitea/values.yaml:26-30 GITEA__DATABASE__PASSWD).
+#      Le ns `kube-system` ne peut pas lire un Secret du ns `gitea`
+#      (secretKeyRef est namespace-scoped) → cet ExternalSecret relit la MÊME
+#      feuille Vault, exactement comme le fait le job acme pour garage
+#      (kubernetes/observability/traefik-acme-backup.yaml:11-42). La portée
+#      Vault est par path, pas par namespace : docs/deep-audit.md:60 (« AppRole
+#      (ESO) ... read-scoped per key ») et le ClusterSecretStore est unique et
+#      cluster-scoped (kubernetes/external-secrets/cluster-secret-store.yaml:8).
+#  - version serveur : docker.io/library/postgres:17
+#      kubernetes/declarative/gitea-postgresql.yaml:43 → pg_dump du même major
+#      (17 == 17). Un client plus vieux que le serveur est REFUSÉ par pg_dump ;
+#      la MÊME référence d'image que le serveur est donc la seule garantie forte.
+#      (helm/releases/gitea/values.yaml:130-133 : `postgresql.enabled: false` —
+#       il n'y a AUCUN sous-chart bitnami ici, d'où les noms ci-dessus, ni
+#       `*-postgresql`/`postgres-password` façon bitnami.)
+#
+# LOIS MAISON APPLIQUÉES :
+#  - aucun binaire `mc` n'existe (LOI MinIO, AGENTS.md mesurée 2026-12-05) →
+#    upload = python:3.12-slim + SigV4 stdlib, bloc copié du job acme ;
+#  - AUCUN ttlSecondsAfterFinished (loi job one-shot sous ArgoCD selfHeal,
+#    AGENTS.md + traefik-acme-backup.yaml:58-59) ;
+#  - les CronJob k8s s'évaluent dans le TZ du contrôleur (Europe/Paris, mesuré
+#    dans AGENTS.md sur ce job acme lui-même).
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gitea-db-backup-creds
+  namespace: kube-system
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  # 1 h (et non les 24 h de l'ESO applicatif gitea-postgresql-external-secret.yaml:15) :
+  # au moment du run, le mot de passe doit être celui que le serveur accepte.
+  refreshInterval: 1h
+  target:
+    name: gitea-db-backup-creds
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  # Pas de target.template : les clés sortent en l'état (mêmes noms que les
+  # variables attendées par libpq / l'algo SigV4), et le pruning ESO v2.7 de
+  # spec.target.labels n'est pas provoqué ici — cf. traefik-acme-backup.yaml:27-29.
+  data:
+  # --- credentials S3 garage (bucket backups) : les 3 mêmes clés que le job acme
+  - secretKey: AWS_ACCESS_KEY_ID
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_access_key_id
+  - secretKey: AWS_SECRET_ACCESS_KEY
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_secret_access_key
+  - secretKey: AWS_REGION
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_region
+  # --- mot de passe de la base sauvegardée : même feuille que l'ESO applicatif
+  - secretKey: PGPASSWORD
+    remoteRef:
+      key: postgresql/gitea
+      property: password
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gitea-db-backup
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: gitea-db-backup
+spec:
+  # 01:30 — dans le trou 01:15 -> 02:30 de la wave CNPG
+  # (kubernetes/postgresql/scheduled-backups.yaml:28 = 01:15, :42 = 02:30) et
+  # loin du job acme (traefik-acme-backup.yaml:53 = 04:00). Les trois nouveaux
+  # schedules (01:30 / 01:50 / 02:00) ne touchent aucune minute de la wave.
+  # FUSEAU, déclaré : les CronJob k8s partent sur le TZ du contrôleur
+  # (Europe/Paris, mesuré sur le job acme) alors que les ScheduledBackup CNPG
+  # sont lus en UTC par leur opérateur (cnpg-backup-monitoring.yaml:23 « daily
+  # 00:45-05:30 UTC »). Les trois runs ci-dessus sont propres dans LES DEUX
+  # lectures : en UTC 01:30/01:50/02:00, en heure d'hiver (CET = UTC+1)
+  # 00:30/00:50/01:00 UTC — aucune de ces cinq minutes n'appartient à la wave.
+  # C'est ce qui a fait bouger apicurio de « 45 1 » à « 50 1 » : 01:45 local
+  # = 00:45 UTC = la minute exacte de plane-db (ruling lead 2026-12-08).
+  schedule: "30 1 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  # AUCUN ttlSecondsAfterFinished : loi maison des jobs sous ArgoCD selfHeal
+  # (le GC supprimerait l'objet, selfHeal le recréerait, le job re-tournerait).
+  jobTemplate:
+    spec:
+      # backoffLimit 0 : un dump qui échoue est une alerte, pas une boucle ;
+      # le run du lendemain suit. activeDeadlineSeconds : un pg_dump ou un PUT
+      # accroché ne peut pas immobiliser le CronJob (concurrencyPolicy Forbid
+      # bloquerait alors le run suivant). Patron : pact-credentials-to-woodpecker-job.yaml:16-17.
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: gitea-db-backup
+        spec:
+          restartPolicy: Never
+          # Rien ici ne parle à l'API k8s : pas de token de SA dans le pod.
+          automountServiceAccountToken: false
+          # Le seul autre nœud est lima-k3s-agent, arm64 et taché
+          # kubernetes.io/arch=arm64:NoSchedule (docs/cluster.md:80,119) ; le
+          # postgres:17 amd64 de la base ne doit pas être mis en balance avec un
+          # pull arm64. Patron house: helm/releases/woodpecker/values.yaml:129.
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          # /backup est partagé init -> main : le dump n'existe qu'en un seul
+          # exemplaire, jamais dans la mémoire d'un conteneur.
+          volumes:
+          - name: dump
+            emptyDir:
+              # Plafond = taille du PVC source (declarative/gitea-postgresql.yaml:77
+              # = 10Gi). Au-delà, le pod est Evicted avec un statut Failed visible,
+              # pas un backup tronqué silencieux.
+              sizeLimit: 10Gi
+          - name: tmp
+            emptyDir:
+              sizeLimit: 1Gi
+          initContainers:
+          - name: dump
+            # MÊME référence d'image que le serveur (declarative/gitea-postgresql.yaml:43),
+            # donc client 17 == serveur 17. kube-system ne porte PAS le Secret
+            # docker-hub-registry (kubernetes/docker-hub-secrets.yaml ne liste
+            # aucun `namespace: kube-system`) : la référence est déjà dans le
+            # cache de compute-lsis-2 puisque c'est là que tourne le StatefulSet
+            # (seul nœud amd64, cf. nodeSelector). Si un pull docker.io devait
+            # malgré tout manquer, le replace est UNE ligne :
+            # harbor.ebruno.fr/docker-hub-p2c/library/postgres:17 — la voie
+            # anonymous-pull prouvée du job acme (traefik-acme-backup.yaml:101-113).
+            image: docker.io/library/postgres:17
+            imagePullPolicy: IfNotPresent
+            # Pas de pipe : pg_dump écrit son propre fichier puis gzip le remplace.
+            # Dans un pipeline, `sh` (dash ici, sans pipefail) ne rendrait que le
+            # code de gzip : un dump tronqué passerait pour un succès. -e : le
+            # premier échec tue l'initContainer donc le Job.
+            command:
+            - /bin/sh
+            - -ec
+            - |
+              pg_dump --no-sync -f /backup/dump.sql
+              wc -c < /backup/dump.sql
+              gzip -n -f /backup/dump.sql
+              chmod 0644 /backup/dump.sql.gz
+              ls -l /backup
+            env:
+            # pg_dump lit intégralement sa configuration dans les variables
+            # libpq standards — aucune valeur sensible n'apparaît ici.
+            - name: PGHOST
+              value: gitea-postgresql.gitea.svc.cluster.local
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: gitea
+            - name: PGDATABASE
+              value: gitea
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: gitea-db-backup-creds
+                  key: PGPASSWORD
+            securityContext:
+              # uid postgres de l'image officielle ; /backup et /tmp sont des
+              # emptyDir mode 0777, il y écrit sans être root.
+              runAsNonRoot: true
+              runAsUser: 999
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 100m
+                memory: 128Mi
+              limits:
+                cpu: "1"
+                memory: 512Mi
+            volumeMounts:
+            - name: dump
+              mountPath: /backup
+            - name: tmp
+              mountPath: /tmp
+          containers:
+          - name: upload
+            # LOI MinIO : zéro binaire externe, stdlib seule (urllib + hmac +
+            # hashlib + ElementTree). Référence Harbor = exactement celle du job
+            # acme qui tourne (traefik-acme-backup.yaml:113).
+            image: harbor.ebruno.fr/docker-hub-p2c/library/python:3.12-slim
+            imagePullPolicy: IfNotPresent
+            command:
+            - python3
+            - -u
+            - -c
+            - |
+              import os, sys, hmac, hashlib, datetime, urllib.request, urllib.parse, urllib.error
+              import http.client
+              import xml.etree.ElementTree as ET
+              AK = os.environ["AWS_ACCESS_KEY_ID"]; SK = os.environ["AWS_SECRET_ACCESS_KEY"]
+              RG = os.environ["AWS_REGION"]; EP = os.environ["S3_ENDPOINT"].rstrip("/")
+              SCHEME, HOST = EP.split("//", 1)
+              HNAME, _, HPORT = HOST.partition(":")
+              BUCKET = "backups"
+              PREFIX = os.environ["S3_PREFIX"]; BASE = os.environ["S3_KEY_BASE"]
+              SRC = os.environ["BACKUP_FILE"]; DAYS = int(os.environ.get("RETENTION_DAYS", "14"))
+
+              def _qs(query):
+                  return "&".join(f"{k}={urllib.parse.quote(str(v), safe='')}"
+                                  for k, v in sorted(query.items()))
+
+              def _auth(method, cpath, qs, phex):
+                  # SigV4 verbatim du job acme (traefik-acme-backup.yaml:126-151) :
+                  # mêmes SignedHeaders host;x-amz-content-sha256;x-amz-date, même
+                  # scope <date>/<region>/s3/aws4_request, même payload-hash.
+                  t = datetime.datetime.now(datetime.timezone.utc)
+                  amz = t.strftime("%Y%m%dT%H%M%SZ"); ds = t.strftime("%Y%m%d")
+                  chdr = f"host:{HOST}\nx-amz-content-sha256:{phex}\nx-amz-date:{amz}\n"
+                  creq = (f"{method}\n{cpath}\n{qs}\n{chdr}\n"
+                          f"host;x-amz-content-sha256;x-amz-date\n{phex}")
+                  scope = f"{ds}/{RG}/s3/aws4_request"
+                  sts = (f"AWS4-HMAC-SHA256\n{amz}\n{scope}\n"
+                         + hashlib.sha256(creq.encode()).hexdigest())
+                  k = ("AWS4" + SK).encode()
+                  for part in (ds, RG, "s3", "aws4_request"):
+                      k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+                  sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+                  return {"host": HOST, "x-amz-date": amz, "x-amz-content-sha256": phex,
+                          "Authorization": (f"AWS4-HMAC-SHA256 Credential={AK}/{scope},"
+                                            "SignedHeaders=host;x-amz-content-sha256;x-amz-date,"
+                                            f"Signature={sig}")}
+
+              def do(method, path, query=None, payload=b""):
+                  # La voie exacte du job acme : corps en mémoire, réservé aux
+                  # appels sans corps (HEAD/GET/DELETE) et aux petits PUT.
+                  qs = _qs(query or {}); cpath = urllib.parse.quote(path, safe="/")
+                  url = EP + cpath + (("?" + qs) if qs else "")
+                  req = urllib.request.Request(url, method=method,
+                      data=(payload if method == "PUT" else None),
+                      headers=_auth(method, cpath, qs, hashlib.sha256(payload).hexdigest()))
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as r:
+                          return r.status, r.read(), dict(r.headers)
+                  except urllib.error.HTTPError as e:
+                      print(f"{method} {cpath} -> HTTP {e.code}: {e.read()[:300]!r}", file=sys.stderr)
+                      sys.exit(1)
+
+              def put_stream(size):
+                  # Au-dela du seuil memory-cap : hachage par blocs puis envoi par
+                  # blocs. Content-Length explicite, sinon http.client passe en
+                  # chunked — que garage n'accepte pas sur un PUT d'objet.
+                  cpath = urllib.parse.quote(f"/{BUCKET}/{KEY}", safe="/")
+                  h = hashlib.sha256()
+                  with open(SRC, "rb") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          h.update(chunk)
+                  hdrs = _auth("PUT", cpath, "", h.hexdigest())
+                  hdrs["content-length"] = str(size)
+                  port = int(HPORT) if HPORT else (443 if SCHEME == "https" else 80)
+                  cls = http.client.HTTPSConnection if SCHEME == "https" else http.client.HTTPConnection
+                  with open(SRC, "rb") as f:
+                      conn = cls(HNAME, port, timeout=3600)
+                      try:
+                          conn.request("PUT", cpath, body=f, headers=hdrs)
+                          resp = conn.getresponse(); body = resp.read()
+                      finally:
+                          conn.close()
+                  if resp.status not in (200, 204):
+                      print(f"PUT {cpath} -> HTTP {resp.status}: {body[:300]!r}", file=sys.stderr)
+                      sys.exit(1)
+                  return resp.status
+
+              # 1) preuve locale : taille + en-tete gzip seulement, jamais le contenu.
+              size = os.path.getsize(SRC)
+              if size < 32:
+                  print(f"{SRC} = {size} bytes : dump vide ou tronque", file=sys.stderr)
+                  sys.exit(1)
+              with open(SRC, "rb") as f:
+                  magic = f.read(2)
+              if magic != b"\x1f\x8b":
+                  print(f"{SRC} : en-tete {magic!r} differe du magic gzip", file=sys.stderr)
+                  sys.exit(1)
+              print(f"local {SRC} = {size} bytes")
+              # 2) copie horodatee, jamais d'ecrasement (loi du job acme).
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+              KEY = f"{PREFIX}{BASE}-{ts}.sql.gz"
+              if size <= 8 * 1024 * 1024:
+                  with open(SRC, "rb") as f:
+                      st = do("PUT", f"/{BUCKET}/{KEY}", payload=f.read())[0]
+              else:
+                  st = put_stream(size)
+              print(f"PUT -> HTTP {st} key={KEY}")
+              # 3) round-trip : relire la taille cote serveur, rouge si diff.
+              st, _, hdr = do("HEAD", f"/{BUCKET}/{KEY}")
+              remote = int(hdr.get("Content-Length", hdr.get("content-length", "-1")))
+              if remote != size:
+                  print(f"ROUND-TRIP MISMATCH: local={size} remote={remote}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"round-trip OK: local={size} remote={remote}")
+              # 4) GC par prefix uniquement (le bucket `backups` est partage avec
+              # les 11 destinations barman CNPG) : aucune erreur ne sort muette.
+              ns = {"s3": "http://s3.amazonaws.com/doc/2006-09-15/"}
+              st, body, _ = do("GET", f"/{BUCKET}", {"list-type": "2", "prefix": PREFIX})
+              root = ET.fromstring(body)
+              cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=DAYS)
+              deleted = 0
+              for c in root.findall("s3:Contents", ns):
+                  k2 = c.findtext("s3:Key", default="", namespaces=ns)
+                  lm = c.findtext("s3:LastModified", default="", namespaces=ns)
+                  try:
+                      dt = datetime.datetime.fromisoformat(lm.replace("Z", "+00:00"))
+                  except ValueError:
+                      continue
+                  if dt < cutoff and k2:
+                      do("DELETE", f"/{BUCKET}/{urllib.parse.quote(k2, safe='/')}")
+                      deleted += 1
+              print(f"GC {DAYS}d : {deleted} objet(s) supprime(s)")
+              print("backup + GC done")
+            env:
+            # Endpoint S3 garage réel (bucket `backups`, 11 usages barman + acme) :
+            # même valeur que traefik-acme-backup.yaml:198.
+            - name: S3_ENDPOINT
+              value: "http://garage.garage.svc:3900"
+            - name: S3_PREFIX
+              value: "gitea/"
+            - name: S3_KEY_BASE
+              value: "gitea"
+            - name: BACKUP_FILE
+              value: "/backup/dump.sql.gz"
+            - name: RETENTION_DAYS
+              value: "14"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            # Les 4 clés (AWS_* + PGPASSWORD) vivent dans le même Secret mais
+            # chaque conteneur ne prend QUE ce qu'il consomme : ici les trois
+            # AWS_*, explicitement, plutôt que le envFrom complet du job acme —
+            # le dump (initContainer) n'a pas besoin du S3, l'upload n'a pas
+            # besoin de PGPASSWORD.
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: gitea-db-backup-creds
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: gitea-db-backup-creds
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  name: gitea-db-backup-creds
+                  key: AWS_REGION
+            securityContext:
+              # Rien n'est lu en root-only ici : /backup est en 0644 (chmod explicite
+              # de l'initContainer), donc `nobody` suffit.
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+              limits:
+                cpu: 500m
+                memory: 256Mi
+            volumeMounts:
+            - name: dump
+              mountPath: /backup
+              # readOnly strict : ce conteneur ne fait que lire le dump.
+              readOnly: true

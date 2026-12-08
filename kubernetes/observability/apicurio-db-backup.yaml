@@ -1,0 +1,375 @@
+# Backup hors-CNPG n°2 : la base Postgres d'Apicurio Registry. Même classe de
+# trou que gitea : pas un cluster CNPG, un StatefulSet `postgres` brut, données
+# sur un seul PVC local-path 10Gi (un disque = une copie).
+#
+# FAITS CITÉS (relus dans le repo, rien depuis la mémoire) :
+#  - il n'existe AUCUN helm/releases/apicurio/values.yaml : Apicurio est en
+#      manifests purs, kubernetes/declarative/apicurio.yaml + le Postgres
+#      kubernetes/declarative/apicurio-postgresql.yaml. Les valeurs ci-dessous
+#      viennent donc de ces deux fichiers, pas d'un chart.
+#  - hôte/port : apicurio-postgresql.apicurio.svc.cluster.local:5432
+#      kubernetes/declarative/apicurio-postgresql.yaml:4 (name), :5 (namespace
+#      apicurio), :12 (port 5432)  +  kubernetes/declarative/apicurio.yaml:64
+#      (jdbc:postgresql://apicurio-postgresql.apicurio.svc.cluster.local:5432/apicurio
+#       — le consommateur applicatif, donc la preuve que ce host vit).
+#  - db : apicurio
+#      kubernetes/declarative/apicurio-postgresql.yaml:56 (POSTGRES_DB=apicurio)
+#      + le segment de l'URL jdbc ci-dessus.
+#  - user : NON littéral ici — il est dans le Secret, donc dans Vault
+#      kubernetes/declarative/apicurio-postgresql.yaml:50-54 (POSTGRES_USER <-
+#      secretKeyRef apicurio-postgresql-auth / username)  +
+#      kubernetes/postgresql/apicurio-postgresql-external-secret.yaml:11-14
+#      (username <- Vault `postgresql/apicurio` propriété `username`).
+#      → ce job lit LA MÊME feuille et ne devine aucun nom d'utilisateur.
+#  - mot de passe : Vault `postgresql/apicurio` propriété `password`
+#      kubernetes/postgresql/apicurio-postgresql-external-secret.yaml:18-21, qui
+#      fabrique apicurio/apicurio-postgresql-auth (:29) consommé par le serveur
+#      (declarative/apicurio-postgresql.yaml:45-49) et par l'app
+#      (declarative/apicurio.yaml:66-73).
+#      secretKeyRef étant namespace-scoped et ce CronJob tournant en kube-system,
+#      un ESO propre à ce ns relit la même feuille (pattern du job acme,
+#      kubernetes/observability/traefik-acme-backup.yaml:11-42). Portée Vault =
+#      par path, pas par namespace : docs/deep-audit.md:60.
+#  - version serveur : docker.io/library/postgres:17
+#      kubernetes/declarative/apicurio-postgresql.yaml:43 → client 17 == serveur
+#      17 (pg_dump refuse un client plus vieux que le serveur).
+#
+# LOIS MAISON APPLIQUÉES : aucune image `mc` n'existe (LOI MinIO) → upload
+# python:3.12-slim + SigV4 stdlib copié du job acme ; AUCUN
+# ttlSecondsAfterFinished (loi job one-shot sous selfHeal) ; TZ du contrôleur
+# pour les CronJob k8s (mesuré sur le job acme).
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: apicurio-db-backup-creds
+  namespace: kube-system
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  # 1 h (et non les 24 h de l'ESO applicatif apicurio-postgresql-external-secret.yaml:22) :
+  # au moment du run, les identifiants doivent être ceux que le serveur accepte.
+  refreshInterval: 1h
+  target:
+    name: apicurio-db-backup-creds
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  # Pas de target.template : les clés sortent en l'état (mêmes noms que les
+  # variables attendées par libpq / l'algo SigV4) — cf. traefik-acme-backup.yaml:27-29.
+  data:
+  # --- credentials S3 garage (bucket backups) : les 3 mêmes clés que le job acme
+  - secretKey: AWS_ACCESS_KEY_ID
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_access_key_id
+  - secretKey: AWS_SECRET_ACCESS_KEY
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_secret_access_key
+  - secretKey: AWS_REGION
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_region
+  # --- identifiants de la base sauvegardée : mêmes feuilles que l'ESO applicatif
+  - secretKey: PGUSER
+    remoteRef:
+      key: postgresql/apicurio
+      property: username
+  - secretKey: PGPASSWORD
+    remoteRef:
+      key: postgresql/apicurio
+      property: password
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: apicurio-db-backup
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: apicurio-db-backup
+spec:
+  # 01:50 — 20 min après gitea-db-backup, dans le même trou 01:15 -> 02:30 de la
+  # wave CNPG (kubernetes/postgresql/scheduled-backups.yaml:28, :42). Décalé de
+  # « 45 1 » à « 50 1 » (ruling lead 2026-12-08) : sous la loi mesurée du TZ du
+  # contrôleur (Europe/Paris), 01:45 local = 00:45 UTC = la minute EXACTE de
+  # plane-db (scheduled-backups.yaml:14) ; 01:50 local = 00:50 UTC ne recouvre
+  # plus aucune minute de la wave, dans aucune des deux lectures de fuseau.
+  schedule: "50 1 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  # AUCUN ttlSecondsAfterFinished : loi maison des jobs sous ArgoCD selfHeal.
+  jobTemplate:
+    spec:
+      # Patron pact-credentials-to-woodpecker-job.yaml:16-17 : un échec est une
+      # alerte, pas une boucle ; et un run accroché ne peut pas immobiliser le
+      # CronJob (concurrencyPolicy Forbid bloquerait le run suivant).
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: apicurio-db-backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          # Lima-k3s-agent = arm64 taché NoSchedule (docs/cluster.md:80,119) :
+          # on exige l'amd64 du nœud où tourne la base. Patron house :
+          # helm/releases/woodpecker/values.yaml:129.
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          volumes:
+          - name: dump
+            emptyDir:
+              # Plafond = taille du PVC source (declarative/apicurio-postgresql.yaml:80
+              # = 10Gi). Au-delà : Evicted, statut Failed visible.
+              sizeLimit: 10Gi
+          - name: tmp
+            emptyDir:
+              sizeLimit: 1Gi
+          initContainers:
+          - name: dump
+            # MÊME référence d'image que le serveur (declarative/apicurio-postgresql.yaml:43).
+            # Si un pull docker.io devait manquer (kube-system n'a pas le Secret
+            # docker-hub-registry : kubernetes/docker-hub-secrets.yaml n'a aucun
+            # `namespace: kube-system`), le replace est UNE ligne :
+            # harbor.ebruno.fr/docker-hub-p2c/library/postgres:17 (voie prouvée
+            # du job acme, traefik-acme-backup.yaml:101-113).
+            image: docker.io/library/postgres:17
+            imagePullPolicy: IfNotPresent
+            # Pas de pipe : dash n'a pas pipefail, un pipeline ne rendrait que le
+            # code de gzip et masquerait un pg_dump tronqué.
+            command:
+            - /bin/sh
+            - -ec
+            - |
+              pg_dump --no-sync -f /backup/dump.sql
+              wc -c < /backup/dump.sql
+              gzip -n -f /backup/dump.sql
+              chmod 0644 /backup/dump.sql.gz
+              ls -l /backup
+            env:
+            # Configuration libpq par variables : aucune valeur sensible écrite ici.
+            - name: PGHOST
+              value: apicurio-postgresql.apicurio.svc.cluster.local
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: apicurio-db-backup-creds
+                  key: PGUSER
+            - name: PGDATABASE
+              value: apicurio
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: apicurio-db-backup-creds
+                  key: PGPASSWORD
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 999
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 100m
+                memory: 128Mi
+              limits:
+                cpu: "1"
+                memory: 512Mi
+            volumeMounts:
+            - name: dump
+              mountPath: /backup
+            - name: tmp
+              mountPath: /tmp
+          containers:
+          - name: upload
+            # LOI MinIO : zéro binaire externe, stdlib seule. Référence = exactement
+            # celle du job acme qui tourne (traefik-acme-backup.yaml:113).
+            image: harbor.ebruno.fr/docker-hub-p2c/library/python:3.12-slim
+            imagePullPolicy: IfNotPresent
+            command:
+            - python3
+            - -u
+            - -c
+            - |
+              import os, sys, hmac, hashlib, datetime, urllib.request, urllib.parse, urllib.error
+              import http.client
+              import xml.etree.ElementTree as ET
+              AK = os.environ["AWS_ACCESS_KEY_ID"]; SK = os.environ["AWS_SECRET_ACCESS_KEY"]
+              RG = os.environ["AWS_REGION"]; EP = os.environ["S3_ENDPOINT"].rstrip("/")
+              SCHEME, HOST = EP.split("//", 1)
+              HNAME, _, HPORT = HOST.partition(":")
+              BUCKET = "backups"
+              PREFIX = os.environ["S3_PREFIX"]; BASE = os.environ["S3_KEY_BASE"]
+              SRC = os.environ["BACKUP_FILE"]; DAYS = int(os.environ.get("RETENTION_DAYS", "14"))
+
+              def _qs(query):
+                  return "&".join(f"{k}={urllib.parse.quote(str(v), safe='')}"
+                                  for k, v in sorted(query.items()))
+
+              def _auth(method, cpath, qs, phex):
+                  # SigV4 verbatim du job acme (traefik-acme-backup.yaml:126-151) :
+                  # mêmes SignedHeaders host;x-amz-content-sha256;x-amz-date, même
+                  # scope <date>/<region>/s3/aws4_request, même payload-hash.
+                  t = datetime.datetime.now(datetime.timezone.utc)
+                  amz = t.strftime("%Y%m%dT%H%M%SZ"); ds = t.strftime("%Y%m%d")
+                  chdr = f"host:{HOST}\nx-amz-content-sha256:{phex}\nx-amz-date:{amz}\n"
+                  creq = (f"{method}\n{cpath}\n{qs}\n{chdr}\n"
+                          f"host;x-amz-content-sha256;x-amz-date\n{phex}")
+                  scope = f"{ds}/{RG}/s3/aws4_request"
+                  sts = (f"AWS4-HMAC-SHA256\n{amz}\n{scope}\n"
+                         + hashlib.sha256(creq.encode()).hexdigest())
+                  k = ("AWS4" + SK).encode()
+                  for part in (ds, RG, "s3", "aws4_request"):
+                      k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+                  sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+                  return {"host": HOST, "x-amz-date": amz, "x-amz-content-sha256": phex,
+                          "Authorization": (f"AWS4-HMAC-SHA256 Credential={AK}/{scope},"
+                                            "SignedHeaders=host;x-amz-content-sha256;x-amz-date,"
+                                            f"Signature={sig}")}
+
+              def do(method, path, query=None, payload=b""):
+                  # La voie exacte du job acme : corps en mémoire, réservé aux
+                  # appels sans corps (HEAD/GET/DELETE) et aux petits PUT.
+                  qs = _qs(query or {}); cpath = urllib.parse.quote(path, safe="/")
+                  url = EP + cpath + (("?" + qs) if qs else "")
+                  req = urllib.request.Request(url, method=method,
+                      data=(payload if method == "PUT" else None),
+                      headers=_auth(method, cpath, qs, hashlib.sha256(payload).hexdigest()))
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as r:
+                          return r.status, r.read(), dict(r.headers)
+                  except urllib.error.HTTPError as e:
+                      print(f"{method} {cpath} -> HTTP {e.code}: {e.read()[:300]!r}", file=sys.stderr)
+                      sys.exit(1)
+
+              def put_stream(size):
+                  # Au-dela du seuil memory-cap : hachage par blocs puis envoi par
+                  # blocs. Content-Length explicite, sinon http.client passe en
+                  # chunked — que garage n'accepte pas sur un PUT d'objet.
+                  cpath = urllib.parse.quote(f"/{BUCKET}/{KEY}", safe="/")
+                  h = hashlib.sha256()
+                  with open(SRC, "rb") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          h.update(chunk)
+                  hdrs = _auth("PUT", cpath, "", h.hexdigest())
+                  hdrs["content-length"] = str(size)
+                  port = int(HPORT) if HPORT else (443 if SCHEME == "https" else 80)
+                  cls = http.client.HTTPSConnection if SCHEME == "https" else http.client.HTTPConnection
+                  with open(SRC, "rb") as f:
+                      conn = cls(HNAME, port, timeout=3600)
+                      try:
+                          conn.request("PUT", cpath, body=f, headers=hdrs)
+                          resp = conn.getresponse(); body = resp.read()
+                      finally:
+                          conn.close()
+                  if resp.status not in (200, 204):
+                      print(f"PUT {cpath} -> HTTP {resp.status}: {body[:300]!r}", file=sys.stderr)
+                      sys.exit(1)
+                  return resp.status
+
+              # 1) preuve locale : taille + en-tete gzip seulement, jamais le contenu.
+              size = os.path.getsize(SRC)
+              if size < 32:
+                  print(f"{SRC} = {size} bytes : dump vide ou tronque", file=sys.stderr)
+                  sys.exit(1)
+              with open(SRC, "rb") as f:
+                  magic = f.read(2)
+              if magic != b"\x1f\x8b":
+                  print(f"{SRC} : en-tete {magic!r} differe du magic gzip", file=sys.stderr)
+                  sys.exit(1)
+              print(f"local {SRC} = {size} bytes")
+              # 2) copie horodatee, jamais d'ecrasement (loi du job acme).
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+              KEY = f"{PREFIX}{BASE}-{ts}.sql.gz"
+              if size <= 8 * 1024 * 1024:
+                  with open(SRC, "rb") as f:
+                      st = do("PUT", f"/{BUCKET}/{KEY}", payload=f.read())[0]
+              else:
+                  st = put_stream(size)
+              print(f"PUT -> HTTP {st} key={KEY}")
+              # 3) round-trip : relire la taille cote serveur, rouge si diff.
+              st, _, hdr = do("HEAD", f"/{BUCKET}/{KEY}")
+              remote = int(hdr.get("Content-Length", hdr.get("content-length", "-1")))
+              if remote != size:
+                  print(f"ROUND-TRIP MISMATCH: local={size} remote={remote}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"round-trip OK: local={size} remote={remote}")
+              # 4) GC par prefix uniquement (le bucket `backups` est partage avec
+              # les 11 destinations barman CNPG) : aucune erreur ne sort muette.
+              ns = {"s3": "http://s3.amazonaws.com/doc/2006-09-15/"}
+              st, body, _ = do("GET", f"/{BUCKET}", {"list-type": "2", "prefix": PREFIX})
+              root = ET.fromstring(body)
+              cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=DAYS)
+              deleted = 0
+              for c in root.findall("s3:Contents", ns):
+                  k2 = c.findtext("s3:Key", default="", namespaces=ns)
+                  lm = c.findtext("s3:LastModified", default="", namespaces=ns)
+                  try:
+                      dt = datetime.datetime.fromisoformat(lm.replace("Z", "+00:00"))
+                  except ValueError:
+                      continue
+                  if dt < cutoff and k2:
+                      do("DELETE", f"/{BUCKET}/{urllib.parse.quote(k2, safe='/')}")
+                      deleted += 1
+              print(f"GC {DAYS}d : {deleted} objet(s) supprime(s)")
+              print("backup + GC done")
+            env:
+            # Endpoint S3 garage réel : même valeur que traefik-acme-backup.yaml:198.
+            - name: S3_ENDPOINT
+              value: "http://garage.garage.svc:3900"
+            - name: S3_PREFIX
+              value: "apicurio/"
+            - name: S3_KEY_BASE
+              value: "apicurio"
+            - name: BACKUP_FILE
+              value: "/backup/dump.sql.gz"
+            - name: RETENTION_DAYS
+              value: "14"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            # Chaque conteneur ne prend que ce qu'il consomme (le dump n'a pas
+            # besoin du S3, l'upload pas besoin des identifiants PG) : d'ou les
+            # secretKeyRef explicites plutot que le envFrom complet du job acme.
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: apicurio-db-backup-creds
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: apicurio-db-backup-creds
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  name: apicurio-db-backup-creds
+                  key: AWS_REGION
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+              limits:
+                cpu: 500m
+                memory: 256Mi
+            volumeMounts:
+            - name: dump
+              mountPath: /backup
+              # readOnly strict : ce conteneur ne fait que lire le dump.
+              readOnly: true

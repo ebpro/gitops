@@ -1,0 +1,339 @@
+# Backup hors-CNPG n°3 : l'état raft de Vault. TROUS DU LEDGER : Vault n'est
+# pas un cluster CNPG et son PVC raft n'est couvert par AUCUN ScheduledBackup —
+# une perte du disque = perte de tous les secrets de la plateforme (et la
+# feuille Vault qui les contient est... dans ce même Vault).
+#
+# FAITS CITÉS (relus dans le repo, rien depuis la mémoire) :
+#  - backend raft + stockage persistant : helm/releases/vault/values.yaml:13-17
+#      (`ha.enabled: true`, `ha.raft.enabled: true`) et :8-11
+#      (`dataStorage.enabled: true`, `size: 10Gi`, `storageClass: local-path`)
+#      → c'est bien un store raft sur un seul PVC, d'où le snapshot raft (et non
+#      un dump SQL). Version : :19-21 (hashicorp/vault 1.21.2).
+#  - endpoint : http://vault-active.vault.svc.cluster.local:8200
+#      kubernetes/external-secrets/cluster-secret-store.yaml:8 (le ClusterSecretStore
+#      l'utilise déjà en production) + docs/deep-audit.md:58 + AGENTS.md:107
+#      (« verified 2026-08-20 ... via http://vault-active.vault.svc.cluster.local:8200 »).
+#      Le svc `vault-active` est créé parce que `ha.enabled: true` (values:13-14).
+#  - snapshot live, sans shutdown : `GET /v1/sys/storage/raft/snapshot/snapshot`
+#      est l'API supportée pour ça (stream binaire d'un snapshot du store raft).
+#  - jeton : Secret `vault-init`, clé `root_token`, ns `vault` — le CronJob vit
+#      dans ce même ns, donc secretKeyRef direct, sans ESO.
+#      precedent in-repo : kubernetes/keycloak-realm/pact-credentials-to-woodpecker-job.yaml:29-33
+#      (VAULT_TOKEN <- secretKeyRef vault-init/root_token), :51 (même URL), et
+#      AGENTS.md:113 (« vault-init's working admin key is `root_token`
+#      (`admin_token` is invalid ») + docs/deep-audit.md:60 (policies ['root'], ttl 0).
+#      NOTE : un secretKeyRef rend la valeur DEJA décodée en variable d'environnement
+#      (le base64 n'est que l'encodage de stockage du Secret) — le precedent au
+#      :53 du job pact l'utilise tel quel. Surtout PAS de b64decode ici : il
+#      corromprait le jeton.
+#  - credentials S3 : le Secret garage est ns-scoped, donc un ESO propre à `vault`
+#      (pattern établi : kubernetes/observability/traefik-acme-backup.yaml:11-42).
+#
+# LOIS MAISON APPLIQUÉES : aucune image `mc` n'existe (LOI MinIO, AGENTS.md
+# mesurée 2026-12-05) → upload python:3.12-slim + SigV4 stdlib, bloc copié du
+# job acme ; AUCUN ttlSecondsAfterFinished (loi job one-shot sous selfHeal) ;
+# les CronJob k8s partent sur le TZ du contrôleur (mesuré sur le job acme).
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: vault-backup-s3
+  namespace: vault
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  # Clé statique partagée garage (aucune campagne de rotation sur ce path) :
+  # 1 h, comme le job acme (traefik-acme-backup.yaml:20-22).
+  refreshInterval: 1h
+  target:
+    name: vault-backup-s3
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+  - secretKey: AWS_ACCESS_KEY_ID
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_access_key_id
+  - secretKey: AWS_SECRET_ACCESS_KEY
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_secret_access_key
+  - secretKey: AWS_REGION
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_region
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: vault-raft-snapshot-backup
+  namespace: vault
+  labels:
+    app.kubernetes.io/name: vault-raft-snapshot-backup
+spec:
+  # 02:00 — 10 min après apicurio-db-backup, dans le trou 01:15 -> 02:30 de la
+  # wave CNPG (kubernetes/postgresql/scheduled-backups.yaml:28, :42) ; en lecture
+  # TZ du contrôleur (hiver) il tombe à 01:00 UTC, hors wave. Analyse complète du
+  # fuseau dans gitea-db-backup.yaml (commentaire `schedule:`).
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  # AUCUN ttlSecondsAfterFinished : loi maison des jobs sous ArgoCD selfHeal (le
+  # GC supprimerait l'objet, selfHeal le recréerait, le snapshot re-tournerait).
+  jobTemplate:
+    spec:
+      # Patron pact-credentials-to-woodpecker-job.yaml:16-17 (backoffLimit 0 +
+      # activeDeadlineSeconds) : un échec est une alerte, pas une boucle, et un
+      # stream accroché n'immobilise pas le CronJob (Forbid).
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: vault-raft-snapshot-backup
+        spec:
+          restartPolicy: Never
+          # Rien ici ne parle à l'API k8s : pas de token de SA dans le pod.
+          automountServiceAccountToken: false
+          # Le seul autre nœud est lima-k3s-agent (arm64, taché NoSchedule —
+          # docs/cluster.md:80,119). Patron house : woodpecker/values.yaml:129.
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          volumes:
+          - name: snap
+            emptyDir:
+              # Plafond = PVC raft source (helm/releases/vault/values.yaml:10 =
+              # 10Gi) : un snapshot ne peut pas dépasser le store.
+              sizeLimit: 10Gi
+          containers:
+          - name: snapshot-s3
+            # LOI MinIO : zéro binaire externe, stdlib seule (urllib + hmac +
+            # hashlib + ElementTree). Référence = celle du job acme qui tourne
+            # (traefik-acme-backup.yaml:113). Le ns `vault` a aussi le Secret
+            # docker-hub-registry (kubernetes/docker-hub-secrets.yaml:85-86 +
+            # docker-hub/vault/patch-service-account.yaml), mais la voie Harbor
+            # evite Docker Hub et ses quotas.
+            image: harbor.ebruno.fr/docker-hub-p2c/library/python:3.12-slim
+            imagePullPolicy: IfNotPresent
+            command:
+            - python3
+            - -u
+            - -c
+            - |
+              import os, sys, hmac, hashlib, datetime, urllib.request, urllib.parse, urllib.error
+              import http.client
+              import xml.etree.ElementTree as ET
+              AK = os.environ["AWS_ACCESS_KEY_ID"]; SK = os.environ["AWS_SECRET_ACCESS_KEY"]
+              RG = os.environ["AWS_REGION"]; EP = os.environ["S3_ENDPOINT"].rstrip("/")
+              SCHEME, HOST = EP.split("//", 1)
+              HNAME, _, HPORT = HOST.partition(":")
+              BUCKET = "backups"
+              PREFIX = os.environ["S3_PREFIX"]; BASE = os.environ["S3_KEY_BASE"]
+              SRC = os.environ["SNAPSHOT_FILE"]; DAYS = int(os.environ.get("RETENTION_DAYS", "14"))
+
+              def _qs(query):
+                  return "&".join(f"{k}={urllib.parse.quote(str(v), safe='')}"
+                                  for k, v in sorted(query.items()))
+
+              def _auth(method, cpath, qs, phex):
+                  # SigV4 verbatim du job acme (traefik-acme-backup.yaml:126-151) :
+                  # mêmes SignedHeaders host;x-amz-content-sha256;x-amz-date, même
+                  # scope <date>/<region>/s3/aws4_request, même payload-hash.
+                  t = datetime.datetime.now(datetime.timezone.utc)
+                  amz = t.strftime("%Y%m%dT%H%M%SZ"); ds = t.strftime("%Y%m%d")
+                  chdr = f"host:{HOST}\nx-amz-content-sha256:{phex}\nx-amz-date:{amz}\n"
+                  creq = (f"{method}\n{cpath}\n{qs}\n{chdr}\n"
+                          f"host;x-amz-content-sha256;x-amz-date\n{phex}")
+                  scope = f"{ds}/{RG}/s3/aws4_request"
+                  sts = (f"AWS4-HMAC-SHA256\n{amz}\n{scope}\n"
+                         + hashlib.sha256(creq.encode()).hexdigest())
+                  k = ("AWS4" + SK).encode()
+                  for part in (ds, RG, "s3", "aws4_request"):
+                      k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+                  sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+                  return {"host": HOST, "x-amz-date": amz, "x-amz-content-sha256": phex,
+                          "Authorization": (f"AWS4-HMAC-SHA256 Credential={AK}/{scope},"
+                                            "SignedHeaders=host;x-amz-content-sha256;x-amz-date,"
+                                            f"Signature={sig}")}
+
+              def do(method, path, query=None, payload=b""):
+                  # La voie exacte du job acme : corps en mémoire, réservé aux
+                  # appels sans corps (HEAD/GET/DELETE) et aux petits PUT.
+                  qs = _qs(query or {}); cpath = urllib.parse.quote(path, safe="/")
+                  url = EP + cpath + (("?" + qs) if qs else "")
+                  req = urllib.request.Request(url, method=method,
+                      data=(payload if method == "PUT" else None),
+                      headers=_auth(method, cpath, qs, hashlib.sha256(payload).hexdigest()))
+                  try:
+                      with urllib.request.urlopen(req, timeout=120) as r:
+                          return r.status, r.read(), dict(r.headers)
+                  except urllib.error.HTTPError as e:
+                      print(f"{method} {cpath} -> HTTP {e.code}: {e.read()[:300]!r}", file=sys.stderr)
+                      sys.exit(1)
+
+              def put_stream(size):
+                  # Un snapshot raft n'a rien a faire en mémoire : hachage par
+                  # blocs puis envoi par blocs. Content-Length explicite, sinon
+                  # http.client passe en chunked — que garage n'accepte pas sur un
+                  # PUT d'objet.
+                  cpath = urllib.parse.quote(f"/{BUCKET}/{KEY}", safe="/")
+                  h = hashlib.sha256()
+                  with open(SRC, "rb") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          h.update(chunk)
+                  hdrs = _auth("PUT", cpath, "", h.hexdigest())
+                  hdrs["content-length"] = str(size)
+                  port = int(HPORT) if HPORT else (443 if SCHEME == "https" else 80)
+                  cls = http.client.HTTPSConnection if SCHEME == "https" else http.client.HTTPConnection
+                  with open(SRC, "rb") as f:
+                      conn = cls(HNAME, port, timeout=3600)
+                      try:
+                          conn.request("PUT", cpath, body=f, headers=hdrs)
+                          resp = conn.getresponse(); body = resp.read()
+                      finally:
+                          conn.close()
+                  if resp.status not in (200, 204):
+                      print(f"PUT {cpath} -> HTTP {resp.status}: {body[:300]!r}", file=sys.stderr)
+                      sys.exit(1)
+                  return resp.status
+
+              # 1) snapshot LIVE du store raft, ecrit par blocs sur le disque du
+              # pod (emptyDir), jamais dans la memoire. Le jeton n'est jamais
+              # affiche : ni sur succès, ni sur erreur.
+              token = os.environ.get("VAULT_TOKEN", "")
+              url = os.environ["VAULT_SNAPSHOT_URL"]
+              tmp = SRC + ".part"
+              if not token:
+                  print("VAULT_TOKEN est vide — Secret vault-init/root_token absent ?",
+                        file=sys.stderr)
+                  sys.exit(1)
+              req = urllib.request.Request(url, headers={"X-Vault-Token": token})
+              try:
+                  with urllib.request.urlopen(req, timeout=3600) as r:
+                      ctype = (r.headers.get("Content-Type") or "")
+                      if "application/json" in ctype:
+                          # Un succes raft est un flux binaire ; du JSON ici = une
+                          # erreur déguisée en 200 (proxy, endpoint détourné).
+                          print(f"Vault a rendu Content-Type={ctype!r} : pas un snapshot",
+                                file=sys.stderr)
+                          sys.exit(1)
+                      n = 0
+                      with open(tmp, "wb") as f:
+                          while True:
+                              chunk = r.read(1 << 20)
+                              if not chunk:
+                                  break
+                              f.write(chunk); n += len(chunk)
+              except urllib.error.HTTPError as e:
+                  # Le corps d'erreur Vault n'est que du diagnostic ({"errors":[...]}) ;
+                  # un 403 ici = le jeton n'a plus la portée sys/storage/raft.
+                  print(f"GET snapshot -> HTTP {e.code}: {e.read()[:300]!r}", file=sys.stderr)
+                  sys.exit(1)
+              except urllib.error.URLError as e:
+                  print(f"GET snapshot -> {url} injoignable : {e.reason}", file=sys.stderr)
+                  sys.exit(1)
+              if n < 1024:
+                  print(f"snapshot = {n} bytes : trop petit pour etre un raft snapshot",
+                        file=sys.stderr)
+                  sys.exit(1)
+              os.replace(tmp, SRC)
+              os.chmod(SRC, 0o644)
+              print(f"snapshot local = {n} bytes (taille du PVC raft source : 10Gi max)")
+              # 2) copie horodatee, jamais d'ecrasement (loi du job acme).
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+              KEY = f"{PREFIX}{BASE}-{ts}.snap"
+              if n <= 8 * 1024 * 1024:
+                  with open(SRC, "rb") as f:
+                      st = do("PUT", f"/{BUCKET}/{KEY}", payload=f.read())[0]
+              else:
+                  st = put_stream(n)
+              print(f"PUT -> HTTP {st} key={KEY}")
+              # 3) round-trip : relire la taille cote serveur, rouge si diff.
+              st, _, hdr = do("HEAD", f"/{BUCKET}/{KEY}")
+              remote = int(hdr.get("Content-Length", hdr.get("content-length", "-1")))
+              if remote != n:
+                  print(f"ROUND-TRIP MISMATCH: local={n} remote={remote}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"round-trip OK: local={n} remote={remote}")
+              # 4) GC par prefix uniquement (le bucket `backups` est partage avec
+              # les 11 destinations barman CNPG) : aucune erreur ne sort muette.
+              ns = {"s3": "http://s3.amazonaws.com/doc/2006-09-15/"}
+              st, body, _ = do("GET", f"/{BUCKET}", {"list-type": "2", "prefix": PREFIX})
+              root = ET.fromstring(body)
+              cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=DAYS)
+              deleted = 0
+              for c in root.findall("s3:Contents", ns):
+                  k2 = c.findtext("s3:Key", default="", namespaces=ns)
+                  lm = c.findtext("s3:LastModified", default="", namespaces=ns)
+                  try:
+                      dt = datetime.datetime.fromisoformat(lm.replace("Z", "+00:00"))
+                  except ValueError:
+                      continue
+                  if dt < cutoff and k2:
+                      do("DELETE", f"/{BUCKET}/{urllib.parse.quote(k2, safe='/')}")
+                      deleted += 1
+              print(f"GC {DAYS}d : {deleted} objet(s) supprime(s)")
+              print("backup + GC done")
+            env:
+            # Flux binaire du snapshot raft live (API supportée, pas d'arrêt).
+            - name: VAULT_SNAPSHOT_URL
+              value: "http://vault-active.vault.svc.cluster.local:8200/v1/sys/storage/raft/snapshot/snapshot"
+            # Jeton : le Secret vault-init vit dans CE ns (vault), donc
+            # secretKeyRef direct — et sa valeur arrive DEJA décodée en env.
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: vault-init
+                  key: root_token
+            # Endpoint S3 garage réel : même valeur que traefik-acme-backup.yaml:198.
+            - name: S3_ENDPOINT
+              value: "http://garage.garage.svc:3900"
+            - name: S3_PREFIX
+              value: "vault/"
+            - name: S3_KEY_BASE
+              value: "vault-raft"
+            - name: SNAPSHOT_FILE
+              value: "/snap/snapshot"
+            - name: RETENTION_DAYS
+              value: "14"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: vault-backup-s3
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: vault-backup-s3
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  name: vault-backup-s3
+                  key: AWS_REGION
+            securityContext:
+              # /snap est un emptyDir 0777 et le snapshot y est écrit par ce
+              # processus : root non requis. (Précédent non-root +
+              # readOnlyRootFilesystem : pact-credentials-to-woodpecker-job.yaml:22-24,34-36.)
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+              limits:
+                cpu: 500m
+                memory: 256Mi
+            volumeMounts:
+            - name: snap
+              mountPath: /snap

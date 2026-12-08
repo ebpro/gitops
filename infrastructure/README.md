@@ -94,7 +94,7 @@ PostgreSQL instances are deployed via **CloudNativePG (CNPG)** operator as `Clus
 | OpenTelemetry     | 🚧 Deployed | opentelemetry-operator-system  | Observability instrumentation  |
 | VPA               | 🚧 Deployed | vpa                            | Resource recommendations       |
 | Velero            | ❌ DÉARMÉ 2026-12-07 | —                         | backup = Barman→garage + CronJob traefik-acme |
-| KEDA              | ❌ Planned  | keda-system                    | Event-driven autoscaling       |
+| KEDA              | ❌ DECLINED 2026-12-08 (runners déjà autoscalés par ARC/EphemeralRunnerSet + agents Woodpecker ; workloads stateful mono-répliques = zéro cas d'usage ; pattern velero : l'ledger ne promet que ce qu'il fera) | — | — |
 | Descheduler       | ❌ Planned  | kubesphere                     | Pod placement optimization     |
 | Keycloak          | 🚧 Deployed  | keycloak                       | Central SSO / Identity Provider |
 

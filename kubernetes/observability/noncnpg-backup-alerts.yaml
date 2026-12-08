@@ -1,0 +1,109 @@
+# Observability des 3 backups NON-CNPG (gitea-db-backup, apicurio-db-backup,
+# vault-raft-snapshot-backup). Le dossier : cnpg-backup-monitoring.yaml ne couvre
+# que `cnpg_collector_last_*_backup_timestamp` — donc les trois CronJobs de la
+# famille « hors-CNPG » n'avaient AUCUN capteur : un `ImagePullBackOff`, un
+# `pg_dump` qui refuse un serveur plus neuf, un Secret ESO qui ne se peuple pas,
+# un PUT garage refusé = silence total (incident du 2026-10-15 : 3 clusters CNPG
+# morts en silence ~2 j, d'où le capteur CNPG ; ici on ferme le même trou pour le
+# reste). Ces 3 fichiers sont la seule copie de ces données hors du PVC d'origine.
+#
+# SÉMANTIQUE DES SÉRIES (patron maison déjà exploité en production) :
+# - familles métriques : `kube_job_status_failed` / `kube_job_status_succeeded`,
+#  label `job_name` — PREUVES in-repo : kubernetes/dashboards/kubernetes-overview.yaml
+#  requête « Failed Jobs » sur `kube_job_status_failed{}>=1` et « Last Succeeded
+#  Jobs » sur `kube_job_status_succeeded{}`, toutes deux avec
+#  `"legendFormat": "{{job_name}}"` → le label s'appelle bien `job_name` sur CE
+#  cluster (kube-state-metrics de kube-prometheus-stack 80.6.0).
+# - PAS `kube_job_failed` : zéro occurrence dans tout le repo, et c'est l'alias
+#  déprécié de KSM v1 (retiré depuis) ; la forme vivante est `kube_job_status_failed`.
+# - le nom de la série est le nom du JOB, pas du CronJob : un CronJob produit
+#  `<cronjob>-<horodatage>` → d'où le `=~` (une égalité `job_name="gitea-db-backup"`
+#  ne matcherait RIEN, ce qui rendrait la règle faussement verte — le pire mode).
+# - le capteur lit l'état du Job côté API (objets conservés par
+#  successfulJobsHistoryLimit/failedJobsHistoryLimit, pas de ttlSecondsAfterFinished :
+#  loi job-selfheal) — un Job supprimé à la main éteindrait la série, et c'est
+#  précisément le rôle de la règle Stale ci-dessous.
+#
+# SEUIL 26 h : motif exact du patron CnpgBackupStale (cnpg-backup-monitoring.yaml:23-24)
+# — cycle quotidien + 2 h d'étalement/grace. Nos trois runs sont à 01:30 / 01:50 /
+# 02:00 (TZ du contrôleur), donc 24 h + marge = 26 h, et `for: 30m` évite le
+# clignotement pendant la fenêtre de run (startingDeadlineSeconds 3600 au pire).
+#
+# ROUTAGE : severity=warning est notifié — receiver par défaut `famille-matrix`
+# (helm/releases/kube-prometheus/values.yaml:41) + copie explicite
+# `severity =~ "critical|warning"` (values.yaml:61-65).
+#
+# ATTENTE DÉCLARÉE au premier push : les 3 règles Stale montent rouge jusqu'au
+# premier run réussi (aucune série `kube_job_status_succeeded` = absent() = 1).
+# C'est le comportement voulu (aucun backup = pas en sécurité), cf. le même
+# choix assumé dans cnpg-backup-monitoring.yaml:82-83.
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: monitoring.coreos.com/v1
+    kind: PrometheusRule
+    metadata:
+      name: noncnpg-backup
+      namespace: kube-prometheus
+      labels:
+        prometheus: kube-prometheus
+        release: kube-prometheus
+        role: alert-rules
+    spec:
+      groups:
+        - name: platform/noncnpg-backup
+          rules:
+            # Le dernier run de l'un des trois jobs a ÉCHOUÉ. Le suffixe
+            # d'horodatage des Jobs de CronJob impose le =~ ; le nom du job qui
+            # parle arrive dans {{ $labels.job_name }} et son ns dans
+            # {{ $labels.namespace }} (labels natifs de kube-state-metrics).
+            - alert: NonCnpgBackupJobFailed
+              expr: |
+                kube_job_status_failed{job_name=~"(gitea|apicurio)-db-backup-.*|vault-raft-snapshot-backup-.*"} == 1
+              for: 1m
+              labels:
+                severity: warning
+                runbook_url: https://github.com/ebpro/gitops/blob/main/AGENTS.md#debugging-workflow
+              annotations:
+                summary: "Backup non-CNPG FAILED: job {{ $labels.namespace }}/{{ $labels.job_name }}"
+                description: "Un run de sauvegarde hors-CNPG s'est terminé en échec. Logs : kubectl logs -n {{ $labels.namespace }} job/{{ $labels.job_name }} --all-containers. Causes attendues par famille : ImagePullBackOff (référence postgres), CreateContainerConfigError (Secret ESO absent), pg_dump refusing newer server, échec SigV4/PUT garage (le script sort en rouge avec le HTTP code), ou le refus explicite 'dump vide ou tronque'. Le fichier source vit dans kubernetes/observability/ ; le bucket cible est s3://backups/<préfixe-du-job>/."
+
+            # Pas de backup RÉUSSI récent pour gitea. absent() ne peut pas être
+            # calculé par série : une règle par job, et c'est le label
+            # `backup_job` qui porte l'identité (la série émise par absent() est
+            # sans labels), d'où le nom d'alerte répété trois fois.
+            - alert: NonCnpgBackupStale
+              expr: |
+                absent(max_over_time(kube_job_status_succeeded{job_name=~"gitea-db-backup-.*"}[26h]))
+              for: 30m
+              labels:
+                severity: warning
+                backup_job: gitea-db-backup
+                runbook_url: https://github.com/ebpro/gitops/blob/main/AGENTS.md#debugging-workflow
+              annotations:
+                summary: "Backup non-CNPG STALE: CronJob gitea-db-backup sans succès depuis > 26h"
+                description: "Aucun Job gitea-db-backup-* réussi n'est visible dans les 26 dernières heures (schedule 30 1 * * *, ns kube-system). Un CronJob absent du registre, suspendu, ou dont chaque run échoue, produit le même silence. Vérifier : kubectl get cronjob gitea-db-backup -n kube-system; kubectl get jobs -n kube-system -l app.kubernetes.io/name=gitea-db-backup; puis l'objet S3 le plus récent sous s3://backups/gitea/ (GC 14 j)."
+
+            - alert: NonCnpgBackupStale
+              expr: |
+                absent(max_over_time(kube_job_status_succeeded{job_name=~"apicurio-db-backup-.*"}[26h]))
+              for: 30m
+              labels:
+                severity: warning
+                backup_job: apicurio-db-backup
+                runbook_url: https://github.com/ebpro/gitops/blob/main/AGENTS.md#debugging-workflow
+              annotations:
+                summary: "Backup non-CNPG STALE: CronJob apicurio-db-backup sans succès depuis > 26h"
+                description: "Aucun Job apicurio-db-backup-* réussi n'est visible dans les 26 dernières heures (schedule 50 1 * * *, ns kube-system — décalé de 45 à 50 pour ne plus coïncider avec la minute UTC de plane-db). Vérifier : kubectl get cronjob apicurio-db-backup -n kube-system; kubectl get jobs -n kube-system -l app.kubernetes.io/name=apicurio-db-backup; puis s3://backups/apicurio/ (GC 14 j)."
+
+            - alert: NonCnpgBackupStale
+              expr: |
+                absent(max_over_time(kube_job_status_succeeded{job_name=~"vault-raft-snapshot-backup-.*"}[26h]))
+              for: 30m
+              labels:
+                severity: warning
+                backup_job: vault-raft-snapshot-backup
+                runbook_url: https://github.com/ebpro/gitops/blob/main/AGENTS.md#debugging-workflow
+              annotations:
+                summary: "Backup non-CNPG STALE: CronJob vault-raft-snapshot-backup sans succès depuis > 26h"
+                description: "Aucun Job vault-raft-snapshot-backup-* réussi n'est visible dans les 26 dernières heures (schedule 0 2 * * *, ns vault). CRITIQUE POUR L'AVENIR : sans snapshot raft, un PVC perdu emporte TOUS les secrets de la plateforme — y compris ceux qui servent à les re-créer. Vérifier : kubectl get cronjob vault-raft-snapshot-backup -n vault; kubectl get jobs -n vault; Secret vault-init (clé root_token) et ESO vault-backup-s3 peuplés; puis s3://backups/vault/ (GC 14 j)."
