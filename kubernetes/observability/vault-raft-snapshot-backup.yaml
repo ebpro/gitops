@@ -14,8 +14,13 @@
 #      l'utilise déjà en production) + docs/deep-audit.md:58 + AGENTS.md:107
 #      (« verified 2026-08-20 ... via http://vault-active.vault.svc.cluster.local:8200 »).
 #      Le svc `vault-active` est créé parce que `ha.enabled: true` (values:13-14).
-#  - snapshot live, sans shutdown : `GET /v1/sys/storage/raft/snapshot/snapshot`
-#      est l'API supportée pour ça (stream binaire d'un snapshot du store raft).
+#  - snapshot live, sans shutdown : `GET /v1/sys/storage/raft/snapshot` — la voie
+#      CLI-identique a `vault raft snapshot -file`, qui streame le binaire depuis
+#      le noeud ACTIF. HISTORIQUE MESURE 2026-12-08 : la premiere version visait
+#      `…/raft/snapshot/snapshot` (l'endpoint des REPLIQUES hors-cluster,
+#      read-only) -> 404 {"errors":["unsupported path"]} sur vault-active ; le 404
+#      et non 403 confirme que le jeton root etait accepte. Voir le commentaire de
+#      VAULT_SNAPSHOT_URL plus bas.
 #  - jeton : Secret `vault-init`, clé `root_token`, ns `vault` — le CronJob vit
 #      dans ce même ns, donc secretKeyRef direct, sans ESO.
 #      precedent in-repo : kubernetes/keycloak-realm/pact-credentials-to-woodpecker-job.yaml:29-33
@@ -278,9 +283,17 @@ spec:
               print(f"GC {DAYS}d : {deleted} objet(s) supprime(s)")
               print("backup + GC done")
             env:
-            # Flux binaire du snapshot raft live (API supportée, pas d'arrêt).
+            # CHEMIN MESURE 2026-12-08 (job one-shot vault-raft-manual) : le
+            # /v1/sys/storage/raft/snapshot/snapshot d'origine repond 404
+            # {"errors":["unsupported path"]} sur le noeud ACTIF — c'est
+            # l'endpoint des REPLIQUES hors-cluster (read-only snapshot). La voie
+            # CLI-identique a `vault raft snapshot -file` est GET
+            # /v1/sys/storage/raft/snapshot : elle streame le binaire depuis
+            # l'actif, sans arret du noeud. Le 404 (et non 403) prouve que
+            # X-Vault-Token etait deja accepte — seuls le chemin et ce commentaire
+            # bougent ; auth, round-trip, GC et controles restent ceux d'origine.
             - name: VAULT_SNAPSHOT_URL
-              value: "http://vault-active.vault.svc.cluster.local:8200/v1/sys/storage/raft/snapshot/snapshot"
+              value: "http://vault-active.vault.svc.cluster.local:8200/v1/sys/storage/raft/snapshot"
             # Jeton : le Secret vault-init vit dans CE ns (vault), donc
             # secretKeyRef direct — et sa valeur arrive DEJA décodée en env.
             - name: VAULT_TOKEN

@@ -145,6 +145,23 @@ spec:
             - /bin/sh
             - -ec
             - |
+              # PGPASSWORD arrive BRUT de la feuille Vault (40 car., mesure 2026-12-08)
+              # alors que le serveur connait base64(de cette valeur) (56 car.) : l'ESO
+              # applicatif passe par target.template `{{ .password | b64enc }}` et, en
+              # engineVersion v2, la sortie du template part TELLE QUELLE dans .data →
+              # double-encodage historique. Sans cette transformation : FATAL "password
+              # authentication failed" (mesure 2026-12-08 sur les 2 jobs manuels) pendant
+              # que l'ESO backup reste Ready=True SecretSynced — le leak est silencieux.
+              # NE PAS « corriger » le template applicatif : le mot de passe reel est
+              # fige depuis initdb et l'app s'en sert avec succes ; le changer = ALTER
+              # ROLE + drift en production. PGUSER n'est PAS touche : 8 car., la vraie
+              # chaine, jamais traverse par le `b64enc` du template applicatif. (Si
+              # l'ESO d'ici portait un jour lui aussi un `b64enc`, cette ligne coderait
+              # DEUX fois — loi AGENTS.md, bullet « LOI MinIO », clause (e).)
+              # Le binaire `base64` (avec `-w0`, donc sans saut de ligne) : l'image
+              # officielle docker.io/library/postgres:17 est une Debian des images
+              # library/* → coreutils present, aucun paquet a poser.
+              PGPASSWORD="$(printf '%s' "$PGPASSWORD" | base64 -w0)"; export PGPASSWORD
               pg_dump --no-sync -f /backup/dump.sql
               wc -c < /backup/dump.sql
               gzip -n -f /backup/dump.sql
