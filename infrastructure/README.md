@@ -9,13 +9,13 @@ All database credentials and sensitive configuration are managed via External Se
 | `secret/data/postgresql/harbor` | `password` | Harbor, harbor-postgresql |
 | `secret/data/postgresql/nexus` | `password` | ~~Nexus, nexus-postgresql~~ — chaîne DB décommissionnée 2026-12-09 (étape 5) ; le chemin Vault lui-même est à purger (hors-git, après prune du ESO) |
 | `secret/data/postgresql/keycloak` | `password` | Keycloak, keycloak-db |
-| `secret/data/postgresql/backstage` | `password` | Backstage, backstage-db |
+| `secret/data/postgresql/backstage` | `username` + `password` + `jwtSecret` + `giteaToken` + `giteaClientID` + `giteaClientSecret` + `keycloakClientID` + `keycloakClientSecret` | Backstage — l'ESO `backstage-secrets` extrait la feuille entière via `dataFrom` (+ `keycloak` + `grafana/backstage`) ; clés mesurées 2026-12-09 |
 | ~~`secret/data/postgresql/pact-broker`~~ | `password` | RETIRÉ (3b65bc6, 2026-09-07) — le broker consomme le secret convention `pact-broker-db-app` géré par l'opérateur CNPG ; le dict Vault n'est câblé par aucun ESO |
 | `secret/data/postgresql/link-shortener` | `url` + `username` + `password` | link-shortener deployment, link-shortener-db (CNPG `linkshortener` app user) |
 | ~~`secret/data/velero/s3`~~ | `accessKeyId` + `secretAccessKey` | ABSENT mesuré 2026-12-05 (feuille jamais semée) ; remplacé par `secret/garage/backup-creds` consommé par le CronJob `traefik-acme-backup` (kubernetes/observability/traefik-acme-backup.yaml) |
 | `secret/data/grafana` | `adminPassword` | Kube-Prometheus-Stack |
 | `secret/data/sonarqube/monitoring` | `passcode` | SonarQube |
-| `secret/data/backstage` | `jwtSecret` + `giteaToken` | Backstage |
+| `secret/data/grafana/backstage` | `grafanaApiKey` | Backstage (ESO `backstage-secrets`, `dataFrom`) — remplace la ligne périmée `secret/data/backstage` (ABSENT mesuré 2026-12-09 ; `jwtSecret`+`giteaToken` vivent sous `postgresql/backstage`) |
 | `secret/data/keycloak` | `adminPassword` + `realmSecret` | Keycloak admin |
 | `secret/data/ci-runner` | `token` | Jobs one-shot via API Woodpecker (bot `ci-runner` — JAMAIS le compte humain) |
 | `secret/data/pact-broker-write-user` | `username` + `password` | ESO `pact-broker-write-user` (ns pact-broker) + job seed `pact-credentials-to-woodpecker` → globaux Woodpecker |
