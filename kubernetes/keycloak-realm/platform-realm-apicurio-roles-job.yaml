@@ -1,0 +1,226 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: keycloak-apicurio-roles-20261209
+  namespace: keycloak
+spec:
+  backoffLimit: 4
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: kcadm-setup
+          image: quay.io/keycloak/keycloak:26.7.0
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+              KCADM=/opt/keycloak/bin/kcadm.sh
+              KC_SERVER=http://keycloak-http.keycloak.svc.cluster.local:80
+              REALM="platform"
+
+              echo "=== apicurio realm-role setup (sr-admin / sr-developer / sr-readonly) ==="
+              echo "Apicurio Registry 2.2.5 native OIDC RBAC reads realm roles from the"
+              echo "access token (REGISTRY_AUTH_ROLE_SOURCE defaults to token). The"
+              echo "keycloak-reconciler neither creates realm roles nor assigns"
+              echo "service-account roles, so this one-shot job does both. Idempotent."
+
+              # --- Login (with retry) ---
+              LOGIN_RETRIES=20
+              for attempt in $(seq 1 $LOGIN_RETRIES); do
+                printf "  Login attempt %d/%d... " "$attempt" "$LOGIN_RETRIES"
+                if "$KCADM" config credentials \
+                  --server "$KC_SERVER" \
+                  --realm master \
+                  --user admin \
+                  --password "$KEYCLOAK_ADMIN_PASSWORD" 2>/dev/null; then
+                  echo "OK"
+                  break
+                fi
+                if [ "$attempt" -eq "$LOGIN_RETRIES" ]; then
+                  echo "FATAL: Authentication failed after $LOGIN_RETRIES attempts"
+                  exit 1
+                fi
+                echo "retrying..."
+                sleep 10
+              done
+
+              id_of() { grep -oP '"id"\s*:\s*"\K[^"]+' | head -1; }
+
+              # --- Extract admin token from kcadm session (KC26 kcadm has no
+              #     generic 'add' subcommand and the image ships no curl, so
+              #     writes go through direct REST over /dev/tcp) ---
+              ADMIN_TOKEN=$(grep -oP '"token"\s*:\s*"\K[^"]+' /opt/keycloak/.keycloak/kcadm.config 2>/dev/null || true)
+              if [ -z "$ADMIN_TOKEN" ]; then
+                echo "FATAL: Could not extract admin token from kcadm session"
+                exit 1
+              fi
+              printf "  admin token extracted (%d chars)\n" "${#ADMIN_TOKEN}"
+
+              # --- Re-login + re-extract token (admin token has a short lifespan;
+              #     called before the later grants to avoid 401) ---
+              refresh_admin_token() {
+                if "$KCADM" config credentials \
+                  --server "$KC_SERVER" \
+                  --realm master \
+                  --user admin \
+                  --password "$KEYCLOAK_ADMIN_PASSWORD" >/dev/null 2>&1; then
+                  ADMIN_TOKEN=$(grep -oP '"token"\s*:\s*"\K[^"]+' /opt/keycloak/.keycloak/kcadm.config 2>/dev/null || true)
+                  if [ -n "$ADMIN_TOKEN" ]; then
+                    echo "  admin token refreshed (${#ADMIN_TOKEN} chars)"
+                    return 0
+                  fi
+                fi
+                return 1
+              }
+
+              # --- Helper: REST POST over /dev/tcp; returns the status line ---
+              rest_post() {
+                local path="$1" payload="$2"
+                local http_code
+                http_code=$({ exec 5<>/dev/tcp/keycloak-http.keycloak.svc.cluster.local/80; \
+                  printf "POST %s HTTP/1.1\r\n" "$path" >&5; \
+                  printf "Host: keycloak-http.keycloak.svc.cluster.local:80\r\n" >&5; \
+                  printf "Authorization: Bearer %s\r\n" "$ADMIN_TOKEN" >&5; \
+                  printf "Content-Type: application/json\r\n" >&5; \
+                  printf "Content-Length: %s\r\n" "${#payload}" >&5; \
+                  printf "Connection: close\r\n" >&5; \
+                  printf "\r\n" >&5; \
+                  printf "%s" "$payload" >&5; \
+                  head -1 <&5; \
+                  exec 5>&-; \
+                  } 2>/dev/null || echo "FAILED")
+                echo "$http_code"
+              }
+
+              ok_code() { echo "$1" | grep -qE ' 20[014]'; }
+
+              # --- 1. Realm roles sr-admin / sr-developer / sr-readonly ---
+              # POST /roles: 201 created, 409 already exists — both fine.
+              for r in sr-admin sr-developer sr-readonly; do
+                code=$(rest_post "/admin/realms/$REALM/roles" \
+                  "{\"name\":\"$r\",\"description\":\"Apicurio Registry $r\",\"composite\":false,\"clientRole\":false,\"attributes\":{}}")
+                if ok_code "$code" || echo "$code" | grep -qE ' 409'; then
+                  echo "  role $r: POST -> $(echo "$code" | cut -d' ' -f2) (created or existing)"
+                else
+                  echo "  WARNING: role $r POST returned: ${code:-no-response}"
+                fi
+              done
+
+              # Resolve role ids (KC26 spaced JSON -> normalize with tr; single
+              # get-by-name first, list+grep fallback)
+              role_id() {
+                local rid
+                rid=$("$KCADM" get "roles/$1" -r "$REALM" 2>/dev/null | tr -d ' \n' | \
+                  grep -oP '"id":"[^"]+"' | head -1 | cut -d'"' -f4 || true)
+                if [ -z "$rid" ]; then
+                  rid=$("$KCADM" get roles -r "$REALM" 2>/dev/null | tr -d ' \n' | \
+                    grep -oP "\"id\":\"[^\"]+\",\"name\":\"$1\"" | \
+                    grep -oP '(?<="id":")[^"]+' | head -1 || true)
+                fi
+                echo "$rid"
+              }
+              RID_ADMIN=$(role_id sr-admin)
+              RID_DEV=$(role_id sr-developer)
+              RID_RO=$(role_id sr-readonly)
+              for v in "sr-admin=$RID_ADMIN" "sr-developer=$RID_DEV" "sr-readonly=$RID_RO"; do
+                if [ -z "${v#*=}" ]; then
+                  echo "FATAL: realm role ${v%%=*} not found after creation"
+                  exit 1
+                fi
+              done
+              echo "  roles resolved: sr-admin=${RID_ADMIN:0:8}... sr-developer=${RID_DEV:0:8}... sr-readonly=${RID_RO:0:8}..."
+
+              # --- Helper: grant a realm role to a user or group (idempotent) ---
+              grant_realm_role() {
+                local kind="$1" uuid="$2" rname="$3" rid="$4"
+                local payload code
+                payload='[{"id":"'"$rid"'","name":"'"$rname"'","composite":false,"clientRole":false,"containerId":"'"$REALM"'"}]'
+                code=$(rest_post "/admin/realms/$REALM/$kind/$uuid/role-mappings/realm" "$payload")
+                if ok_code "$code"; then
+                  echo "    granted $kind/$(echo "$uuid" | cut -c1-8)... -> $rname (HTTP $(echo "$code" | cut -d' ' -f2))"
+                else
+                  echo "  WARNING: grant $kind -> $rname returned: ${code:-no-response}"
+                fi
+              }
+
+              # --- 2. service-account-registry-api -> sr-developer ---
+              # The CI agents authenticate as this service account; sr-developer
+              # covers artifact read/write per Apicurio's RBAC model.
+              SA_USER=$("$KCADM" get users -r "$REALM" -q username=service-account-registry-api 2>/dev/null | id_of || true)
+              if [ -z "$SA_USER" ]; then
+                echo "FATAL: service-account-registry-api user not found — the registry-api"
+                echo "       client does not exist yet; run this job AFTER the keycloak-"
+                echo "       reconciler cron has created it (spec.json wave 1a)."
+                exit 1
+              fi
+              echo "  service-account-registry-api (uuid=${SA_USER:0:8}...): sr-developer"
+              grant_realm_role users "$SA_USER" sr-developer "$RID_DEV"
+
+              # --- 3. Groups -> sr-* (mirrors spec.json realmRoles desired state) ---
+              group_uuid() {
+                "$KCADM" get groups -r "$REALM" -q search="$1" 2>/dev/null | id_of || true
+              }
+              declare -A GROUP_ROLES=(
+                ["platform-admins"]="sr-admin"
+                ["platform-engineers"]="sr-developer"
+                ["developers"]="sr-developer"
+                ["qa-team"]="sr-developer"
+                ["security-team"]="sr-developer"
+                ["readonly"]="sr-readonly"
+              )
+              for g in platform-admins platform-engineers developers qa-team security-team readonly; do
+                GID=$(group_uuid "$g")
+                if [ -z "$GID" ]; then
+                  echo "FATAL: group $g not found"
+                  exit 1
+                fi
+                r="${GROUP_ROLES[$g]}"
+                case "$r" in
+                  sr-admin) RID=$RID_ADMIN;;
+                  sr-developer) RID=$RID_DEV;;
+                  sr-readonly) RID=$RID_RO;;
+                esac
+                grant_realm_role groups "$GID" "$r" "$RID"
+              done
+
+              # --- Verification (KC26 prints Jackson-style spaced JSON) ---
+              echo "=== verifying mappings ==="
+              verify() {
+                local kind="$1" uuid="$2" label="$3" role="$4"
+                local maps
+                maps=$("$KCADM" get "$kind/$uuid/role-mappings/realm" -r "$REALM" 2>/dev/null || true)
+                if echo "$maps" | grep -Eq '"name" *: *"'"$role"'"'; then
+                  echo "    [OK] $label -> $role"
+                else
+                  echo "  MISSING: $label -> $role"
+                  return 1
+                fi
+              }
+              FAIL=0
+              verify users "$SA_USER" "service-account-registry-api" sr-developer || FAIL=1
+              GID=$(group_uuid "platform-admins");    verify groups "$GID" "platform-admins" sr-admin || FAIL=1
+              GID=$(group_uuid "platform-engineers"); verify groups "$GID" "platform-engineers" sr-developer || FAIL=1
+              GID=$(group_uuid "developers");         verify groups "$GID" "developers" sr-developer || FAIL=1
+              GID=$(group_uuid "qa-team");            verify groups "$GID" "qa-team" sr-developer || FAIL=1
+              GID=$(group_uuid "security-team");      verify groups "$GID" "security-team" sr-developer || FAIL=1
+              GID=$(group_uuid "readonly");           verify groups "$GID" "readonly" sr-readonly || FAIL=1
+              if [ "$FAIL" -ne 0 ]; then
+                echo "FATAL: verification failed"
+                exit 1
+              fi
+              echo "=== apicurio realm-role setup complete ==="
+          env:
+            - name: KEYCLOAK_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-secrets
+                  key: adminPassword
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
