@@ -70,7 +70,7 @@ DNS pattern: `<cluster-name>-rw.<namespace>.svc.cluster.local:5432` (read-write/
 |---|---|---|---|
 | `pact-broker-db` | `pact-broker` | 5Gi | 200 |
 | `sonarqube-db` | `sonarqube` | 20Gi | 400 |
-| `nexus-db` | `nexus` | 20Gi — en fin de vie : étape 5 après soak Barman 14j | 300 |
+| `nexus-db` | `nexus` | ❌ DÉCOMMISSIONNÉ 2026-12-09 (étape 5, soak Barman acquitté : 15 backups completed 25/11→09/12) — docs/nexus-decommission.md | 300 |
 | `backstage-db` | `backstage` | 10Gi | 200 |
 | `keycloak-db` | `keycloak` | 20Gi | 500 |
 | `harbor-db` | `harbor` | 20Gi | 300 |

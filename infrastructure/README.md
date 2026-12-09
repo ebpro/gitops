@@ -7,7 +7,7 @@ All database credentials and sensitive configuration are managed via External Se
 | Vault Path | Key | Used By |
 |---|---|---|
 | `secret/data/postgresql/harbor` | `password` | Harbor, harbor-postgresql |
-| `secret/data/postgresql/nexus` | `password` | Nexus, nexus-postgresql — les ESO nexus-ci-credentials/keycloak-admin sont RETIRÉS (97997e0, inerts post-prune) ; ne reste que la chaîne DB nexus-postgresql (fin de vie étape 5) |
+| `secret/data/postgresql/nexus` | `password` | ~~Nexus, nexus-postgresql~~ — chaîne DB décommissionnée 2026-12-09 (étape 5) ; le chemin Vault lui-même est à purger (hors-git, après prune du ESO) |
 | `secret/data/postgresql/keycloak` | `password` | Keycloak, keycloak-db |
 | `secret/data/postgresql/backstage` | `password` | Backstage, backstage-db |
 | ~~`secret/data/postgresql/pact-broker`~~ | `password` | RETIRÉ (3b65bc6, 2026-09-07) — le broker consomme le secret convention `pact-broker-db-app` géré par l'opérateur CNPG ; le dict Vault n'est câblé par aucun ESO |
@@ -32,12 +32,12 @@ PostgreSQL instances are deployed via **CloudNativePG (CNPG)** operator as `Clus
 - CPU: 250m/500m (req/limit), Memory: 512Mi/1Gi
 - Service: `sonarqube-db-rw`
 
-**nexus-db** (`nexus` namespace)
-- 20Gi PVC with `local-path` storage
-- 300 max connections
-- CPU: 250m/500m (req/limit), Memory: 512Mi/1Gi
-- Service: `nexus-db-rw`
-- **En fin de vie** — étape 5 de docs/nexus-decommission.md, après soak Barman 14j.
+**nexus-db** (`nexus` namespace) — ❌ DÉCOMMISSIONNÉ 2026-12-09 (étape 5, soak Barman 15 backups completed 25/11→09/12 ; chaîne DB retirée du git, PVC `nexus-db-1`+`data-nexus-nexus3-0` supprimés data-level)
+- ~~20Gi PVC with `local-path` storage~~
+- ~~300 max connections~~
+- ~~CPU: 250m/500m (req/limit), Memory: 512Mi/1Gi~~
+- ~~Service: `nexus-db-rw`~~
+- ~~**En fin de vie** — étape 5 de docs/nexus-decommission.md, après soak Barman 14j.~~
 
 **backstage-db** (`backstage` namespace)
 - 10Gi PVC with `local-path` storage
