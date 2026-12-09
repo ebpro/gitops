@@ -53,13 +53,48 @@ items:
       groups:
         - name: platform/noncnpg-backup
           rules:
-            # Le dernier run de l'un des trois jobs a ÉCHOUÉ. Le suffixe
-            # d'horodatage des Jobs de CronJob impose le =~ ; le nom du job qui
-            # parle arrive dans {{ $labels.job_name }} et son ns dans
-            # {{ $labels.namespace }} (labels natifs de kube-state-metrics).
+            # Le dernier run de l'un des trois jobs a ÉCHOUÉ, et il est RÉCEMMENT
+            # échoué. Le suffixe d'horodatage des Jobs de CronJob impose le =~ ; le
+            # nom du job qui parle arrive dans {{ $labels.job_name }} et son ns dans
+            # {{ $labels.namespace }} (labels natifs de kube-state-metrics) — le join
+            # plus bas PRÉSERVE les labels de la série de gauche (le summary continue
+            # de marcher), vérifié live 10:21:52Z.
+            # POURQUOI LA FENÊTRE — défaut de conception corrigé, mesuré 2026-12-09 :
+            # l'égalité d'état `== 1` crie TANT QUE L'OBJET Job Failed vit, et un
+            # succès ne l'évince JAMAIS (failedJobsHistoryLimit:3 compte les échecs
+            # entre eux). Le job apicurio-db-backup-29946290 (spec d'avant fa57fcf,
+            # Failed 00:51Z, déjà trié et clos au ledger) était donc encore FIRING à
+            # 10 h du matin sur un système vert. La fraîcheur `time() - kube_job_created
+            # < 93600` (26 h = LE MÊME seuil que les règles Stale ci-dessous, même
+            # cycle quotidien) ne change rien au verdict d'un échec récent et tue la
+            # plainte post-mortem.
+            # LE LABEL `reason` — découverte mesurée 2026-12-09 : kSM v2 émet
+            # kube_job_status_failed PAR label `reason`, 3 séries observées pour un
+            # SEUL job_name (BackoffLimitExceeded=1 / DeadlineExceeded=0 / Evicted=0).
+            # Le `== 1` ne filtre PAS le reason : c'est le fait qu'un seul des trois
+            # vaut 1 qui borne à une série. `kube_job_created` n'a, lui, PAS de
+            # reason, et le join ne porte QUE job_name+namespace (jamais reason) —
+            # d'où le join pré-calibré live AVANT pose sur le job cité : 1 série
+            # rendue (value 1), pas de vidange.
+            # GARDE-FOUS : si `kube_job_created` disparaît un jour du KSM (ou si ses
+            # séries s'éteignent avant 26 h), le `and on(...)` rend VIDE et la règle
+            # devient FAUSSEMENT VERTE — le pire mode. Sonde de calibration, avec
+            # REGEX = le même motif que l'expr (les deux compteurs doivent bouger
+            # ensemble) :
+            #   count(kube_job_created{job_name=~REGEX})
+            #   count((kube_job_status_failed{job_name=~REGEX} == 1) and on(job_name,namespace) (time() - kube_job_created{job_name=~REGEX} < 93600))
+            # Le second rend 1 pendant qu'un échec récent existe ; un 0 durable alors
+            # que le premier rend >0 = le join est mort, pas le backup. La règle Stale
+            # (absent sur succeeded) reste, elle, indépendante de ce risque.
             - alert: NonCnpgBackupJobFailed
               expr: |
-                kube_job_status_failed{job_name=~"(gitea|apicurio)-db-backup-.*|vault-raft-snapshot-backup-.*"} == 1
+                (
+                  kube_job_status_failed{job_name=~"(gitea|apicurio)-db-backup-.*|vault-raft-snapshot-backup-.*"} == 1
+                )
+                and on(job_name, namespace)
+                (
+                  time() - kube_job_created{job_name=~"(gitea|apicurio)-db-backup-.*|vault-raft-snapshot-backup-.*"} < 93600
+                )
               for: 1m
               labels:
                 severity: warning
