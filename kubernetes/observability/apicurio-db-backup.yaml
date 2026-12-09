@@ -20,7 +20,17 @@
 #      secretKeyRef apicurio-postgresql-auth / username)  +
 #      kubernetes/postgresql/apicurio-postgresql-external-secret.yaml:11-14
 #      (username <- Vault `postgresql/apicurio` propriété `username`).
-#      → ce job lit LA MÊME feuille et ne devine aucun nom d'utilisateur.
+#      → ce job lit LA MÊME feuille et ne devine aucun nom d'utilisateur — MAIS
+#      « même remoteRef » ne veut PAS dire « même valeur » : le template de cet
+#      ESO encode AUSSI le username, donc la feuille brute (8 car.) n'est pas ce
+#      que le serveur accepte (mesuré 2026-12-09 : Secret app username = 12 car.
+#      sha256-8 620843d1 == base64(feuille), couple app ACCEPTE en test loopback).
+#      D'ici là, voir le commentaire du initContainer `dump` ci-dessous et la loi
+#      AGENTS.md, bullet « LOI MinIO », clause (e) + son corollaire. (Gitea n'a
+#      PAS ce problème : son ESO applicatif n'a AUCUNE clé username
+#      (gitea-postgresql-external-secret.yaml:7-14, une seule data) et son rôle
+#      postgres vient d'une value littérale (declarative/gitea-postgresql.yaml:51)
+#      → PGUSER y reste brut, volontairement.)
 #  - mot de passe : Vault `postgresql/apicurio` propriété `password`
 #      kubernetes/postgresql/apicurio-postgresql-external-secret.yaml:18-21, qui
 #      fabrique apicurio/apicurio-postgresql-auth (:29) consommé par le serveur
@@ -154,13 +164,28 @@ spec:
               # que l'ESO backup reste Ready=True SecretSynced — le leak est silencieux.
               # NE PAS « corriger » le template applicatif : le mot de passe reel est
               # fige depuis initdb et l'app s'en sert avec succes ; le changer = ALTER
-              # ROLE + drift en production. PGUSER n'est PAS touche : 8 car., la vraie
-              # chaine, jamais traverse par le `b64enc` du template applicatif. (Si
-              # l'ESO d'ici portait un jour lui aussi un `b64enc`, cette ligne coderait
-              # DEUX fois — loi AGENTS.md, bullet « LOI MinIO », clause (e).)
+              # ROLE + drift en production.
+              # LE MEME TEMPLATE ENCODE AUSSI LE USERNAME. Correction mesuree
+              # 2026-12-09 : la premiere version de ce commentaire affirmait que
+              # PGUSER etait « la vraie chaine » de 8 car. — FAUX. Mesure : le
+              # Secret apicurio/apicurio-postgresql-auth, cle username, porte 12
+              # car. sha256-8 620843d1 == base64(la feuille Vault brute de 8 car.),
+              # et le couple COMPLET de ce Secret est ACCEPTE par le serveur (test
+              # psql loopback sur apicurio-postgresql-0). Le job envoyait donc 8
+              # car. => USER INCONNU. PIEGE D'INTERPRETATION : postgres rend
+              # « password authentication failed » y compris pour un user
+              # inexistant — ce message n'incrimine pas le seul mot de passe, et
+              # c'est lui qui a fait diagnostiquer le password seul le 8 dec.
+              # PGDATABASE reste la value litterale « apicurio » : la db existe sous
+              # ce nom, prouve par le test ACCEPTE — NE PAS y toucher.
+              # Fragilite inverse, desormais pour LES DEUX variables : si l'ESO de
+              # backup portait un jour lui aussi un `b64enc`, les deux lignes ci-
+              # dessous coderaient DEUX fois — loi AGENTS.md, bullet « LOI MinIO »,
+              # clause (e) et son corollaire.
               # Le binaire `base64` (avec `-w0`, donc sans saut de ligne) : l'image
               # officielle docker.io/library/postgres:17 est une Debian des images
               # library/* → coreutils present, aucun paquet a poser.
+              PGUSER="$(printf '%s' "$PGUSER" | base64 -w0)"; export PGUSER
               PGPASSWORD="$(printf '%s' "$PGPASSWORD" | base64 -w0)"; export PGPASSWORD
               pg_dump --no-sync -f /backup/dump.sql
               wc -c < /backup/dump.sql
