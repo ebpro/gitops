@@ -277,25 +277,45 @@ items:
 
       - name: platform/postgres
         rules:
-          # CNPGClusterNotReady was dead: cnpg_cluster_status is a CNPG operator
-          # metric and the operator is never scraped (no monitoring block in
-          # helm/releases/cloudnative-pg/values.yaml; the chart 0.29.0 exposes
-          # operator monitoring via monitoring.podMonitorEnabled, per CNPG docs).
-          # Until that scrape is enabled, this guard makes the silence audible:
-          # it fires while the operator metric family has no samples at all.
-          # TODO(observability): enable the CNPG operator PodMonitor and replace
-          # this guard with a real CNPGClusterNotReady rule, using the metric
-          # name documented by the chart (do not guess it). Re-verify
-          # cnpg_controller_cluster_total against the operator /metrics at
-          # enablement — it is the lead-audit candidate name, not yet verified.
-          - alert: CNPGMetricsNotScraped
-            expr: absent_over_time(cnpg_controller_cluster_total[30m])
+          # 2026-12-09 — TODO CNPG soldé (mesures, pas de noms devinés) : le
+          # PodMonitor opérateur est activé (helm/releases/cloudnative-pg/values.yaml,
+          # monitoring.podMonitorEnabled, chart 0.29.0 vérifié dans le tgz officiel
+          # GitHub release cloudnative-pg-v0.29.0) et le scrape est vivant
+          # (up=1, job cnpg-system/cloudnative-pg, pod suivi uniquement — le
+          # selectorLabels name+instance exclut le deploy orphelin cnpg-cloudnative-pg).
+          # Constat : l'opérateur 1.30.0 expose 203 familles de metrics, ZÉRO famille
+          # cnpg_* — le nom candidat cnpg_controller_cluster_total de l'audit lead
+          # n'existe PAS (re-vérifié contre le scrape réel, comme l'exigeait le
+          # TODO), et le statut des Cluster CR n'est exporté par AUCUNE metric
+          # opérateur. La garde CNPGMetricsNotScraped (absent_over_time sur un nom
+          # inexistant — fire par design depuis le 2026-11-30) est remplacée par
+          # les trois règles réelles ci-dessous. Côté instances : 47 familles
+          # cnpg_pg_* (job kube-prometheus/cnpg-instances, 4274 séries mesurées)
+          # alimentent CNPGHighReplicationLag (vivant, inchangé) et CNPGInstanceNotReady.
+          - alert: CNPGOperatorDown
+            expr: up{job="cnpg-system/cloudnative-pg"} == 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "CNPG operator not scraped (instance {{ $labels.instance }})"
+              description: "The cloudnative-pg operator scrape target has been down for 5m: no reconciliation and no automatic failover for any PostgreSQL cluster. If the operator pod is Running, check the metrics port and the PodMonitor cloudnative-pg; if the pod is gone, check the deployment."
+          - alert: CNPGReconcileErrors
+            expr: sum(rate(controller_runtime_reconcile_errors_total{job="cnpg-system/cloudnative-pg"}[10m])) > 0
             for: 15m
             labels:
               severity: warning
             annotations:
-              summary: "CNPG operator metrics absent from Prometheus"
-              description: "No samples for cnpg_controller_cluster_total in the last 30m — the CNPG operator is not being scraped, so no cluster-state alerting exists (see TODO in platform-alerts.yaml)"
+              summary: "CNPG operator reconcile errors sustained"
+              description: "controller_runtime_reconcile_errors_total is rising for 15m straight — the operator fails to converge one or more resources. Baseline measured 2026-12-09: 0 errors per hour."
+          - alert: CNPGInstanceNotReady
+            expr: up{job="kube-prometheus/cnpg-instances"} == 0
+            for: 10m
+            labels:
+              severity: critical
+            annotations:
+              summary: "CNPG instance unreachable (pod {{ $labels.pod }})"
+              description: "A cluster instance exporter scrape target (ns {{ $labels.namespace }}, pod {{ $labels.pod }}) has been down for 10m — PostgreSQL is down or the pod is unhealthy. Cluster CR status is not exported as operator metrics (measured 2026-12-09), so this per-instance up signal is the real readiness proxy; the 10m window rides out planned failovers."
 
           - alert: CNPGHighReplicationLag
             expr: cnpg_pg_replication_lag > 30
