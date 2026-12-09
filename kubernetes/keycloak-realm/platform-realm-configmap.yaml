@@ -83,6 +83,27 @@ data:
             "attributes": {}
           },
           {
+            "name": "sr-admin",
+            "description": "Apicurio Registry administrator",
+            "composite": false,
+            "clientRole": false,
+            "attributes": {}
+          },
+          {
+            "name": "sr-developer",
+            "description": "Apicurio Registry developer",
+            "composite": false,
+            "clientRole": false,
+            "attributes": {}
+          },
+          {
+            "name": "sr-readonly",
+            "description": "Apicurio Registry read-only user",
+            "composite": false,
+            "clientRole": false,
+            "attributes": {}
+          },
+          {
             "name": "default-roles-platform",
             "description": "${role_default-roles}",
             "composite": true,
@@ -1292,6 +1313,97 @@ data:
             "microprofile-jwt"
           ],
           "secret": "ROTATED-2026-11-30-DONE-2026-12-03-source-of-truth-Vault-secret-oidc-microcks-ci-live-realm-wins"
+        },
+        {
+          "clientId": "registry-api",
+          "surrogateAuthRequired": false,
+          "enabled": true,
+          "alwaysDisplayInConsole": false,
+          "clientAuthenticatorType": "client-secret",
+          "redirectUris": [],
+          "webOrigins": [
+            "none"
+          ],
+          "notBefore": 0,
+          "bearerOnly": false,
+          "consentRequired": false,
+          "standardFlowEnabled": false,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": true,
+          "publicClient": false,
+          "frontchannelLogout": false,
+          "protocol": "openid-connect",
+          "attributes": {
+            "realm_client": "false",
+            "backchannel.logout.session.required": "true",
+            "backchannel.logout.revoke.offline.tokens": "false",
+            "post.logout.redirect.uris": "",
+            "oauth2.device.authorization.grant.enabled": "false"
+          },
+          "authenticationFlowBindingOverrides": {},
+          "fullScopeAllowed": true,
+          "nodeReRegistrationTimeout": -1,
+          "defaultClientScopes": [
+            "web-origins",
+            "service_account",
+            "acr",
+            "roles",
+            "profile"
+          ],
+          "optionalClientScopes": [
+            "address",
+            "phone",
+            "offline_access",
+            "organization",
+            "microprofile-jwt"
+          ]
+        },
+        {
+          "clientId": "apicurio-registry",
+          "rootUrl": "https://apicurio.ebruno.fr",
+          "surrogateAuthRequired": false,
+          "enabled": true,
+          "alwaysDisplayInConsole": false,
+          "clientAuthenticatorType": "client-secret",
+          "redirectUris": [
+            "https://apicurio.ebruno.fr/*"
+          ],
+          "webOrigins": [
+            "https://apicurio.ebruno.fr",
+            "https://*"
+          ],
+          "notBefore": 0,
+          "bearerOnly": false,
+          "consentRequired": false,
+          "standardFlowEnabled": true,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "publicClient": true,
+          "frontchannelLogout": false,
+          "protocol": "openid-connect",
+          "attributes": {
+            "realm_client": "false"
+          },
+          "authenticationFlowBindingOverrides": {},
+          "fullScopeAllowed": true,
+          "nodeReRegistrationTimeout": -1,
+          "defaultClientScopes": [
+            "web-origins",
+            "acr",
+            "roles",
+            "profile",
+            "basic",
+            "email"
+          ],
+          "optionalClientScopes": [
+            "address",
+            "phone",
+            "offline_access",
+            "organization",
+            "microprofile-jwt"
+          ]
         },
         {
           "clientId": "microcks-app-js",

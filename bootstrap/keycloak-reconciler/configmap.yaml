@@ -305,15 +305,15 @@ data:
   spec.json: |
     {
       "groups": [
-        {"name": "platform-admins", "path": "/platform-admins", "realmRoles": ["platform-admin"]},
-        {"name": "platform-engineers", "path": "/platform-engineers", "realmRoles": ["platform-engineer"]},
-        {"name": "developers", "path": "/developers", "realmRoles": ["developer"],
+        {"name": "platform-admins", "path": "/platform-admins", "realmRoles": ["platform-admin", "sr-admin"]},
+        {"name": "platform-engineers", "path": "/platform-engineers", "realmRoles": ["platform-engineer", "sr-developer"]},
+        {"name": "developers", "path": "/developers", "realmRoles": ["developer", "sr-developer"],
           "subGroups": [
-            {"name": "qa-team", "path": "/developers/qa-team", "realmRoles": ["qa-team", "developer"]},
-            {"name": "security-team", "path": "/developers/security-team", "realmRoles": ["security-team", "developer"]}
+            {"name": "qa-team", "path": "/developers/qa-team", "realmRoles": ["qa-team", "developer", "sr-developer"]},
+            {"name": "security-team", "path": "/developers/security-team", "realmRoles": ["security-team", "developer", "sr-developer"]}
           ]
         },
-        {"name": "readonly", "path": "/readonly", "realmRoles": ["readonly"]}
+        {"name": "readonly", "path": "/readonly", "realmRoles": ["readonly", "sr-readonly"]}
       ],
 
       "clients": [
@@ -422,6 +422,26 @@ data:
           "webOrigins": ["none"],
           "defaultClientScopes": ["web-origins", "service_account", "acr", "roles", "profile", "groups"],
           "vaultSecretKey": "clientSecretMicrocksCi"
+        },
+        {
+          "clientId": "registry-api",
+          "publicClient": false,
+          "standardFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": true,
+          "redirectUris": [],
+          "webOrigins": ["none"],
+          "defaultClientScopes": ["web-origins", "service_account", "acr", "roles", "profile"],
+          "vaultSecretKey": "clientSecretApicurio"
+        },
+        {
+          "clientId": "apicurio-registry",
+          "publicClient": true,
+          "standardFlowEnabled": true,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "redirectUris": ["https://apicurio.ebruno.fr/*"],
+          "webOrigins": ["https://apicurio.ebruno.fr", "https://*"]
         },
         {
           "clientId": "open-webui",
