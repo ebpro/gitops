@@ -72,6 +72,41 @@ spec:
                 secretKeyRef:
                   name: apicurio-postgresql-auth
                   key: password
+            # --- Auth OIDC native Keycloak (bascule oauth2-proxy, 2026-12-09) ---
+            # Noms de variables verifies contre le application.properties embarque
+            # dans apicurio-registry-sql:2.2.5.Final (extrait du jar du pod live,
+            # 2026-12-09) : registry.auth.enabled <- REGISTRY_AUTH_ENABLED, etc.
+            - name: REGISTRY_AUTH_ENABLED
+              value: "true"
+            - name: REGISTRY_AUTH_RBAC_ENABLED
+              value: "true"
+            - name: REGISTRY_AUTH_ANONYMOUS_READS_ENABLED
+              value: "false"
+            # URL publique : le pod la joint pour valider les tokens (JWKS) ET le
+            # navigateur l'utilise pour le flux UI (registry.ui.config.auth.keycloak.url
+            # herite de registry.keycloak.url). Les deux chemins doivent fonctionner.
+            - name: KEYCLOAK_URL
+              value: https://keycloak.ebruno.fr
+            - name: KEYCLOAK_REALM
+              value: platform
+            # Client confidentiel des agents CI (service account, client_credentials).
+            # Le secret vient de l'ESO apicurio-oidc (Vault secret/keycloak,
+            # property clientSecretApicurio) — Ready avant ce rollout (vague 2a).
+            - name: KEYCLOAK_API_CLIENT_ID
+              value: registry-api
+            - name: KEYCLOAK_API_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: apicurio-oidc
+                  key: clientSecret
+            # Client public du flux UI (authorization code + PKCE, keycloak-js).
+            - name: KEYCLOAK_UI_CLIENT_ID
+              value: apicurio-registry
+            # Derriere Traefik (TLS termine) : faire confiance aux X-Forwarded-*
+            # pour que le scheme/host vus par l'app (redirect_uri UI, URLs API)
+            # soient ceux publics, pas celui du pod.
+            - name: REGISTRY_PROXY_ADDRESS_FORWARDING
+              value: "true"
           resources:
             requests:
               cpu: 250m

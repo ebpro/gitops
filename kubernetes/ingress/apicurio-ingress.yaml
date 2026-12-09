@@ -1,15 +1,15 @@
-# motif B house (fwd-auth humain) — paquet complet, précédent reposilite
-# (2026-12-02) : la route de secours /oauth2/ EST OBLIGATOIRE, sans elle
-# oauth2-proxy boucle sur lui-même (preuve in-repo, reposilite-ingress.yaml:21-23
-# "pas de forwardAuth ici, sinon boucle").
+# Auth OIDC native Keycloak (bascule oauth2-proxy, 2026-12-09).
 #
-# Spécificité apicurio : la route principale vit dans l'Ingress networking
-# ci-dessous (annotation router.middlewares, patron alloy-ingress.yaml:11),
-# qui ne sait pas exprimer la négation !PathPrefix. Le bypass est donc un
-# IngressRoute séparé, même mécanisme verbatim (priority 20) : le router issu
-# de l'Ingress a une priorité par défaut basse (0, aucune annotation
-# router.priority posée), la priorité explicite 20 gagne sur le préfixe
-# /oauth2/ — même résolution que la paire 20/10 des quatre précédents.
+# Avant : motif B house — Ingress networking avec middleware fwd-auth
+# (oauth2-proxy) + un IngressRoute de secours /oauth2/ (priority 20) parce que
+# l'annotation router.middlewares ne sait pas exprimer la negation !PathPrefix.
+# Desormais : l'UI Apicurio authentifie elle-meme les humains via Keycloak
+# (client public `apicurio-registry`, flux authorization code + PKCE) et l'API
+# valide les Bearer tokens du client confidentiel `registry-api`. oauth2-proxy
+# ne vit plus sur cette edge : ni fwd-auth, ni route /oauth2/ de secours.
+#
+# Le middleware `fwd-auth-headers` (sslRedirect + HSTS) EST CONSERVE : il ne
+# depend pas de oauth2-proxy et protege toujours le service public.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -19,7 +19,7 @@ metadata:
     traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
     traefik.ingress.kubernetes.io/router.tls: "true"
     traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt-ovh
-    traefik.ingress.kubernetes.io/router.middlewares: apicurio-fwd-auth@kubernetescrd,apicurio-fwd-auth-headers@kubernetescrd
+    traefik.ingress.kubernetes.io/router.middlewares: apicurio-fwd-auth-headers@kubernetescrd
 spec:
   ingressClassName: traefik
   rules:
@@ -36,27 +36,3 @@ spec:
   tls:
     - hosts:
       - apicurio.ebruno.fr
----
-# (a) oauth2-proxy tient lui-même son chemin /oauth2/ (login, callback,
-# /robots.txt) : le bypass NE PORTE AUCUNE middleware fwd-auth, sinon boucle.
-# priority 20 pour battre le router de l'Ingress ci-dessus sur ce préfixe.
-apiVersion: traefik.io/v1alpha1
-kind: IngressRoute
-metadata:
-  name: apicurio-oauth2-bypass
-  namespace: apicurio
-  labels:
-    app.kubernetes.io/part-of: apicurio
-spec:
-  entryPoints:
-    - websecure
-  routes:
-    - kind: Rule
-      match: Host(`apicurio.ebruno.fr`) && PathPrefix(`/oauth2/`)
-      priority: 20
-      services:
-        - name: oauth2-proxy
-          namespace: oauth2-proxy
-          port: 4180
-  tls:
-    certResolver: letsencrypt-ovh
