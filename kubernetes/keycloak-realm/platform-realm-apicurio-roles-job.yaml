@@ -136,6 +136,14 @@ spec:
               grant_realm_role() {
                 local kind="$1" uuid="$2" rname="$3" rid="$4"
                 local payload code
+                # The master-realm admin token has a short lifespan and the
+                # kcadm lookups (role_id, group_uuid) are slow enough to
+                # outlive it — measured 2026-12-09: grants 4-7 got 401 while
+                # 1-3 passed. Re-login before EVERY write so the /dev/tcp
+                # posts never carry a stale token.
+                if ! refresh_admin_token; then
+                  echo "  WARNING: token refresh failed before $kind -> $rname, reusing current token"
+                fi
                 payload='[{"id":"'"$rid"'","name":"'"$rname"'","composite":false,"clientRole":false,"containerId":"'"$REALM"'"}]'
                 code=$(rest_post "/admin/realms/$REALM/$kind/$uuid/role-mappings/realm" "$payload")
                 if ok_code "$code"; then
