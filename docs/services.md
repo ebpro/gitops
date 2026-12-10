@@ -99,7 +99,8 @@ décision 2026-11-29 ; le DNS résout partout, c'est la route qui filtre). **Lok
 
 ### Backstage · Microcks · opencode · link-shortener
 Backstage : portail + catalogue (`kubernetes/backstage-catalog/`), SSO. Microcks : mocking d'API, clients `microcks*`, gRPC sur
-route Content-Type. opencode : pure app fwd-auth — son callback doit figurer exactement dans les redirectUris du client `proxy`
+route Content-Type. **Guide agents complet (Apicurio/Microcks/Pact Broker) : auth `client_credentials`, API v2 Apicurio, upload
+Microcks, limites versions, pattern CI → docs/contract-services-agent-guide.md (2026-12-10).** opencode : pure app fwd-auth — son callback doit figurer exactement dans les redirectUris du client `proxy`
 (dérive restée silencieuse ≥12 j ; canari `SSOCanaryRedirectDrift`). link-shortener : Quarkus OIDC. Divers : `openwebui` = OIDC natif Keycloak dans l'app (signup fermé) ; `apicurio` = sous fwd-auth motif B (prouvé servi 2026-12-04) (avant : route nue mesurée — voir §1) ; `oauth2proxy.ebruno.fr` (callback central, infra).
 
 <!-- Sources §1-2 : routes = kubernetes/ingress/*.yaml (Host()/hosts), kubernetes/opencode/ingress.yaml, bootstrap/app-reposilite.yaml,
