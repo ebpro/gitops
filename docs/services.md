@@ -16,10 +16,10 @@
 | Harbor | https://harbor.ebruno.fr | Keycloak ; API `/v2/` native `401 Bearer` | registre d'images OCI |
 | Nexus ⚠️ RETIRÉ DU GIT 2026-12-03 (routes + App + ESO CI supprimés ; docs/nexus-decommission.md) | plus aucune route (`nexus.ebruno.fr` = DNS orphelin, purge = étape 7) | — (fwd-auth retiré ; Basic local MORT mesuré 401×2) | proxy d'artefacts — démantèlement en cours |
 | Reposilite | https://repo.ebruno.fr (humains) · `repo-api.ebruno.fr` (voie machine — route + DNS en place depuis 2026-12-02) | humains : SSO fwd-auth → Keycloak ; `repo-api` : 401-app sur `/api/*`, lecture artefacts anonyme (mesuré) ; CI interne : tokens Vault | dépôt Maven — remplacera Nexus (checklist: docs/nexus-decommission.md) |
-| Garage | https://garage.ebruno.fr (+ buckets `*.web.ebruno.fr`) | API S3 signée AWS (clés Vault — `helm/releases/garage/values.yaml:21,57`) | objet-store S3 — cible des backups CNPG |
+| Garage | https://garage.ebruno.fr (+ buckets `*.web.ebruno.fr`) | API S3 signée AWS (clés Vault — `helm/releases/garage/values.yaml:21,57`) ; **aucune voie anonyme : un GET non signé répond `AccessDeniedForbidden`, c'est by design** (bucket `backups` privé, consommateurs = Barman CNPG + CronJob traefik-acme uniquement) | objet-store S3 — cible des backups CNPG |
 | SonarQube | https://sonarqube.ebruno.fr · `sonarqube-api` | fwd-auth `Gap-Auth` ; token CI | analyse statique / quality gates |
 | Backstage | https://backstage.ebruno.fr | Keycloak (OIDC) | portail développeur, catalogue de services |
-| Grafana | https://grafana.ebruno.fr | Keycloak (OIDC) — **SSO-only** depuis 2026-12-10 (formulaire local masqué ; basic auth API conservé pour l'automation) | dashboards ; porte d'entrée logs & traces |
+| Grafana | https://grafana.ebruno.fr | Keycloak (OIDC) — **SSO-only complète** depuis 2026-12-10 (formulaire local masqué **et** basic auth API désactivée ; tokens service-account inchangés ; break-glass = re-enable via git) | dashboards ; porte d'entrée logs & traces |
 | Prometheus | https://prometheus.ebruno.fr | aucune — **LAN-only** (IpAllowList) | métriques (UI experte) |
 | Alloy | https://alloy.ebruno.fr | aucune — **LAN-only** (IpAllowList) | collecteur OTel |
 | Loki · Tempo · Alertmanager | pas de route publique | — | logs, traces, alerting — via Grafana |
@@ -29,7 +29,7 @@
 | Pact Broker | https://pactbroker.ebruno.fr | fwd-auth (UI) ; in-cluster : lecture anonyme + écriture HTTP Basic (write-user Vault) — flip exécuté 2026-12-06 | contrats consumer-driven |
 | opencode | https://opencode.ebruno.fr | fwd-auth (client `proxy`) | UI web OpenCode |
 | link-shortener | https://link.ebruno.fr | Keycloak (OIDC) | raccourcisseur de liens interne |
-| Open WebUI | https://openwebui.ebruno.fr | Keycloak OIDC **natif dans l'app** — **SSO-only** depuis 2026-12-10 (`ENABLE_LOGIN_FORM=false` : formulaire local masqué, `ENABLE_SIGNUP=false`, merge de compte par email → l'admin existant garde son rôle) | interface LLM v0.14.0 — worker arm64 `lima-k3s-agent` depuis 2026-12-10 ; backend LiteLLM `llm-gateway` encore à 0 (capacité, 280ba50) |
+| Open WebUI | https://openwebui.ebruno.fr | Keycloak OIDC **natif dans l'app** — **SSO-only** depuis 2026-12-10 (`ENABLE_LOGIN_FORM=false` : formulaire local masqué, `ENABLE_SIGNUP=false`, merge de compte par email → l'admin existant garde son rôle) | interface LLM v0.14.0 — worker arm64 `lima-k3s-agent` ; backend LiteLLM `llm-gateway` **réactivé 2026-12-10** (A100 ouranos auto-enregistrée — `kubernetes/llm-gateway/slurm/`) |
 | Apicurio | https://apicurio.ebruno.fr | fwd-auth motif B (depuis 2026-12-04, SERVI prouvé 302+canari vert ; avant : route nue mesurée) — middlewares `apicurio-middleware.yaml` + annotation `router.middlewares` sur l'Ingress + bypass `/oauth2/` (IngressRoute priority 20, précédent reposilite) | registre de schémas d'API — humains via Keycloak (client `proxy`) |
 
 ## 2. Fiches services

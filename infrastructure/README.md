@@ -7,7 +7,7 @@ All database credentials and sensitive configuration are managed via External Se
 | Vault Path | Key | Used By |
 |---|---|---|
 | `secret/data/postgresql/harbor` | `password` | Harbor, harbor-postgresql |
-| `secret/data/postgresql/nexus` | `password` | ~~Nexus, nexus-postgresql~~ — chaîne DB décommissionnée 2026-12-09 (étape 5) ; le chemin Vault lui-même est à purger (hors-git, après prune du ESO) |
+| `secret/data/postgresql/nexus` | `password` | ~~Nexus, nexus-postgresql~~ — chaîne DB décommissionnée 2026-12-09 (étape 5) ; **feuille Vault purgée durement 2026-12-10** (`vault kv metadata delete secret/postgresql/nexus`, vérifié : lecture post-delete = erreur/not-found) |
 | `secret/data/postgresql/keycloak` | `password` | Keycloak, keycloak-db |
 | `secret/data/postgresql/backstage` | `username` + `password` + `jwtSecret` + `giteaToken` + `giteaClientID` + `giteaClientSecret` + `keycloakClientID` + `keycloakClientSecret` | Backstage — l'ESO `backstage-secrets` extrait la feuille entière via `dataFrom` (+ `keycloak` + `grafana/backstage`) ; clés mesurées 2026-12-09 |
 | ~~`secret/data/postgresql/pact-broker`~~ | `password` | RETIRÉ (3b65bc6, 2026-09-07) — le broker consomme le secret convention `pact-broker-db-app` géré par l'opérateur CNPG ; le dict Vault n'est câblé par aucun ESO |
