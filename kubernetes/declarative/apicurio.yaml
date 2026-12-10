@@ -131,6 +131,12 @@ spec:
               value: "true"
             - name: APICURIO_AUTH_ANONYMOUS_READ_ACCESS_ENABLED
               value: "false"
+            # TEMPORAIRE 2026-12-10 (purge du groupe pilot `ci-pilot-test`) —
+            # retirer ces deux env dès la suppression effectuée (commit revert).
+            - name: APICURIO_REST_DELETION_GROUP_ENABLED
+              value: "true"
+            - name: APICURIO_REST_DELETION_ARTIFACT_ENABLED
+              value: "true"
             # Client public du flux UI (authorization code + PKCE). Override
             # OBLIGATOIRE : le default 3.3.6 est `apicurio-registry-ui`, client
             # inexistant dans le realm (le nôtre est `apicurio-registry`,
