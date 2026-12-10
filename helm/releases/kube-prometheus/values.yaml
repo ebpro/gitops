@@ -237,7 +237,10 @@ grafana:
       domain: grafana.ebruno.fr
       root_url: https://grafana.ebruno.fr
     auth:
-      disable_login_form: false
+      # SSO-only (operator-validated 2026-12-10): hides the local login form,
+      # leaving the Keycloak OAuth button as the only UI sign-in path. Basic
+      # auth stays enabled for API/automation (grafana-admin-password secret).
+      disable_login_form: true
     auth.basic:
       enabled: true
     log:
