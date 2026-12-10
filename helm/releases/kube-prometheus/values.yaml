@@ -238,11 +238,15 @@ grafana:
       root_url: https://grafana.ebruno.fr
     auth:
       # SSO-only (operator-validated 2026-12-10): hides the local login form,
-      # leaving the Keycloak OAuth button as the only UI sign-in path. Basic
-      # auth stays enabled for API/automation (grafana-admin-password secret).
+      # leaving the Keycloak OAuth button as the only UI sign-in path.
       disable_login_form: true
     auth.basic:
-      enabled: true
+      # Basic auth FULLY disabled (operator choice 2026-12-10): no local
+      # password on the API either. Service-account tokens (Backstage
+      # grafanaApiKey) are unaffected. Break-glass if Keycloak is down:
+      # re-enable via git (flip + valueURL ?v= bump); the admin password
+      # stays in Vault (secret/data/grafana.adminPassword).
+      enabled: false
     log:
       mode: console
       level: warn
