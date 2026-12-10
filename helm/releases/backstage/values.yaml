@@ -7,7 +7,7 @@ backstage:
   image:
     registry: harbor.ebruno.fr
     repository: library/backstage
-    tag: "dd74672e8282cc8e641ad7831135dba6418b6fe2"
+    tag: "545e935d8fe24921a55a07578a89bae23f1d02f1"
     pullPolicy: Always
     pullSecrets:
       - backstage-harbor-pull
@@ -167,29 +167,20 @@ backstage:
           background: "#0f1115"
           foreground: "#e6e6e6"
           primary: "#3b82f6"
-      # Phase 1 personalization: Home widget grid. Applies at /home (root /
-      # stays the stock demo page until Phase 2 makes Home the landing via an
-      # image App.tsx patch). Shape per Backstage `page:home` docs.
+      # Home serves the root: PageBlueprint reads `config.path ?? params.path`
+      # (upstream v1.53.1 frontend-plugin-api PageBlueprint.tsx ~l.101), so
+      # `path: /` overrides the hard-coded '/home' of plugins/home/src/alpha.tsx
+      # — no image route patch required. The NEW-system grid is NOT
+      # app-configurable: CustomHomepageGrid only reads a React `config` prop
+      # (App.tsx passes none). Widget set + order live in customHomePageModule —
+      # see patches/app-home.patch in gitea:bruno/backstage (SearchBar ->
+      # StarredEntities -> RecentlyVisited -> Toolkit). A legacy
+      # `defaultConfig:` block is silently inert here (removed 2026-12-10:
+      # dead since Phase 1, proven against v1.53.1 source).
       extensions:
         - page:home:
             config:
-              defaultConfig:
-                - component: HomePageSearchBar
-                  column: 0
-                  row: 0
-                  width: 12
-                  height: 2
-                  deletable: false
-                - component: HomePageMyCatalogEntities
-                  column: 0
-                  row: 2
-                  width: 6
-                  height: 6
-                - component: HomePageRecentEntities
-                  column: 6
-                  row: 2
-                  width: 6
-                  height: 6
+              path: /
       # The image ships a stale frontend build under packages/app/dist/public/
       # (pre-OIDC, guest-only SignInPage). In "protected mode" (dist/public
       # present) unauthenticated users are served from that tree, hiding the

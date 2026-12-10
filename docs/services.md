@@ -18,7 +18,7 @@
 | Reposilite | https://repo.ebruno.fr (humains) · `repo-api.ebruno.fr` (voie machine — route + DNS en place depuis 2026-12-02) | humains : SSO fwd-auth → Keycloak ; `repo-api` : 401-app sur `/api/*`, lecture artefacts anonyme (mesuré) ; CI interne : tokens Vault | dépôt Maven — remplacera Nexus (checklist: docs/nexus-decommission.md) |
 | Garage | https://garage.ebruno.fr (+ buckets `*.web.ebruno.fr`) | API S3 signée AWS (clés Vault — `helm/releases/garage/values.yaml:21,57`) ; **aucune voie anonyme : un GET non signé répond `AccessDeniedForbidden`, c'est by design** (bucket `backups` privé, consommateurs = Barman CNPG + CronJob traefik-acme uniquement) | objet-store S3 — cible des backups CNPG |
 | SonarQube | https://sonarqube.ebruno.fr · `sonarqube-api` | fwd-auth `Gap-Auth` ; token CI | analyse statique / quality gates |
-| Backstage | https://backstage.ebruno.fr | Keycloak (OIDC) | portail développeur, catalogue de services |
+| Backstage | https://backstage.ebruno.fr | Keycloak (OIDC) | portail développeur, catalogue de services — Home native en racine depuis 2026-12-10 (widgets SearchBar/Starred/RecentlyVisited/Toolkit, image gitea `545e935`) |
 | Grafana | https://grafana.ebruno.fr | Keycloak (OIDC) — **SSO-only complète** depuis 2026-12-10 (formulaire local masqué **et** basic auth API désactivée ; tokens service-account inchangés ; break-glass = re-enable via git) | dashboards ; porte d'entrée logs & traces |
 | Prometheus | https://prometheus.ebruno.fr | aucune — **LAN-only** (IpAllowList) | métriques (UI experte) |
 | Alloy | https://alloy.ebruno.fr | aucune — **LAN-only** (IpAllowList) | collecteur OTel |
