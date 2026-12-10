@@ -29,6 +29,57 @@ backstage:
   strategy:
     type: Recreate
 
+  # Anti-recurrence (node-reboot incident 2026-12-09→10, OIDC login dead 35h):
+  # the Backstage OIDC provider module calls Issuer.discover(metadataUrl) ONCE
+  # at initialize() and caches the promise with no retry. On a node reboot,
+  # Keycloak comes up ~4 min after the node; if the Backstage backend starts in
+  # that window, Traefik answers 503 (no healthy backend), discovery fails, the
+  # rejected promise stays cached, and /api/auth/oidc/start 500s until the pod
+  # is restarted (manual `delete pod` on 2026-12-10 restored login).
+  # This init container gates the backend until the .well-known document
+  # answers 2xx. The URL is tpl-referenced from the OIDC metadataUrl below
+  # (single source of truth, no duplication).
+  initContainers:
+    - name: wait-for-keycloak-oidc
+      # Same image as the main container (chart helper — no tag duplication);
+      # same pull secret (Harbor is private).
+      image: '{{ include "backstage.image" . }}'
+      imagePullPolicy: Always
+      pullSecrets:
+        - name: backstage-harbor-pull
+      command:
+        - node
+        - -e
+        - |
+          const url = process.env.KC_WELL_KNOWN_URL;
+          const deadline = Date.now() + 600000;
+          (async () => {
+            for (let attempt = 1; Date.now() < deadline; attempt++) {
+              try {
+                const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+                if (res.ok) {
+                  console.log('keycloak OIDC discovery: HTTP ' + res.status + ' OK, starting backend');
+                  process.exit(0);
+                }
+                console.log('keycloak OIDC discovery: HTTP ' + res.status + ', retrying in 5s');
+              } catch (err) {
+                console.log('keycloak OIDC discovery: ' + err.message + ', retrying in 5s');
+              }
+              await new Promise((r) => setTimeout(r, 5000));
+            }
+            console.error('keycloak OIDC discovery unreachable after 600s, exiting 1 (CrashLoopBackOff will retry)');
+            process.exit(1);
+          })();
+      env:
+        - name: KC_WELL_KNOWN_URL
+          value: '{{ .Values.backstage.appConfig.auth.providers.oidc.production.metadataUrl }}'
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 128Mi
+
   startupProbe:
     httpGet:
       path: /.backstage/health/v1/readiness
