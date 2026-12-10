@@ -32,11 +32,7 @@ metadata:
     app.kubernetes.io/name: apicurio
     app.kubernetes.io/part-of: apicurio
 spec:
-  # Vague 1/2 du re-init DB (2026-12-10) : scale-to-0 PENDAIRE le temps du
-  # wipe des tables 2.x recreées par le vieux pod (liveness 500 sur DB vidée
-  # -> restart -> RUN_MIGRATIONS recreé le schema snake_case -> 3.3.6
-  # fast-fail "legacy 2.x database"). Scale 1 immediately after the wipe.
-  replicas: 0
+  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: apicurio
