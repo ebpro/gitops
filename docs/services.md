@@ -29,7 +29,7 @@
 | Pact Broker | https://pactbroker.ebruno.fr | fwd-auth (UI) ; in-cluster : lecture anonyme + écriture HTTP Basic (write-user Vault) — flip exécuté 2026-12-06 | contrats consumer-driven |
 | opencode | https://opencode.ebruno.fr | fwd-auth (client `proxy`) | UI web OpenCode |
 | link-shortener | https://link.ebruno.fr | Keycloak (OIDC) | raccourcisseur de liens interne |
-| Open WebUI | https://openwebui.ebruno.fr | Keycloak OIDC **natif dans l'app** (`ENABLE_OAUTH_SIGNUP=true`, provider `platform` ; signup local fermé) ; admin local via Secret | interface LLM — worker arm64 `lima-k3s-agent` depuis 2026-12-10 ; backend LiteLLM `llm-gateway` encore à 0 (capacité, 280ba50) |
+| Open WebUI | https://openwebui.ebruno.fr | Keycloak OIDC **natif dans l'app** — **SSO-only** depuis 2026-12-10 (`ENABLE_LOGIN_FORM=false` : formulaire local masqué, `ENABLE_SIGNUP=false`, merge de compte par email → l'admin existant garde son rôle) | interface LLM v0.14.0 — worker arm64 `lima-k3s-agent` depuis 2026-12-10 ; backend LiteLLM `llm-gateway` encore à 0 (capacité, 280ba50) |
 | Apicurio | https://apicurio.ebruno.fr | fwd-auth motif B (depuis 2026-12-04, SERVI prouvé 302+canari vert ; avant : route nue mesurée) — middlewares `apicurio-middleware.yaml` + annotation `router.middlewares` sur l'Ingress + bypass `/oauth2/` (IngressRoute priority 20, précédent reposilite) | registre de schémas d'API — humains via Keycloak (client `proxy`) |
 
 ## 2. Fiches services
