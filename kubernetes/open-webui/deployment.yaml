@@ -6,7 +6,7 @@ metadata:
   labels:
     app.kubernetes.io/name: open-webui
 spec:
-  replicas: 0
+  replicas: 1
   strategy:
     type: Recreate
   selector:
@@ -18,6 +18,21 @@ spec:
         app.kubernetes.io/name: open-webui
     spec:
       terminationGracePeriodSeconds: 60
+      # Re-enabled on the arm64 worker 2026-12-10 (operator-validated).
+      # Image ghcr.io/open-webui/open-webui:v0.11.3 = multi-arch OCI index
+      # (amd64+arm64, manifest vérifié). The PVC is local-path
+      # WaitForFirstConsumer: on claim recreation it re-provisions on THIS
+      # node (the old PV was node-bound to compute-lsis-2; helper pods of
+      # the provisioner are assigned via spec.nodeName, taint-immune).
+      # NOTE: LiteLLM backend (llm-gateway) stays at 0 replicas for now —
+      # chat requires it; separate capacity decision (commit 280ba50).
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
       containers:
         - name: open-webui
           image: ghcr.io/open-webui/open-webui:v0.11.3
