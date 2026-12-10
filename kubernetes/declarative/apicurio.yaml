@@ -50,6 +50,19 @@ spec:
           ports:
             - containerPort: 8080
               name: http
+          # startupProbe : le premier boot 3.3.6 (JVM froid + init DDL v109)
+          # depasse le budget liveness par defaut (initialDelay=0 x
+          # failureThreshold=3) — mesure 2026-12-10 : kubelet tuait le
+          # container en SIGTERM (exit 143) avant que Quarkus n'ait aucun
+          # output ("failed liveness probe, will be restarted" x2, event).
+          # 36 x 5s = 180s de grace ; elle gate liveness+readiness.
+          startupProbe:
+            httpGet:
+              path: /
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 36
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /
