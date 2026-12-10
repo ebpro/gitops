@@ -26,8 +26,8 @@ spec:
       # WaitForFirstConsumer: on claim recreation it re-provisions on THIS
       # node (the old PV was node-bound to compute-lsis-2; helper pods of
       # the provisioner are assigned via spec.nodeName, taint-immune).
-      # NOTE: LiteLLM backend (llm-gateway) stays at 0 replicas for now —
-      # chat requires it; separate capacity decision (commit 280ba50).
+      # NOTE: LiteLLM backend (llm-gateway) réactivé 2026-12-10 — le backend
+      # mobile A100/ouranos s'enregistre via kubernetes/llm-gateway/slurm/.
       nodeSelector:
         kubernetes.io/arch: arm64
       tolerations:
