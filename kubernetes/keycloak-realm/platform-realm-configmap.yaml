@@ -565,6 +565,13 @@ data:
               "user"
             ]
           }
+        },
+        {
+          "name": "agents",
+          "path": "/agents",
+          "subGroups": [],
+          "attributes": {},
+          "realmRoles": []
         }
       ],
       "defaultRole": {
