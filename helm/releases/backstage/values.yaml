@@ -7,7 +7,7 @@ backstage:
   image:
     registry: harbor.ebruno.fr
     repository: library/backstage
-    tag: "502ab36d8ac86df3c2edb2d9f20f76335f37ed2f"
+    tag: "3469bd974cb98fbefb8a10cda184decb0ef47a"
     pullPolicy: Always
     pullSecrets:
       - backstage-harbor-pull
@@ -177,7 +177,8 @@ backstage:
       # pages/appVisualizer/home-page plugins that patches/app-home.patch in
       # gitea:bruno/backstage deliberately removed. Config-only equivalent of
       # the source-level fix 39f2e0c (notifications/search/scaffolder added to
-      # App.tsx features — lost from the current image's source).
+      # App.tsx features — lost from the previous image's source, restored in
+      # 3469bd9; the include is kept as a config-level guarantee).
       packages:
         include:
           - '@backstage/plugin-notifications'
