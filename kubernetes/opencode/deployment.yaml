@@ -140,14 +140,6 @@ spec:
                 secretKeyRef:
                   name: opencode-secrets
                   key: litellmMasterKey
-            # V2.5.1 : cle API du provider QWEN38_27B_OURANOS (nouvelle
-            # propriete Vault secret/opencode:qwenKey — seed AVANT apply, voir
-            # README runbook S2).
-            - name: QWEN38_27B_OURANOS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: opencode-secrets
-                  key: qwenKey
             - name: OPENCODE_DISABLE_AUTOUPDATE
               value: "true"
             - name: XDG_CONFIG_HOME

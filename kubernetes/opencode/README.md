@@ -73,7 +73,7 @@ operations and are intentionally not managed by ArgoCD:
 
 | File | Purpose |
 |---|---|
-| `external-secret.yaml` | ExternalSecret → 11 keys from Vault `secret/opencode` + `litellmMasterKey` from `secret/llm-gateway` (12 keys total ; les 3 clés `githubSshKey`/`giteaSshKey`/`qwenKey` ajoutées par la migration V2, cf. runbook ci-dessous) |
+| `external-secret.yaml` | ExternalSecret → 10 keys from Vault `secret/opencode` + `litellmMasterKey` from `secret/llm-gateway` (11 keys total ; les 2 clés `githubSshKey`/`giteaSshKey` ajoutées par la migration V2, cf. runbook ci-dessous) |
 | `pvc.yaml` | 20Gi `local-path` PVC for agent data (`XDG_DATA_HOME=/data`) |
 | `serviceaccount-rbac.yaml` | SA + read-only ClusterRole for the kubernetes MCP server |
 | `deployment.yaml` | The `opencode web` server (Recreate strategy, RWO PVC) |
@@ -97,10 +97,16 @@ repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
   gopass/stdin — **jamais** dans le chat ni dans le repo ; les clés
   **publiques** sont enregistrées sur les forges (deploy key GitHub en lecture
   seule sur `ebpro/opencode-config` ; clé SSH côté Gitea).
-- **S2 — Seed Vault.** Ajouter à `secret/opencode` les 3 propriétés
-  `githubSshKey`, `giteaSshKey`, `qwenKey` (clé API du provider
-  `QWEN38_27B_OURANOS`). Sans elles, l'ExternalSecret `opencode-secrets`
-  (12 clés) reste unsynced et le pod ne démarre pas.
+- **S2 — Seed Vault.** Ajouter à `secret/opencode` les 2 propriétés
+  `githubSshKey`, `giteaSshKey`. Sans elles, l'ExternalSecret
+  `opencode-secrets` (11 clés) reste unsynced et le pod ne démarre pas.
+  **Option A actée 2026-12-12 :** le provider ouranos1 de la config
+  partagée route via le gateway litellm in-cluster
+  (`http://litellm.llm-gateway.svc.cluster.local:4000/v1`, auth
+  `LITELLM_MASTER_KEY` déjà câblé, CiliumNetworkPolicy llm-gateway
+  autorise déjà le ns opencode) — qwenKey retiré des manifests.
+  Exposition LAN du gateway : `litellm.ebruno.fr`
+  (`kubernetes/ingress/litellm-*.yaml`), record DNS OVH créé HITL.
 - **S3 — Build de l'image.** Woodpecker `bruno/opencode-image` : builder
   `@opencode/cli` **2.5.1** en multi-arch (`buildx` amd64+arm64), tag = short
   SHA. Prérequis Dockerfile : binaire V2 (entrypoint `serve`, port 4096),
