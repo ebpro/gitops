@@ -690,6 +690,24 @@ data:
           "groups": [
             "/platform-engineers"
           ]
+        },
+        {
+          "username": "agent-lead",
+          "firstName": "Agent",
+          "lastName": "Lead",
+          "email": "agent-lead@ebruno.fr",
+          "emailVerified": true,
+          "enabled": true,
+          "totp": false,
+          "disableableCredentialTypes": [],
+          "requiredActions": [],
+          "realmRoles": [
+            "default-roles-platform"
+          ],
+          "notBefore": 0,
+          "groups": [
+            "/agents"
+          ]
         }
       ],
       "scopeMappings": [

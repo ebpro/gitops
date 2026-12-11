@@ -313,7 +313,8 @@ data:
             {"name": "security-team", "path": "/developers/security-team", "realmRoles": ["security-team", "developer", "sr-developer"]}
           ]
         },
-        {"name": "readonly", "path": "/readonly", "realmRoles": ["readonly", "sr-readonly"]}
+        {"name": "readonly", "path": "/readonly", "realmRoles": ["readonly", "sr-readonly"]},
+        {"name": "agents", "path": "/agents", "realmRoles": []}
       ],
 
       "clients": [
