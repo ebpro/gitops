@@ -130,7 +130,7 @@ repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
   4. Copier `auth.json` + `mcp-auth.json` vers le PVC — **jamais imprimés**.
 - **S6 — Scale `replicas: 1` → vérifs.** Comptage des sessions, SSO
   `opencode.ebruno.fr`, serveurs MCP (deps installées par `config-sync`),
-  provider `chatlab` (`QWEN38_27B_OURANOS`).
+  provider `ouranos1` via litellm (`LITELLM_MASTER_KEY`, déjà câblé).
 - **S7 — Phase 2 (hors commit).** Worker arm64 `lima-k3s-agent` +
   NetworkPolicies egress.
 - **S8 — Soak 30 j** puis décommissionnement des services hôtes.
