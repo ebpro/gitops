@@ -20,6 +20,10 @@ All database credentials and sensitive configuration are managed via External Se
 | `secret/data/ci-runner` | `token` | Jobs one-shot via API Woodpecker (bot `ci-runner` — JAMAIS le compte humain) |
 | `secret/data/pact-broker-write-user` | `username` + `password` | ESO `pact-broker-write-user` (ns pact-broker) + job seed `pact-credentials-to-woodpecker` → globaux Woodpecker |
 
+## Secrets Tooling
+
+- **Vault → gopass mirror** — `infrastructure/secrets/mirror_vault_to_gopass.py` mirrors OIDC client-secret leaves from Vault (in-cluster, via `kubectl exec -i vault-0`) into the admin-host gopass store, so agents and rotation jobs with gopass access can consume them without a Vault token. Hard HITL gate: `--dry-run` → human review → `--yes`; proofs are sha256[:12]/length/boolean only, values never printed. Runbook, conventions and extension procedure: `docs/vault-gopass-mirror.md`.
+
 ## CloudNativePG Clusters
 
 PostgreSQL instances are deployed via **CloudNativePG (CNPG)** operator as `Cluster` resources. DNS resolution: `<cluster-name>-rw.<namespace>.svc.cluster.local:5432` (read-write/primary; a read-only `<cluster-name>-ro` variant is also created by the operator)

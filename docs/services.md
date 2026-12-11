@@ -19,7 +19,7 @@
 | Garage | https://garage.ebruno.fr (+ buckets `*.web.ebruno.fr`) | API S3 signée AWS (clés Vault — `helm/releases/garage/values.yaml:21,57`) ; **aucune voie anonyme : un GET non signé répond `AccessDeniedForbidden`, c'est by design** (bucket `backups` privé, consommateurs = Barman CNPG + CronJob traefik-acme uniquement) | objet-store S3 — cible des backups CNPG |
 | SonarQube | https://sonarqube.ebruno.fr · `sonarqube-api` | fwd-auth `Gap-Auth` ; token CI | analyse statique / quality gates |
 | Backstage | https://backstage.ebruno.fr | Keycloak (OIDC) | portail développeur, catalogue de services — Home native en racine depuis 2026-12-10 (widgets SearchBar/Starred/RecentlyVisited/Toolkit, image gitea `545e935`) |
-| Grafana | https://grafana.ebruno.fr | Keycloak (OIDC) — **SSO-only complète** depuis 2026-12-10 (formulaire local masqué **et** basic auth API désactivée ; tokens service-account inchangés ; break-glass = re-enable via git) | dashboards ; porte d'entrée logs & traces |
+| Grafana | https://grafana.ebruno.fr | Keycloak (OIDC) — **SSO-only complète** depuis 2026-12-10 (formulaire local masqué **et** basic auth API désactivée ; tokens service-account inchangés ; break-glass = re-enable via git) — fenêtre brève 2026-12-11 10:27→14:23 UTC (`f178ac5`→`ba45a2b`) pour créer par API le SA **agent-lead** (id=3, Viewer ; token Vault `secret/agents/grafana` + gopass `grafana/tokens/lead`) | dashboards ; porte d'entrée logs & traces |
 | Prometheus | https://prometheus.ebruno.fr | aucune — **LAN-only** (IpAllowList) | métriques (UI experte) |
 | Alloy | https://alloy.ebruno.fr | aucune — **LAN-only** (IpAllowList) | collecteur OTel |
 | Loki · Tempo · Alertmanager | pas de route publique | — | logs, traces, alerting — via Grafana |
@@ -77,7 +77,7 @@ rotation `kubernetes/ci-rotation/`).
 ### SonarQube
 UI : header `Gap-Auth` (natif CE 26+, provisioning JIT — compte créé au premier login). CI : token `sonar-qa` (secret
 Woodpecker) contre `sonarqube-api.ebruno.fr`. Pièges : autorisations **manuelles** (pas de sync groupes) ; API 26.x
-changée (`/api/users/who_am_i` supprimé) ; tout reset de la DB efface grants et tokens.
+changée (`/api/users/who_am_i` supprimé) ; tout reset de la DB efface grants et tokens. Machine : **agent-lead** (compte JIT via SSO, groupe `sonar-users` → `codeviewer` via le template de permissions par défaut ; token dans Vault `secret/agents/sonarqube` + gopass `sonarqube/tokens/lead`, expiration 2027-12-11).
 
 ### Pact Broker
 Contrats consumer-driven. UI derrière fwd-auth ; CI **in-cluster** : lecture anonyme (allowPublicRead — GET /pacts/… et POST for-verification mesurés 200 le 2026-12-06), écriture HTTP Basic obligatoire (PACT_BROKER_BASIC_AUTH_ENABLED=true au runtime ; write-user via Secret ESO pact-broker-write-user, zéro clair en git ; secrets GLOBAUX Woodpecker PACT_BROKER_USERNAME/PASSWORD consommés par le pas pact).
@@ -112,7 +112,7 @@ helm/releases/microcks/values.yaml ; auth & pièges = AGENTS.md, docs/cluster.md
 2. **fwd-auth oauth2-proxy** — middleware Traefik `fwd-auth` → oauth2-proxy → header `Gap-Auth` (email) injecté en
    upstream. Exactement 5 apps : **sonarqube, pactbroker, opencode, repo, apicurio** (mesuré `--whitelist-domain` ×5, kubernetes/oauth2-proxy/oauth2-proxy.yaml:51-55 ; nexus retiré 2026-12-03 avec sa route ; repo ajouté 2026-12-02 ; apicurio ajouté 2026-12-04 — motif B COMPLET avec bypass /oauth2/, précédent reposilite). Fragilité = les redirectUris du client Keycloak
    `proxy` : une dérive = `invalid_redirect_uri` silencieux, d'où les canaries blackbox SSO déployés 2026-11-30.
-3. **Comptes locaux / machines** — robots CI (`robot$…`, PAT Gitea, `sonar-qa`) et break-glass (admin Keycloak, root Vault,
+3. **Comptes locaux / machines** — robots CI (`robot$…`, PAT Gitea, `sonar-qa`), identité de service agentique (**agent-lead** : Keycloak user + groupe `/agents`, Gitea id=12 OAuth-only, Woodpecker JIT id=4 (admin=false), Plane token + workspace `ebpro` Member + projet `gouvernance`, SonarQube, Grafana SA Viewer — secrets sous Vault `secret/agents/*` avec miroir gopass `*/lead`, conventions : docs/vault-gopass-mirror.md) et break-glass (admin Keycloak, root Vault,
    loopback `Gap-Auth` sur SonarQube/Nexus). Uniquement des emplacements à montrer (Vault `secret/data/...`), jamais des valeurs.
 
 ## 4. Où vivent mes credentials
