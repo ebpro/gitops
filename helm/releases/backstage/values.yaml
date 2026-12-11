@@ -41,12 +41,12 @@ backstage:
   # (single source of truth, no duplication).
   initContainers:
     - name: wait-for-keycloak-oidc
-      # Same image as the main container (chart helper — no tag duplication);
-      # same pull secret (Harbor is private).
+      # Same image as the main container (chart helper — no tag duplication).
+      # Pull secret: pod-level imagePullSecrets (backstage.image.pullSecrets)
+      # already covers init containers — a container-level pullSecrets field
+      # is invalid, pruned by the API server, and caused permanent OutOfSync.
       image: '{{ include "backstage.image" . }}'
       imagePullPolicy: Always
-      pullSecrets:
-        - name: backstage-harbor-pull
       command:
         - node
         - -e
