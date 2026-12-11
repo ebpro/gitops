@@ -1,6 +1,6 @@
 # OpenCode agent server (`opencode web`) — in-cluster deployment.
 #
-# Image: harbor.ebruno.fr/bruno/opencode:8f21383
+# Image: harbor.ebruno.fr/bruno/opencode:V2-PENDING-BUILD
 #   Built by Woodpecker (gitea bruno/opencode-image) into the PRIVATE bruno
 #   Harbor project; tag = short commit SHA.
 #
@@ -16,6 +16,8 @@ metadata:
   labels:
     app.kubernetes.io/name: opencode
 spec:
+  # replicas: 0 VOLONTAIRE — ne passer a 1 qu'apres la migration des donnees
+  # V2 (README.md, runbook S5/S6).
   replicas: 0
   strategy:
     type: Recreate
@@ -28,6 +30,10 @@ spec:
         app.kubernetes.io/name: opencode
     spec:
       serviceAccountName: opencode
+      # Le PVC opencode-data est un Local PV pinné sur compute-lsis-2 (amd64)
+      # — garder le pod sur amd64 jusqu'a la phase 2 (worker arm64 + migration).
+      nodeSelector:
+        kubernetes.io/arch: amd64
       imagePullSecrets:
         - name: harbor-registry-secret
         # required out-of-band prerequisite (private bruno project) — see README
@@ -38,9 +44,39 @@ spec:
         runAsGroup: 1000
         fsGroup: 1000
       terminationGracePeriodSeconds: 60
+      initContainers:
+        # Clone le repo de config partage (ebpro/opencode-config, GitHub prive)
+        # dans l'emptyDir `config` et installe ses deps npm (serveurs MCP)
+        # avant le demarrage du serveur. Memes image que le conteneur principal.
+        - name: config-sync
+          # remplacer par le short SHA du build Woodpecker @opencode/cli 2.5.1 avant push
+          image: harbor.ebruno.fr/bruno/opencode:V2-PENDING-BUILD
+          env:
+            # HOME inscriptible pour que ssh y ecrive known_hosts (accept-new)
+            - name: HOME
+              value: /xdg
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              export GIT_SSH_COMMAND="ssh -i /ssh-keys/github_agent_lead -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+              # garde d'idempotence : le conteneur d'init peut redemarrer
+              rm -rf /xdg/opencode
+              git clone --depth 1 git@github.com:ebpro/opencode-config.git /xdg/opencode
+              cd /xdg/opencode
+              # lockfile d'abord (npm ci), repli npm install
+              npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+          volumeMounts:
+            - name: config
+              mountPath: /xdg
+            - name: ssh-keys
+              mountPath: /ssh-keys
+              readOnly: true
       containers:
         - name: opencode
-          image: harbor.ebruno.fr/bruno/opencode:8f21383
+          # remplacer par le short SHA du build Woodpecker @opencode/cli 2.5.1 avant push
+          image: harbor.ebruno.fr/bruno/opencode:V2-PENDING-BUILD
           ports:
             - name: http
               containerPort: 4096
@@ -81,18 +117,38 @@ spec:
                 secretKeyRef:
                   name: opencode-secrets
                   key: woodpeckerToken
+            # V2.5.1 : le CLI lit WOODPECKER_API_KEY (WOODPECKER_TOKEN conserve
+            # pour la config V1 lue telle quelle — normalisation memoire).
+            - name: WOODPECKER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-secrets
+                  key: woodpeckerToken
             - name: LITELLM_MASTER_KEY
               valueFrom:
                 secretKeyRef:
                   name: opencode-secrets
                   key: litellmMasterKey
+            # V2.5.1 : cle API du provider QWEN38_27B_OURANOS (nouvelle
+            # propriete Vault secret/opencode:qwenKey — seed AVANT apply, voir
+            # README runbook S2).
+            - name: QWEN38_27B_OURANOS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-secrets
+                  key: qwenKey
             - name: OPENCODE_DISABLE_AUTOUPDATE
               value: "true"
+            - name: XDG_CONFIG_HOME
+              value: "/xdg"
             - name: XDG_DATA_HOME
               value: "/data"
           volumeMounts:
             - name: data
               mountPath: /data
+            # meme emptyDir que l'initContainer config-sync (XDG_CONFIG_HOME=/xdg)
+            - name: config
+              mountPath: /xdg
           resources:
             requests:
               cpu: 500m
@@ -121,3 +177,16 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: opencode-data
+        - name: config
+          emptyDir: {}
+        - name: ssh-keys
+          secret:
+            secretName: opencode-secrets
+            defaultMode: 0400
+            items:
+              - key: githubSshKey
+                path: github_agent_lead
+                mode: 0400
+              - key: giteaSshKey
+                path: gitea_agent_lead
+                mode: 0400
