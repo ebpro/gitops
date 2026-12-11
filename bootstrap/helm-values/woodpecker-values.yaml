@@ -20,6 +20,9 @@ server:
 
   env:
     WOODPECKER_ADMIN: "bruno,ci-runner"
+    # JIT OAuth registration (HandleAuth v3.17.0: !Open && !IsAdmin => refusal).
+    # Decision 2026-12-11: open to all Gitea users (IdP = Keycloak, realm = 5 trusted identities).
+    WOODPECKER_OPEN: "true"    
     # Host
     WOODPECKER_HOST: "https://woodpecker.ebruno.fr"
     # Server binding
