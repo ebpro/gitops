@@ -132,3 +132,16 @@ repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
 > **Note config V1/V2 :** la config V1 de `opencode-config` est lue telle
 > quelle par V2 (normalisation mémoire) ; une conversion native optionnelle
 > est possible ultérieurement.
+
+### Notes d'exploitation — clés SSH
+
+- Le conteneur principal partage l'emptyDir `config` avec `config-sync` : il
+  **peut** utiliser la clé `0600` `/xdg/.ssh/github_agent_lead` via
+  `GIT_SSH_COMMAND` pour d'éventuels clones GitHub runtime — ou préférer
+  HTTPS + `GITHUB_TOKEN` (déjà câblé) avec :
+  `git config --global url."https://x-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"`.
+- Idem Gitea avec `/xdg/.ssh/gitea_agent_lead`.
+- Les clés montées dans `/ssh-keys` (mode `0440`, groupe `fsGroup 1000`) ne
+  sont **jamais** utilisées en direct par OpenSSH (il refuse les clés avec
+  bits groupe/others — « Bad owner or permissions ») : `config-sync` les copie
+  en `0600` dans `/xdg/.ssh` à chaque démarrage.
