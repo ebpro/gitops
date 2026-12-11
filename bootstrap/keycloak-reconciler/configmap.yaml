@@ -323,7 +323,7 @@ data:
           "standardFlowEnabled": true,
           "directAccessGrantsEnabled": true,
           "serviceAccountsEnabled": false,
-          "redirectUris": ["https://argocd.ebruno.fr/*"],
+          "redirectUris": ["https://argocd.ebruno.fr/*", "http://localhost:8085/auth/callback"],
           "webOrigins": ["*"],
           "defaultClientScopes": ["web-origins", "acr", "roles", "profile", "groups", "email"],
           "vaultSecretKey": "clientSecretArgoCD"

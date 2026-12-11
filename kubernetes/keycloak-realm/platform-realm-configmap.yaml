@@ -865,7 +865,8 @@ data:
           "alwaysDisplayInConsole": false,
           "clientAuthenticatorType": "client-secret",
           "redirectUris": [
-            "https://argocd.ebruno.fr/*"
+            "https://argocd.ebruno.fr/*",
+            "http://localhost:8085/auth/callback"
           ],
           "webOrigins": [
             "*"
