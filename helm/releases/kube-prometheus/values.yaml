@@ -241,12 +241,13 @@ grafana:
       # leaving the Keycloak OAuth button as the only UI sign-in path.
       disable_login_form: true
     auth.basic:
-      # Basic auth FULLY disabled (operator choice 2026-12-10): no local
-      # password on the API either. Service-account tokens (Backstage
-      # grafanaApiKey) are unaffected. Break-glass if Keycloak is down:
-      # re-enable via git (flip + valueURL ?v= bump); the admin password
-      # stays in Vault (secret/data/grafana.adminPassword).
-      enabled: false
+      # Basic auth RE-ENABLED 2026-12-11 (git flip, operator-approved): the
+      # local admin password works on the API again so service accounts can
+      # be created via API (follow-up WP). The UI login form stays hidden
+      # (auth.disable_login_form: true above). Service-account tokens
+      # (Backstage grafanaApiKey) are unaffected. Admin password stays in
+      # Vault (secret/data/grafana.adminPassword).
+      enabled: true
     log:
       mode: console
       level: warn
