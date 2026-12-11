@@ -73,9 +73,62 @@ operations and are intentionally not managed by ArgoCD:
 
 | File | Purpose |
 |---|---|
-| `external-secret.yaml` | ExternalSecret → 8 keys from Vault `secret/opencode` + `litellmMasterKey` from `secret/llm-gateway` (9 keys total) |
+| `external-secret.yaml` | ExternalSecret → 11 keys from Vault `secret/opencode` + `litellmMasterKey` from `secret/llm-gateway` (12 keys total ; les 3 clés `githubSshKey`/`giteaSshKey`/`qwenKey` ajoutées par la migration V2, cf. runbook ci-dessous) |
 | `pvc.yaml` | 20Gi `local-path` PVC for agent data (`XDG_DATA_HOME=/data`) |
 | `serviceaccount-rbac.yaml` | SA + read-only ClusterRole for the kubernetes MCP server |
 | `deployment.yaml` | The `opencode web` server (Recreate strategy, RWO PVC) |
 | `service.yaml` | ClusterIP :4096 |
 | `ingress.yaml` | Traefik IngressRoute + oauth2-proxy ForwardAuth (SSO) |
+
+## Runbook migration V2 (2026-12)
+
+Migration du déploiement in-cluster vers OpenCode **V2.5.1** (`@opencode/cli`,
+binaire `opencode`), **master seul — phase 1**. La config partagée vit dans le
+repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
+`~/.config/opencode`) et est clonée au démarrage du pod par l'initContainer
+`config-sync` (deps npm/MCP installées dans l'emptyDir `config`).
+
+> **État initial volontaire : `replicas: 0`.** La bascule à 1 n'intervient qu'
+> après la migration des données (S5/S6). Les étapes S1–S5 sont des opérations
+> data-level / HITL, hors ArgoCD (seed Vault et clés **jamais** dans le repo).
+
+- **S1 — Clés SSH.** Compte machine GitHub `agent-lead` + clé SSH ed25519 du
+  compte Gitea `agent-lead`. Les clés **privées** vont dans Vault via
+  gopass/stdin — **jamais** dans le chat ni dans le repo ; les clés
+  **publiques** sont enregistrées sur les forges (deploy key GitHub en lecture
+  seule sur `ebpro/opencode-config` ; clé SSH côté Gitea).
+- **S2 — Seed Vault.** Ajouter à `secret/opencode` les 3 propriétés
+  `githubSshKey`, `giteaSshKey`, `qwenKey` (clé API du provider
+  `QWEN38_27B_OURANOS`). Sans elles, l'ExternalSecret `opencode-secrets`
+  (12 clés) reste unsynced et le pod ne démarre pas.
+- **S3 — Build de l'image.** Woodpecker `bruno/opencode-image` : builder
+  `@opencode/cli` **2.5.1** en multi-arch (`buildx` amd64+arm64), tag = short
+  SHA. Prérequis Dockerfile : binaire V2 (entrypoint `serve`, port 4096),
+  `git`, `openssh-client`, `node >= 22`. Remplacer ensuite le placeholder
+  `V2-PENDING-BUILD` par le short SHA dans `deployment.yaml` (**2
+  occurrences** : initContainer `config-sync` + conteneur principal).
+- **S4 — Commit + push (HITL) → ArgoCD sync.** Push de `main` ; ArgoCD applique
+  le nouveau manifeste avec `replicas: 0` — aucun rollout, la bascule est
+  volontairement différée.
+- **S5 — Migration des données.**
+  1. Backup tar des data-dirs hôtes : `~/.local/share/opencode` sur
+     `compute-lsis-2` = **base maîtresse (~8.9G)** ;
+     `compute-lsis-1.lis-lab.fr` = sessions à exporter. Backup tar **aussi** du
+     contenu du PVC actuel (`opencode-data`).
+  2. Adoption : data-dir `compute-lsis-2` → PVC `/data`
+     (`XDG_DATA_HOME=/data`, chemins relatifs identiques).
+  3. Export des sessions de `compute-lsis-1` via l'API V2
+     (`GET /api/experimental/session/{id}/export?sanitize=false`, corps
+     `{info, messages}`) sur une **copie one-shot**, puis import dans le
+     master (`POST /api/experimental/session/import`).
+  4. Copier `auth.json` + `mcp-auth.json` vers le PVC — **jamais imprimés**.
+- **S6 — Scale `replicas: 1` → vérifs.** Comptage des sessions, SSO
+  `opencode.ebruno.fr`, serveurs MCP (deps installées par `config-sync`),
+  provider `chatlab` (`QWEN38_27B_OURANOS`).
+- **S7 — Phase 2 (hors commit).** Worker arm64 `lima-k3s-agent` +
+  NetworkPolicies egress.
+- **S8 — Soak 30 j** puis décommissionnement des services hôtes.
+
+> **Note config V1/V2 :** la config V1 de `opencode-config` est lue telle
+> quelle par V2 (normalisation mémoire) ; une conversion native optionnelle
+> est possible ultérieurement.
