@@ -158,6 +158,31 @@ backstage:
     app:
       title: Platform Developer Portal
       baseUrl: https://backstage.ebruno.fr
+      # Runtime feature discovery gate (frontend-modules build). The app shell
+      # sidebar renders NotificationsSidebarItem (packages/app/src/modules/
+      # appModuleNav.tsx @ v1.53.1, L33+L137) which calls useApi(notificationsApiRef)
+      # at render time; that apiRef ('plugin.notifications.service') is
+      # implemented ONLY by the @backstage/plugin-notifications frontend
+      # feature, and features are loaded ONLY via runtime discovery
+      # (frontend-defaults/src/discovery.ts: no `app.packages` key -> zero
+      # discovered features). Without this key the app crashes after SSO login
+      # with "NotImplementedError: No implementation available for
+      # apiRef{plugin.notifications.service}" (measured 2026-12-11). The image
+      # DOES carry the discovery data: verified 2026-12-11 against the live
+      # bundle — writer `window["__@backstage/discovered__"]={modules:[...]}`
+      # (39 entries / 20 unique packages) in static/vendor.c9d4868c10c4.js,
+      # reader + include/exclude filter in static/main.de6e3b310954.js.
+      # Narrow `include` (not `all`): include is an allowlist matched against
+      # the discovered module `name` = npm package name; `all` would re-load
+      # pages/appVisualizer/home-page plugins that patches/app-home.patch in
+      # gitea:bruno/backstage deliberately removed. Config-only equivalent of
+      # the source-level fix 39f2e0c (notifications/search/scaffolder added to
+      # App.tsx features — lost from the current image's source).
+      packages:
+        include:
+          - '@backstage/plugin-notifications'
+          - '@backstage/plugin-search'
+          - '@backstage/plugin-scaffolder'
       # Phase 1 personalization: reserved theme palette. INERT on the new
       # frontend-modules image (theming is an App.tsx/createUnifiedTheme
       # concern; unknown appConfig keys are stripped) — kept to document
