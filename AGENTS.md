@@ -293,3 +293,9 @@ Break-glass accounts maintained locally for: Keycloak admin, Vault, ArgoCD, Sona
 - @docs/deep-audit.md — full platform audit: state, inventory, fixes, residual defects
 - @infrastructure/README.md — CNPG clusters, vault secret paths, storage classes, operator stack
 - @README.md — Repository structure, management patterns
+
+## BOARD (Plane)
+- **Board = mémoire inter-sessions de la flotte** — instance `plane.ebruno.fr`, workspace `ebpro`, identité `agent-lead`. Miroir de ce repo : projet **gitops / clé `OPS`**. Mapping repo↔projets : `docs/plane-board-process.md` §9 ; états réels + capacités d'instance : §8 (docs dans le repo de config globale `ebpro/opencode-config`, `~/.config/opencode/`).
+- **Protocole de session** (lire le board, déposer, exécuter, hygiène) : `docs/board-session-brief.md` — à lire avant toute écriture board depuis ce repo.
+- **Convention de PR : la clé `OPS-<n>` en tête de titre** ; la preuve de merge/Done se poste en commentaire du ticket, jamais l'inverse.
+- Discipline : Ready et merge = humain seul ; 1 ticket = 1 worker ; WIP ≤ 2 ; claim = état In Progress + commentaire portant le sessionID (`ses_…`) ; ne jamais écrire dans les miroirs voisins (QMS/OCP) sans arbitrage humain (question zéro) ; jamais de secrets dans Plane — référencer gopass/Vault.
