@@ -1,6 +1,6 @@
-# OpenCode agent server (`opencode web`) — in-cluster deployment.
+# OpenCode agent server (`opencode serve`) — in-cluster deployment.
 #
-# Image: harbor.ebruno.fr/bruno/opencode:V2-PENDING-BUILD
+# Image: harbor.ebruno.fr/bruno/opencode:46c451c
 #   Built by Woodpecker (gitea bruno/opencode-image) into the PRIVATE bruno
 #   Harbor project; tag = short commit SHA.
 #
@@ -50,7 +50,7 @@ spec:
         # avant le demarrage du serveur. Memes image que le conteneur principal.
         - name: config-sync
           # remplacer par le short SHA du build Woodpecker @opencode/cli 2.5.1 avant push
-          image: harbor.ebruno.fr/bruno/opencode:V2-PENDING-BUILD
+          image: harbor.ebruno.fr/bruno/opencode:46c451c
           env:
             # HOME inscriptible pour que ssh y ecrive known_hosts (accept-new)
             - name: HOME
@@ -87,7 +87,7 @@ spec:
       containers:
         - name: opencode
           # remplacer par le short SHA du build Woodpecker @opencode/cli 2.5.1 avant push
-          image: harbor.ebruno.fr/bruno/opencode:V2-PENDING-BUILD
+          image: harbor.ebruno.fr/bruno/opencode:46c451c
           ports:
             - name: http
               containerPort: 4096
