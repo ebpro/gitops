@@ -7,7 +7,7 @@ backstage:
   image:
     registry: harbor.ebruno.fr
     repository: library/backstage
-    tag: "3469bd974cb98fbefb8a10cda184decb0ef47a"
+    tag: "3469bd974cb98fbefb8a2b10cda184decb0ef47a"
     pullPolicy: Always
     pullSecrets:
       - backstage-harbor-pull
