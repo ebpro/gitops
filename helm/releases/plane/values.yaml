@@ -27,9 +27,22 @@ env:
   # chart key consumed by plane-live-secrets (redis.local_setup=false path)
   remote_redis_url: redis://plane-redis.plane.svc.cluster.local:6379/0
   docstore_bucket: uploads
+  # Fail the render rather than fall back to the chart's PUBLIC example
+  # SECRET_KEY / MinIO password (chart >= 1.9.0 knob; OPS-9 commit A).
+  requireExplicitSecrets: true
 
 external_secrets:
   app_env_existingSecret: plane-app-secrets
+  # Doc-store credentials now come from Vault via ExternalSecret
+  # (kubernetes/postgresql/plane-doc-store-external-secret.yaml).
+  # The chart-rendered secret shipped MINIO default admin/password.
+  doc_store_existingSecret: plane-doc-store-secrets-eso
+
+# TLS terminates at Traefik (websecure/ACME *.ebruno.fr): render WEB_URL as
+# https and emit no tls block (chart >= 1.9 knob; fixes issue makeplane#275
+# class on our topology).
+ssl:
+  externalTermination: true
 
 worker:
   replicas: 0
