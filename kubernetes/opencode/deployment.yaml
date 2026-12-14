@@ -16,9 +16,11 @@ metadata:
   labels:
     app.kubernetes.io/name: opencode
 spec:
-  # replicas: 0 VOLONTAIRE — ne passer a 1 qu'apres la migration des donnees
-  # V2 (README.md, runbook S5/S6).
-  replicas: 0
+  # replicas: 0 etait VOLONTAIRE jusqu'a la migration des donnees V2
+  # (README.md, runbook S5/S6). S5 execute 2026-12-14 : PVC opencode-data
+  # ensemence depuis le data-dir maitre compute-lsis-2 (snapshot sqlite
+  # 06:13Z + tree complete ; empreinte dans /mnt/hdd/home/bruno/s5-backup).
+  replicas: 1
   strategy:
     type: Recreate
   selector:
