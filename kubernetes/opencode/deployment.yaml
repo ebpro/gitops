@@ -51,8 +51,10 @@ spec:
         # dans l'emptyDir `config` et installe ses deps npm (serveurs MCP)
         # avant le demarrage du serveur. Memes image que le conteneur principal.
         - name: config-sync
-          # remplacer par le short SHA du build Woodpecker @opencode/cli 2.5.1 avant push
-          image: harbor.ebruno.fr/bruno/opencode:46c451c
+          # tooling d'init (ssh+git+npm presentes), PAS l'image produit :
+          # bruno/opencode:46c451c n'a pas de binaire ssh -> clone impossible
+          # a chaque boot (mesure S6 2026-12-14 : Init:Error, ssh: not found).
+          image: node:22
           env:
             # HOME inscriptible pour que ssh y ecrive known_hosts (accept-new)
             - name: HOME
@@ -79,7 +81,10 @@ spec:
               git clone --depth 1 git@github.com:ebpro/opencode-config.git /xdg/opencode
               cd /xdg/opencode
               # lockfile d'abord (npm ci), repli npm install
-              npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+              # npm = deps MCP du config repo ; non bloquant pour demarrer :
+              # sans node_modules, le server sert quand meme sessions/config
+              # (les stdio MCP seront absents -> suite OPS-11/OCP-8).
+              npm ci --no-audit --no-fund || npm install --no-audit --no-fund || echo "WARN: npm deps failed"
           volumeMounts:
             - name: config
               mountPath: /xdg
