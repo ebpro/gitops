@@ -100,11 +100,13 @@ spec:
               containerPort: 4096
               protocol: TCP
           env:
-            - name: OPENCODE_SERVER_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: opencode-secrets
-                  key: serverPassword
+            # OPENCODE_SERVER_PASSWORD RETIRE (decision humaine 2026-12-14) :
+            # ce verrou basic-auth 401tait /auth/connect AVANT validation du
+            # token (preuve in-pod : 401 avec et sans credentials valides ;
+            # token rechargeable = jamais consomme) => aucun client ne pouvait
+            # s'appairer. Auth effective = lien de pairing a usage unique
+            # (5 min) + cookie de session, public protege par fwd-auth SSO.
+            # La cle serverPassword reste dans le Secret, inutilisee.
             - name: VLLM_API_KEY
               valueFrom:
                 secretKeyRef:
