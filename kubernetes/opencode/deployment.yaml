@@ -95,6 +95,20 @@ spec:
         - name: opencode
           # remplacer par le short SHA du build Woodpecker @opencode/cli 2.5.1 avant push
           image: harbor.ebruno.fr/bruno/opencode:46c451c
+          # --service EST le serveur web pairing (mesure 2026-12-14) : sans ce
+          # flag, `serve` = front 401 sur /auth/connect et le daemon pairing
+          # tourne sur un port ephemere (49374) que l'ingress ne connait pas ;
+          # avec, pair -> /auth/connect = 200 sur le port du pod. Le CMD par
+          # defaut de l'image (serve sans --service) rend le pod inappairable.
+          command:
+            - opencode
+            - serve
+            - --service
+            - --hostname
+            - 0.0.0.0
+            - --port
+            - "4096"
+            - --print-logs
           ports:
             - name: http
               containerPort: 4096
