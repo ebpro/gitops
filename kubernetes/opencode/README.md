@@ -192,3 +192,37 @@ image-updater) ne se justifie que si un besoin reel de fraicheur sans
 redemarrage apparait. Decision humaine requise ; si go, ecrire d'abord un
 ticket-suivi au format contrat, puis un manifeste additionnel dans
 `kubernetes/opencode/` uniquement.
+
+## Route « un serveur par machine » (2026-12-14, `ingress-hosts.yaml`)
+
+`opencode-lsis-1` / `opencode-lsis-2` / `opencode-pcgpu` en `*.ebruno.fr`
+marchent comme `opencode.ebruno.fr` (SSO + pair one-time) mais visent le
+`opencode serve` de la machine (Endpoints statiques, pas de selecteur).
+
+Par hote (ex. pcgpu ; systemd-user pour survivre aux sessions) :
+
+```bash
+# une fois : autorite locale du port (le GPU a ufw qui ne laissait passer que 22)
+sudo ufw allow from 10.2.0.0/16 to any port 4096 proto tcp
+# service utilisateur
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/opencode-serve.service <<'UNIT'
+[Unit]
+Description=opencode v2 server (route ebruno.fr par machine)
+[Service]
+ExecStart=%h/.opencode/bin/opencode serve --hostname 0.0.0.0 --port 4096 --print-logs
+Environment=OPENCODE_DISABLE_AUTOUPDATE=true
+Restart=on-failure
+[Install]
+WantedBy=default.target
+UNIT
+systemctl --user daemon-reload && systemctl --user enable --now opencode-serve
+# cote client : login navigateur puis lien frais a chaque appareil
+opencode pair --url https://opencode-pcgpu.ebruno.fr
+```
+
+Verifs lead (apres push + rollout) : `curl -o /dev/null -w '%{http_code}'
+https://opencode-<hote>.ebruno.fr/` = 302 SSO ; `kubectl get endpoints -n
+opencode` peuple ; reconciler keycloak applique les redirectUris en <=15 min.
+Hote eteint = 502 sur SA route uniquement. Canary SSO : les 3 nouvelles paires
+(client proxy, callback) ne sont pas encore sous sonde — extension prevue.
