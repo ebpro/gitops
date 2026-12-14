@@ -165,6 +165,15 @@ spec:
                   key: litellmMasterKey
             - name: OPENCODE_DISABLE_AUTOUPDATE
               value: "true"
+            # machines: federation de workers distants (V2 experimental) :
+            # une session importee vit a (machine=compute-lsis-2, path hote) ;
+            # sans ce flag le server repond "Machines are ... disabled" et
+            # l'UI affiche "emplacement de session indisponible" (mesure
+            # 2026-12-14). Le worker hote rejoint par URL directe podIP:4096
+            # (ClusterIP injoignable du host, mesure ; nodePort = option
+            # future si rejonction a chaque rollout devient penible).
+            - name: OPENCODE_FLAGS
+              value: "machines"
             - name: XDG_CONFIG_HOME
               value: "/xdg"
             - name: XDG_DATA_HOME
