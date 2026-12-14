@@ -59,6 +59,13 @@ spec:
             # HOME inscriptible pour que ssh y ecrive known_hosts (accept-new)
             - name: HOME
               value: /xdg
+            # Source de la valeur semee dans service.json apres le clone (le
+            # mode --service ne lit pas l'env : voir le commentaire ci-dessous).
+            - name: OPENCODE_SERVER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-secrets
+                  key: serverPassword
           command:
             - sh
             - -c
@@ -79,6 +86,20 @@ spec:
               # (pas de rm sur /xdg/.ssh : les copies sont reecrites a chaque run)
               rm -rf /xdg/opencode
               git clone --depth 1 git@github.com:ebpro/opencode-config.git /xdg/opencode
+              # Le fichier de service (mot de passe du serve) vit DANS ce clone :
+              # XDG_CONFIG_HOME=/xdg, donc /xdg/opencode/service.json. Or, mesure
+              # 2026-12-14 en isolation totale : en mode `serve --service`, le
+              # serveur IGNORE OPENCODE_SERVER_PASSWORD et CREE un mot de passe
+              # aleatoire quand le fichier est absent (Basic avec l'env -> 401,
+              # avec le fichier -> 200 ; le fichier porte une valeur != l'env).
+              # L'env ne gagne que dans `serve` sans --service : c'est le test de
+              # ce soir qui avait mene a la conclusion inverse, en mode plain.
+              # Le clone etant detruit/reconstruit a chaque boot (rm -rf ci-
+              # dessus), sans cette seed le credential du pod changerait a chaque
+              # restart : aucun dispatch automatisable (OPS-12) ne tiendrait.
+              # NB: service.json est gitignore dans ebpro/opencode-config.
+              printf '{"password":"%s"}\n' "$OPENCODE_SERVER_PASSWORD" > /xdg/opencode/service.json
+              chmod 600 /xdg/opencode/service.json
               cd /xdg/opencode
               # lockfile d'abord (npm ci), repli npm install
               # npm = deps MCP du config repo ; non bloquant pour demarrer :
