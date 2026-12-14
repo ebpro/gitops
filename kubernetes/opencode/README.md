@@ -204,13 +204,16 @@ Par hote (ex. pcgpu ; systemd-user pour survivre aux sessions) :
 ```bash
 # une fois : autorite locale du port (le GPU a ufw qui ne laissait passer que 22)
 sudo ufw allow from 10.2.0.0/16 to any port 4096 proto tcp
-# service utilisateur
+# service utilisateur — LE FLAG --SERVICE EST ESSENTIEL :
+# sans lui, `opencode pair` (qui ne connait que le background service) leve un
+# daemon sur un port ephemere distinct du serve route : split front/daemon,
+# /auth/connect 401 garanti (mesure pod + mesure GPU 2026-12-14).
 mkdir -p ~/.config/systemd/user
 cat > ~/.config/systemd/user/opencode-serve.service <<'UNIT'
 [Unit]
 Description=opencode v2 server (route ebruno.fr par machine)
 [Service]
-ExecStart=%h/.opencode/bin/opencode serve --hostname 0.0.0.0 --port 4096 --print-logs
+ExecStart=%h/.opencode/bin/opencode serve --service --hostname 0.0.0.0 --port 4096 --print-logs
 Environment=OPENCODE_DISABLE_AUTOUPDATE=true
 Restart=on-failure
 [Install]
