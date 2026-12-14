@@ -151,3 +151,44 @@ repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
   sont **jamais** utilisées en direct par OpenSSH (il refuse les clés avec
   bits groupe/others — « Bad owner or permissions ») : `config-sync` les copie
   en `0600` dans `/xdg/.ssh` à chaque démarrage.
+
+### Propagation des mises à jour de config (OPS-11, 2026-12-14)
+
+Modèle : **pull-at-boot pur**. `config-sync` (initContainer `node:22`) reclone
+`ebpro/opencode-config` dans l'emptyDir `/xdg` a chaque demarrage du pod ;
+aucun surveillant ne tourne entre les demarrages. **Couplage temporel reel :
+une modification de config poussee sur GitHub devient effective au prochain
+redemarrage du pod** — mise l'echelle, rollout git, reboot de noeud, ou lever
+explicite ci-dessous.
+
+**Niveau 1 — le levier d'operateur (documente, git-propre, seul mecanisme
+en place) :**
+
+```bash
+kubectl delete pod -n opencode -l app.kubernetes.io/name=opencode
+# selfHeal recree le pod depuis le Deployment INCHANGE ; config-sync
+# reclonche le HEAD courant d'origin.
+```
+
+- Aucune derive git : le manifeste ne bouge pas, l'app ArgoCD reste
+  `Synced/Healthy` (seule la sante transite par `Progressing` pendant la
+  reprise, ~40 s mesure).
+- **NE JAMAIS utiliser `kubectl rollout restart`** sur cette app : l'annotation
+  `restartedAt` survivante dans le pod-template live cree un OutOfSync fantome
+  permanent apres sync vert (classe documentee au ledger global, OPS-8).
+- Fraicheur verifiable sans secret : `git -C /xdg/opencode rev-parse HEAD`
+  (dans le conteneur `opencode`, emptyDir partage) compare a
+  `git ls-remote https://github.com/ebpro/opencode-config.git HEAD`.
+
+**Epreuve mesuree le 2026-12-14 (reproductible) :** clone du pod a
+`907ee98` / origin a `c78b4e7` → lever niveau 1 → nouveau pod
+`opencode-56d54698cd-rll56` Ready en ~36 s, clone = `c78b4e7` (== origin),
+app `Synced/Healthy` tout du long, diff git vide. Le delta etait naturel
+(aucune ecriture dans le repo de config, conforme a l'anti-goal).
+
+**Niveau 2 — declencheur automatique (NON arbitre, NON implemente) :** un
+poller de HEAD ou un write-back d'annotation de revision (facon ArgoCD
+image-updater) ne se justifie que si un besoin reel de fraicheur sans
+redemarrage apparait. Decision humaine requise ; si go, ecrire d'abord un
+ticket-suivi au format contrat, puis un manifeste additionnel dans
+`kubernetes/opencode/` uniquement.
