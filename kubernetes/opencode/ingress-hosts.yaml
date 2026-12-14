@@ -153,7 +153,7 @@ spec:
     - name: http
       port: 4096
       protocol: TCP
-      targetPort: 4096
+      targetPort: 14096
 ---
 apiVersion: v1
 kind: Endpoints
@@ -161,11 +161,18 @@ metadata:
   name: opencode-pcgpu
   namespace: opencode
 subsets:
+  # Le switch du campus droppe l'entrant 10.2.248.x -> 10.2.251.152:4096
+  # (mesure 2026-12-14 : regle ufw presente, port LISTEN, timeout quand meme ;
+  # 22 et 443 passent, 4096 non — classe VLAN-users du ledger). La cible est
+  # donc le RELAIS local : tunnel ssh sortant du GPU (-R 14096, unite
+  # user-systemd) + socat nodeIP:14096 -> 127.0.0.1:14096 sur compute-lsis-2.
+  # Laptop eteint/hors reseau = connexion refused immediate (502 propre),
+  # plus jamais de trou de 30 s cote Traefik.
   - addresses:
-      - ip: 10.2.251.152
+      - ip: 10.2.248.31
     ports:
       - name: http
-        port: 4096
+        port: 14096
         protocol: TCP
 ---
 apiVersion: traefik.io/v1alpha1
