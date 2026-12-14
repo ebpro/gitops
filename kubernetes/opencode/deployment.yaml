@@ -114,13 +114,30 @@ spec:
               containerPort: 4096
               protocol: TCP
           env:
-            # OPENCODE_SERVER_PASSWORD RETIRE (decision humaine 2026-12-14).
-            # Note d'accuracy : la cause reelle du 401 sur /auth/connect etait
-            # la scission front/daemon (voir command --service ci-dessus), pas
-            # ce verrou. Le password reste retire car l'auth V2 attendue =
-            # lien de pairing a usage unique (5 min) + cookie de session,
-            # public protege par fwd-auth SSO. Cle serverPassword laisse dans
-            # le Secret, inutilisee.
+            # OPENCODE_SERVER_PASSWORD REMIS (2026-12-14, soirnee OPS-12) -
+            # la decision du matin (« cle laisse dans le Secret, inutilisee »)
+            # etait fondee sur une lecture exacte mais incomplete : oui, la
+            # cause du 401 /auth/connect etait la scission front/daemon (--service),
+            # et oui le password ne servait RIEN tant que le pod regenerait le
+            # sien a chaque boot (l'init fait `rm -rf /xdg/opencode`). Mais la
+            # mesure du soir tranche la priorite : un serve lance avec
+            # OPENCODE_SERVER_PASSWORD=fromENV et un service.json porteur de
+            # fromFILE authentifie by ENV (Basic -> 200 ; le mot de passe du
+            # fichier -> 401). L'env est donc le LEVIER de durabilite, pas un
+            # verrou inutile. Sans lui, le credential du pod change a chaque
+            # pull-at-boot (OPS-11) : aucun dispatch automatisable n'est possible.
+            # Les deux variables lues par le binaire existent (OPENCODE_PASSWORD
+            # et OPENCODE_SERVER_PASSWORD, toutes deux -> 200) ; on emploie la
+            # seconde, la plus explicite.
+            # Consequence assumee : le mot de passe du pod devient la cle
+            # serverPassword de Vault (feuille opencode + miroir dispatch),
+            # donc durable. Un re-appairage navigateur du pod reste necessaire
+            # au premier roll (il l'etait deja a chaque restart).
+            - name: OPENCODE_SERVER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-secrets
+                  key: serverPassword
             - name: VLLM_API_KEY
               valueFrom:
                 secretKeyRef:
