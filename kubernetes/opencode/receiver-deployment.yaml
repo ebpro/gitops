@@ -1,0 +1,178 @@
+# Receiver webhook Plane -> dispatch opencode (OPS-12).
+#
+# RATIO : Plane (dans le cluster, ns plane) poste ses evènements webhook sur ce
+# service en ClusterIP ; le receveur verifie la signature HMAC, rout vers la
+# machine cible, ouvre une session headless sur son `opencode serve`, et tient
+# un seul commentaire-card sur le ticket. AUCUNE route publique (anti-goal du
+# ticket) : Plane vit dans le cluster, on lui expose juste ce Service DNS (et
+# c'est le sens de WEBHOOK_ALLOWED_HOSTS dans helm/releases/plane/values.yaml).
+#
+# IMAGE : python:3.12-slim via le proxy harbor library/* (voie prouvée
+# quotidiennement : le CronJob traefik-acme-backup tire exactement
+# harbor.ebruno.fr/docker-hub-p2c/library/python:3.12-slim SANS imagePullSecret,
+# cf kubernetes/observability/traefik-acme-backup.yaml:113). AUCUN build : le
+# code arrive par le ConfigMap ci-dessous (monte en /app), pas par l'image.
+# Pin strict, jamais :latest (CI gate + AGENTS.md).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencode-receiver
+  namespace: opencode
+  labels:
+    app.kubernetes.io/name: opencode-receiver
+    app.kubernetes.io/component: dispatcher
+spec:
+  # replicas: 1 + Recreate (contrat). Le receveur est stateless SAUF son ledger
+  # de rate-limit/cap en mémoire (app.py Ledger) -> deux pods rouleraient deux
+  # fenêtres indépendantes et pourraient double-dispatcher pendant un rollout.
+  # Recreate évite le chevauchement old/new.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: opencode-receiver
+  template:
+    metadata:
+      annotations:
+        checksum/config: "sha256-4ce07d2bbe45b423.1d8651be2cc9f4d9"
+      labels:
+        app.kubernetes.io/name: opencode-receiver
+        app.kubernetes.io/component: dispatcher
+    spec:
+      # Le receveur ne parle QU'À Plane + aux serves opencode (egress HTTP) et
+      # lit des fichiers montés : aucun besoin d'identité API du cluster.
+      automountServiceAccountToken: false
+      # fsGroup = le gid du container : c'est ce qui rend LISIBLES les fichiers
+      # du Secret (root:root default) par un uid non-root. Motif exact du
+      # precedent maison des cles ssh (deployment.yaml:235-247) : un mode 0400
+      # root-owné est ILISIBLE par runAsNonRoot ; 0440 + fsGroup = lecture
+      # owner+groupe seulement, jamais le monde. Le contrat disait « 0400 » ;
+      # l'intention (non-mondial, non-root) est préservée, le bit groupe est
+      # mécaniquement requis (voir Deviations).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: receiver
+          image: harbor.ebruno.fr/docker-hub-p2c/library/python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          # Code = ConfigMap monte en /app/app.py (pas de build d'image).
+          command:
+            - python3
+            - /app/app.py
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          env:
+            # Chemins : app.py les lit AVEC ces mêmes défauts (Config.__init__) ;
+            # on les pose explicitement pour que le montage et le code ne
+            # puissent pas diverger silencieusement.
+            - name: PORT
+              value: "8090"
+            - name: WEBHOOK_SECRET_PATH
+              value: /etc/opencode-dispatch/planeWebhookSecret
+            - name: DISPATCH_DIR
+              value: /etc/opencode-dispatch
+            - name: PLANE_TOKEN_PATH
+              value: /etc/opencode-dispatch/planeApiToken
+            - name: ROUTES_PATH
+              value: /etc/opencode-routes/routes.json
+            # readOnlyRootFilesystem + FS /app en lecture seule : empeche Python
+            # d'écrire __pycache__ (sinon warning/erreur d'écriture à chaque run).
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          # Liveness : le process répond (boucle HTTP vivante). Toujours 200 si
+          # le thread server tourne, même si routes.json est cassé -> un pod
+          # mal-configuré n'est pas tué en boucle (c'est /readyz qui l'exclut).
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # Readiness : routes.json parse + répertoire de credentials présent +
+          # fichier planeWebhookSecret présent. Le contrat de montage est ici
+          # confronté aux chemins lus par app.py ; tant que la clé HMAC n'est pas
+          # seedée dans Vault, le pod reste NOT READY (exclu du Service) sans
+          # être tué — exactement le comportement « échec propre, jamais de
+          # contenu loggé » demandé.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            # Code (configMap) : monte le dossier /app ; app.py est le fichier
+            # lancé. Montage RÉPERTOIRE (pas subPath) -> ArgoCD qui applique un
+            # edit de app.py fait recharger le fichier par kubelet ; comme on
+            # lance `python3 /app/app.py` au boot du conteneur, le nouveau code
+            # ne vit qu'au PROCHAIN redémarrage du pod (un edit de code = rollout,
+            # c'est le humain qui le déclenche — git-push-only).
+            - name: code
+              mountPath: /app
+              readOnly: true
+            # Table de routage (MÊME configMap, autre dossier) : montage
+            # répertoire pour le LIVE-RELOAD. app.py relit routes.json à chaque
+            # event (load_routes dans handle_event) => ajouter un projet = un
+            # commit, AUCUN redeploy. (subPath ne SE synchronise PAS à chaud :
+            # écarté volontairement pour cette clé.)
+            - name: routes
+              mountPath: /etc/opencode-routes
+              readOnly: true
+            # Credentials de dispatch + jetons (Secret ESO `opencode-dispatch`) :
+            # un fichier par cle, montés en lecture seule, 0440+fsGroup (cf
+            # securityContext supra). Aucun contenu dans les logs.
+            - name: dispatch
+              mountPath: /etc/opencode-dispatch
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: opencode-receiver
+            defaultMode: 0444
+            # On ne monte QUE app.py dans /app : routes.json a son propre mount
+            # (ci-dessous) pour ne pas dupliquer le fichier dans deux chemins.
+            items:
+              - key: app.py
+                path: app.py
+        - name: routes
+          configMap:
+            name: opencode-receiver
+            defaultMode: 0444
+            items:
+              - key: routes.json
+                path: routes.json
+        - name: dispatch
+          secret:
+            secretName: opencode-dispatch
+            # 0440 (owner root + groupe fsGroup 65532), jamais le monde -> lit
+            # par le uid 65532 via le groupe. C'est le patron maison ssh-keys
+            # (mode 0440 + fsGroup), PAS 0400 (root-only, illisible en non-root).
+            defaultMode: 0440

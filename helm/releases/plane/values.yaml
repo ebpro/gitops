@@ -30,6 +30,28 @@ env:
   # Fail the render rather than fall back to the chart's PUBLIC example
   # SECRET_KEY / MinIO password (chart >= 1.9.0 knob; OPS-9 commit A).
   requireExplicitSecrets: true
+  # OPS-12 phase 0 — AUTORISER le host privé du receiver. Plane (v1.5.1)
+  # REJETTE par défaut toute URL de webhook résolvent une IP privée/loopback
+  # (SSRF guard, plane/utils/url_security.py L174-181 : require_safe = not
+  # trusted ; apps/api/plane/tests/unit/bg_tasks/test_ssrf_advisories.py énumère
+  # 127.0.0.1 / 10.0.0.1 / 172.16.0.1 / 192.168.0.1 comme refusés quand la
+  # liste est vide). Le receiver OPS-12 vit en ClusterIP dans le cluster -> sans
+  # cette liste, l'enregistrement du webhook échoue, et SURTOUT l'envoi est
+  # AVALÉ EN SILENCE : bgtasks/webhook_task.py L318-321 catch l'exception,
+  # loggue « Failed to send webhook » et RETURNNE — aucun signal côté ticket.
+  # C'est LE piège de phase 0 : sans lui, tout parait réglé, rien ne part.
+  # Lecture : apps/api/plane/settings/common.py, CSV, minuscules, point final
+  # retiré. Les deux formes ci-dessous sont les DNS de cluster du Service
+  # opencode-receiver (ns opencode, ClusterIP ; aucune route publique). Le nom
+  # brut sans namespace ne résoudrait PAS depuis le ns plane, donc omis.
+  # Portée : ce bloc `env:` est rendu dans le ConfigMap plane-app-vars (chart
+  # knob `18f9da9`), consommé par envFrom par TOUTES les deployments Plane,
+  # worker COMPRISE. Or c'est le WORKER (Celery, webhook_task.py) qui envoie le
+  # webhook -> c'est lui qui DOIT voir WEBHOOK_ALLOWED_HOSTS ; api le voit aussi
+  # (validation de l'URL à l'enregistrement) et beatworker (tâches planifiées).
+  # Couvrir les trois est exact et non redondant : le guard SSRF s'applique là
+  # où la requête part, pas seulement dans l'API.
+  WEBHOOK_ALLOWED_HOSTS: "opencode-receiver.opencode.svc.cluster.local,opencode-receiver.opencode"
 
 external_secrets:
   app_env_existingSecret: plane-app-secrets

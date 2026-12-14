@@ -1,0 +1,929 @@
+# GÉNÉRÉ PAR kubernetes/opencode/receiver/gen.py — ne pas éditer à la main.
+# Receveur OPS-12 : Plane (ns plane) poste ses evènements webhook sur le Service
+# opencode-receiver ; le receveur verifie la signature HMAC, rout vers la machine
+# cible (table routes.json ci-dessous) et ouvre une session headless sur le
+# `opencode serve` de cette machine. AUCUNE route publique.
+#
+# DEUX cles. routes.json = table de routage projet->machine (+ _default:null =
+# no dispatch) ; cle = project_identifier OU project_uuid (ce que lit
+# resolve_route dans app.py), JAMAIS un nom de repo. app.py = LE code : image =
+# python:3.12-slim SANS build -> le ConfigMap est le SEUL vehicule git-manage
+# pour poser /app/app.py. Regenerer apres toute modif :
+#   python3 kubernetes/opencode/receiver/gen.py
+# L'annotation checksum/config du Deployment (possédée par le même script) change
+# alors -> rollout garanti ; sans régénération, --check (garde CI) est rouge.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opencode-receiver
+  namespace: opencode
+  labels:
+    app.kubernetes.io/name: opencode-receiver
+    app.kubernetes.io/component: dispatcher
+data:
+  app.py: |
+    #!/usr/bin/env python3
+    """
+    Receiver webhook Plane -> dispatch opencode (OPS-12).
+
+    HTTP in-cluster (port 8090, ClusterIP only — aucune route publique, anti-goal
+    du ticket). Un event Plane arrive sur POST /plane ; on vérifie la signature
+    HMAC, on résout le projet vers une machine, on ouvre une session headless sur
+    le `opencode serve` de CETTE machine (Basic auth, jamais le token dans l'URL),
+    et on tient À JOUR un unique commentaire-card sur le ticket Plane.
+
+    Python **stdlib uniquement** (contrat OPS-12) : http.server, hmac, hashlib,
+    base64, json, urllib.request. Pas de pip, pas de PyYAML (la table de routage
+    est du JSON, pas du YAML, précisément pour éviter la dépendance).
+
+    Faits mesurés (source : makeplane/plane @ tag v1.5.1, notre version installée ;
+    et /openapi.json + probes d'auth opencode v2.5.1 sur compute-lsis-2:4096) :
+
+      * Plane signe `X-Plane-Signature: hex(hmac_sha256(secret,
+        json.dumps(payload).encode()))` (webhook_task.py L280-317) et poste le MÊME
+        objet `{"event","data","activity",...}` en JSON (L299-307 / L330-338). Donc
+        on vérifie l'HMAC sur les OCTETS BRUTS du corps reçu, jamais sur une
+        re-sérialisation (les clés réordonnées / les espaces changent le digest).
+      * Plane ne suit JAMAIS de redirection (pinned_fetch) : on répond en direct
+        sur POST /plane, aucun 3xx.
+      * opencode auth : `Authorization: Basic base64("opencode:"+password)` -> 200
+        (mesuré). Bearer / sans credential -> 401.
+      * `POST /api/session` : `id` optionnel -> on fournit un id DÉRIVÉ du ticket
+        (corrélation résistante au redémarrage, sans DB locale). `metadata` est
+        "Opaque to OpenCode" -> on y range notre ledger (clé du ticket, uuid du
+        commentaire, compteurs de fenêtre).
+      * `POST /api/session/{id}/prompt` : `id` idempotent ("envoyer le même id
+        retourne l'item original") -> id = `ops-<sequence_id>-dispatch`, un replay
+        du webhook ne double jamais le travail.
+
+    Le ledger de FENÊTRE (dernier PATCH de card, compteurs de dispatch/h) ne PEUT
+    PAS vivre dans `session.metadata` : le contrat mesuré (section B) dit que
+    `GET /api/session/{id}` ne rend QUE {id, projectID, agent, model, cost, tokens,
+    outcome, time, title, location} — PAS `metadata`. On ne peut donc pas relire ce
+    qu'on y écrit. Il vit dans un store EN MÉMOIRE du process (légitime : `replicas:
+    1`, stratégie `Recreate` — cf receiver-deployment.yaml). Ce qui est durable est
+    stocké là où c'est relisible : le `comment_uuid` est re-découvert par SCAN des
+    commentaires Plane via le marqueur `agent/<KEY>` dans `_ensure_card` (résiste au
+    restart), et l'idempotence du TRAVAIL vient de l'id de prompt
+    `ops-<sequence_id>-dispatch` (rejouer un webhook ne double jamais la session de
+    travail, même après un redémarrage qui aurait perdu la fenêtre).
+
+    Transport HTTP injectable (`transport` param) pour que les tests unitaires
+    soient 100 % hors-ligne (aucune socket).
+    """
+
+    from __future__ import annotations
+
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import logging
+    import os
+    import threading
+    import time
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    # Placeholder écrit dans Vault pour une machine dont on ne peut pas mirror le
+    # credential (le Mac hôte de lsis-1 est injoignable). Comparaison littérale :
+    # si le secret résolu est égal à CHAÎNE (ou absent/vide), on échoue FORTEMENT
+    # une seule fois — jamais de retry-storm contre un 401.
+    PLACEHOLDER = "PENDING-MIRROR-lsis1"
+
+    LOG = logging.getLogger("opencode-receiver")
+
+
+    # --------------------------------------------------------------------------- #
+    # Configuration                                                                #
+    # --------------------------------------------------------------------------- #
+    class Config:
+        """Chemins de secrets montés + endpoints. Tout vient de fichiers montés :
+        aucune valeur secrète dans une variable d'env, un log, une URL ou un
+        commentaire (contrat)."""
+
+        def __init__(self, env=None):
+            env = os.environ if env is None else env
+            # Secret HMAC partagé avec Plane (fichier séparé, 0400).
+            self.webhook_secret_path = env.get(
+                "WEBHOOK_SECRET_PATH", "/etc/opencode-dispatch/planeWebhookSecret"
+            )
+            # Un fichier par machine sous ce répertoire : pod, lsis-1, lsis-2, pcgpu.
+            self.dispatch_dir = env.get("DISPATCH_DIR", "/etc/opencode-dispatch")
+            # Jeton API Plane (X-Api-Key), lead token — même répertoire monté.
+            self.plane_token_path = env.get(
+                "PLANE_TOKEN_PATH", "/etc/opencode-dispatch/planeApiToken"
+            )
+            # Table de routage (ConfigMap), relue à CHAQUE event -> un edit git
+            # prend effet sans redeploy (exigence contrat).
+            self.routes_path = env.get("ROUTES_PATH", "/etc/opencode-routes/routes.json")
+            self.plane_api_base = env.get(
+                "PLANE_API_BASE", "https://plane.ebruno.fr/api/v1"
+            )
+            self.plane_workspace = env.get("PLANE_WORKSPACE", "ebpro")
+            # Hôtes publics que l'HUMAIN navigue (SSO fwd-auth) — le lien de la
+            # card n'est JAMAIS un hôte de routing interne.
+            self.public_host_template = env.get(
+                "PUBLIC_HOST_TEMPLATE", "https://opencode-{machine}.ebruno.fr/"
+            )
+            self.port = int(env.get("PORT", "8090"))
+            self.http_timeout = float(env.get("HTTP_TIMEOUT", "10"))
+            # Ledger de fenêtre PROPRE à cette instance de receiver. En prod il n'y
+            # en a qu'un (replicas: 1 + Recreate) -> c'est bien l'état du process.
+            # Dans les tests chaque Config est isolée : pas d'accumulation croisée
+            # entre cas qui partagent le même ticket synthétique OPS-12.
+            self.ledger = Ledger()
+
+
+    # --------------------------------------------------------------------------- #
+    # Lecture des secrets montés (valeurs jamais loggées)                          #
+    # --------------------------------------------------------------------------- #
+    def read_bytes_file(path):
+        """Retourne le contenu brut (stripped des retours ligne de fin) ou None si
+        absent. Le Secret est monté en 0400 ; si le fichier manque on retourne None
+        plutôt que de lever (l'appelant décide du comportement fail-loud)."""
+        try:
+            with open(path, "rb") as fh:
+                return fh.read().rstrip(b"\r\n")
+        except OSError:
+            return None
+
+
+    def dispatch_secret(cfg: Config, machine: str):
+        return read_bytes_file(os.path.join(cfg.dispatch_dir, machine))
+
+
+    def machine_configured(cfg: Config, machine: str) -> bool:
+        """Faux si le secret est absent, vide, ou exactement le placeholder. C'est
+        le test « credential non mirroré -> échec fort unique, pas de retry »."""
+        val = dispatch_secret(cfg, machine)
+        if not val:
+            return False
+        try:
+            text = val.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return text.strip() != PLACEHOLDER
+
+
+    # --------------------------------------------------------------------------- #
+    # Signature Plane                                                              #
+    # --------------------------------------------------------------------------- #
+    def verify_signature(secret: bytes, header_value, body: bytes) -> bool:
+        """HMAC-SHA256 sur les octets bruts du corps, comparaison à temps constant.
+        header manquant/malformé -> False (l'appelant renvoie 401)."""
+        if not secret or header_value is None:
+            return False
+        header = header_value.strip().lower()
+        if not header or any(c not in "0123456789abcdef" for c in header):
+            return False
+        expected = hmac.new(secret, body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, header)
+
+
+    # --------------------------------------------------------------------------- #
+    # Table de routage (JSON, relue par event)                                     #
+    # --------------------------------------------------------------------------- #
+    def load_routes(cfg: Config) -> dict:
+        """Parse routes.json. Lève ValueError si malformé/non-objet : /readyz
+        s'en sert pour décider ready/not-ready, et le handler renvoie 503."""
+        raw = read_bytes_file(cfg.routes_path)
+        if raw is None:
+            raise ValueError("routes.json absent")
+        data = json.loads(raw.decode("utf-8"))  # json.JSONDecodeError si cassé
+        if not isinstance(data, dict):
+            raise ValueError("routes.json doit être un objet")
+        return data
+
+
+    def _first(d: dict, *keys):
+        for k in keys:
+            v = d.get(k)
+            if v not in (None, "", False):
+                return v
+        return None
+
+
+    class Event:
+        """Vue défensive du payload Plane. Les noms de champs exacts de l'objet
+        `data` d'un work-item webhook NE SONT PAS garantis par le contrat (seule la
+        structure {event,data,activity} est attestée, section A) -> on lit par
+        alternatives et, si on ne peut pas identifier le projet, on considère
+        l'event NON ROUTÉ (no-op sûr), jamais on devine un dispatch.
+
+        ASSUMPTION (à valider à l'activation live, DoD ticket #2/#3) : data porte
+        `id` (uuid work-item), `sequence_id`, `project` (uuid) et soit
+        `project_identifier` soit un préfixe dans le champ `parent`/`name`. Faute de
+        preuve d'un champ identifier, on dérive le slug du `title_prefix` de la
+        route candidate et on retombe sur `_default` sinon.
+        """
+
+        def __init__(self, payload: dict):
+            self.payload = payload if isinstance(payload, dict) else {}
+            self.event_type = str(self.payload.get("event", ""))
+            data = self.payload.get("data")
+            self.data = data if isinstance(data, dict) else {}
+            self.activity = self.payload.get("activity")
+            self.workitem_uuid = _first(self.data, "id", "workitem_id", "uuid")
+            seq = _first(self.data, "sequence_id", "sequenceId", "seq")
+            try:
+                self.sequence_id = int(seq) if seq is not None else None
+            except (TypeError, ValueError):
+                self.sequence_id = None
+            self.project_uuid = _first(self.data, "project", "project_id", "project_uuid")
+            self.project_identifier = _first(
+                self.data, "project_identifier", "projectIdentifier", "identifier"
+            )
+            self.state_name = _first(self.data, "state_name", "stateName")
+            if self.state_name is None and isinstance(self.data.get("state"), dict):
+                self.state_name = self.data["state"].get("name")
+
+        def ticket_key(self, slug: str) -> str:
+            seq = self.sequence_id if self.sequence_id is not None else "?"
+            return f"{slug}-{seq}"
+
+
+    def resolve_route(routes: dict, event: Event):
+        """Retourne (slug, route_dict) ou (None, None) si non routé / désactivé.
+
+        Règles (contrat) :
+          * `_disabled: true`  -> AUCUN dispatch (circuit global).
+          * `_default` présent et sans `machine` valide -> no-op explicite.
+          * une repo non listée -> no-op (un seul log line, fait dans le handler).
+        Le match de slug se fait sur project_identifier (ex "OPS") ou, à défaut,
+        sur le project_uuid si une route le référence explicitement.
+        """
+        if routes.get("_disabled") is True:
+            return None, None
+
+        candidates = []
+        if event.project_identifier:
+            candidates.append(str(event.project_identifier))
+        if event.project_uuid:
+            candidates.append(str(event.project_uuid))
+
+        for cand in candidates:
+            route = routes.get(cand)
+            if isinstance(route, dict) and route.get("machine"):
+                return cand, route
+
+        default = routes.get("_default")
+        # `_default` -> no-op : on ne dispatche que si une route explicite l'a dit,
+        # ce qui n'est jamais le cas d'un `_default` « pas de machine ».
+        if isinstance(default, dict) and default.get("machine"):
+            return "_default", default
+        return None, None
+
+
+    def resolve_machine_base(machine: str, routes: dict) -> str:
+        """URL de base du `opencode serve` pour une machine. La table machine->URL
+        est interne (mesurée, stable), PAS dans routes.json qui ne porte que le
+        routage projet. `pod` = le serveur in-cluster (svc DNS), sinon nodeIP:port
+        LAN (mesuré : ClusterIP injoignable du host, cf ledger)."""
+        static = {
+            "pod": "http://opencode.opencode.svc:4096",
+            "lsis-1": "http://10.2.248.32:4096",
+            "lsis-2": "http://10.2.248.31:4096",
+            "pcgpu": "http://10.2.248.31:14096",  # relais local -> tunnel GPU
+        }
+        if machine in static:
+            return static[machine]
+        # override éventuel dans routes.json (["_machines"]) — toléré, pas requis.
+        extra = routes.get("_machines")
+        if isinstance(extra, dict) and extra.get(machine):
+            return str(extra[machine])
+        return ""
+
+
+    # --------------------------------------------------------------------------- #
+    # Transport HTTP (injectable pour les tests hors-ligne)                        #
+    # --------------------------------------------------------------------------- #
+    def http_transport(url, method, headers, data, timeout):
+        """Implémentation réelle via urllib. Retourne (status, body_bytes). Les
+        erreurs 4xx/5xx d'urllib portent leur corps -> on les retourne, on ne lève
+        pas, pour que l'appelant décide (et ne loggue JAMAIS le corps s'il contient
+        un secret — ici les réponses opencode/Plane ne sont pas secrètes mais on
+        reste stricts côté requêtes)."""
+        body = None
+        if data is not None:
+            body = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
+        req = urllib.request.Request(url=url, data=body, method=method)
+        for k, v in headers.items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read() if exc.fp else b""
+
+
+    def basic_opencode(password: str) -> str:
+        return "Basic " + base64.b64encode(("opencode:" + password).encode("utf-8")).decode(
+            "ascii"
+        )
+
+
+    class PlaneClient:
+        def __init__(self, cfg: Config, transport, token: str):
+            self.cfg = cfg
+            self.t = transport
+            self.token = token
+
+        def _hdr(self):
+            return {
+                "X-Api-Key": self.token,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+
+        def base(self, project_uuid, workitem_uuid):
+            return (
+                f"{self.cfg.plane_api_base}/workspaces/{self.cfg.plane_workspace}"
+                f"/projects/{project_uuid}/work-items/{workitem_uuid}"
+            )
+
+        def list_comments(self, project_uuid, workitem_uuid):
+            url = self.base(project_uuid, workitem_uuid) + "/comments/"
+            status, body = self.t(
+                url, "GET", self._hdr(), None, self.cfg.http_timeout
+            )
+            return status, _safe_json(body)
+
+        def create_comment(self, project_uuid, workitem_uuid, comment_html: str):
+            url = self.base(project_uuid, workitem_uuid) + "/comments/"
+            status, body = self.t(
+                url,
+                "POST",
+                self._hdr(),
+                json.dumps({"comment_html": comment_html}).encode("utf-8"),
+                self.cfg.http_timeout,
+            )
+            return status, _safe_json(body)
+
+        def patch_comment(self, project_uuid, workitem_uuid, comment_uuid, comment_html):
+            url = self.base(project_uuid, workitem_uuid) + "/comments/" + comment_uuid + "/"
+            status, body = self.t(
+                url,
+                "PATCH",
+                self._hdr(),
+                json.dumps({"comment_html": comment_html}).encode("utf-8"),
+                self.cfg.http_timeout,
+            )
+            return status, _safe_json(body)
+
+        def resolve_workitem_uuid(self, project_uuid, sequence_id):
+            """Fallback quand `data.id` n'est pas un uuid : lookup par sequence_id
+            (accepté « une lookup par event » par le contrat, section C)."""
+            url = (
+                f"{self.cfg.plane_api_base}/workspaces/{self.cfg.plane_workspace}"
+                f"/projects/{project_uuid}/work-items/?sequence_id={sequence_id}"
+            )
+            status, body = self.t(url, "GET", self._hdr(), None, self.cfg.http_timeout)
+            if status != 200 or not isinstance(body, dict):
+                return None
+            rows = body.get("results", body)
+            if isinstance(rows, list) and rows:
+                return _first(rows[0], "id", "uuid")
+            return None
+
+
+    class OpencodeClient:
+        def __init__(self, cfg: Config, transport, base_url: str, password: str):
+            self.cfg = cfg
+            self.t = transport
+            self.base_url = base_url.rstrip("/")
+            self.auth = basic_opencode(password)
+
+        def _hdr(self):
+            return {"Authorization": self.auth, "Accept": "application/json"}
+
+        def get_session(self, session_id):
+            status, body = self.t(
+                self.base_url + "/api/session/" + urllib.parse.quote(session_id),
+                "GET",
+                self._hdr(),
+                None,
+                self.cfg.http_timeout,
+            )
+            return status, _safe_json(body)
+
+        def create_session(self, session_id, directory, agent, model, metadata):
+            payload = {
+                "id": session_id,
+                "location": {"directory": directory},
+                "metadata": metadata,
+            }
+            if agent:
+                payload["agent"] = agent
+            if model:
+                payload["model"] = model
+            # idempotent à l'create : si la session existe déjà (replay/redémarrage),
+            # le serveur renvoie un code 4xx ; l'appelant s'en contente.
+            status, body = self.t(
+                self.base_url + "/api/session",
+                "POST",
+                {**self._hdr(), "Content-Type": "application/json"},
+                json.dumps(payload).encode("utf-8"),
+                self.cfg.http_timeout,
+            )
+            return status, _safe_json(body)
+
+        def send_prompt(self, session_id, prompt_id, text):
+            payload = {"text": text, "id": prompt_id}
+            status, body = self.t(
+                self.base_url
+                + "/api/session/"
+                + urllib.parse.quote(session_id)
+                + "/prompt",
+                "POST",
+                {**self._hdr(), "Content-Type": "application/json"},
+                json.dumps(payload).encode("utf-8"),
+                self.cfg.http_timeout,
+            )
+            return status, _safe_json(body)
+
+        def pending_permissions(self, session_id):
+            status, body = self.t(
+                self.base_url
+                + "/api/session/"
+                + urllib.parse.quote(session_id)
+                + "/permission",
+                "GET",
+                self._hdr(),
+                None,
+                self.cfg.http_timeout,
+            )
+            if status != 200:
+                return False
+            if isinstance(body, list):
+                return len(body) > 0
+            if isinstance(body, dict):
+                rows = body.get("results", body.get("permissions"))
+                if isinstance(rows, list):
+                    return len(rows) > 0
+            return False
+
+        # NOTE (anti-goal / perf) : on ne lit JAMAIS /message (transcript complet,
+        # mesuré 181 566 o pour 50 messages) — interdit dans la card et inutile.
+
+
+    def _safe_json(body: bytes):
+        if not body:
+            return None
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+
+    # --------------------------------------------------------------------------- #
+    # Rendu de la card (<=6 lignes, zéro secret)                                   #
+    # --------------------------------------------------------------------------- #
+    def derive_session_id(ticket_key: str) -> str:
+        """Identifiant de session DÉRIVÉ du ticket -> corrélation stable entre
+        events et entre redémarrages du pod, sans DB. Le préfixe « ses_ » imite la
+        forme des ids opencode mesurés (ses_0598…); la dérivation par sha256 garantit
+        l'unicité par ticket. ASSUMPTION : le serveur accepte un `id` client (champ
+        optionnel documenté) ; sinon le createSession 4xx est toléré et la session
+        réelle est retrouvée par le ledger du commentaire."""
+        digest = hashlib.sha256(("ops12:" + ticket_key).encode("utf-8")).hexdigest()
+        return "ses_" + digest[:22]
+
+
+    def render_card(machine, directory, state, cost_info, public_link, ticket_key) -> str:
+        """Card Plane : HTML de 6 lignes max (li). Aucune credential, aucun token,
+        aucun transcript. `cost_info` est déjà une chaîne pré-formatée (numbers)."""
+        lines = [
+            f"machine&nbsp;: <code>{_esc(machine)}</code>",
+            f"dossier&nbsp;: <code>{_esc(directory)}</code>",
+            f"état&nbsp;: <strong>{_esc(state)}</strong>",
+            f"dépense&nbsp;: {_esc(cost_info)}",
+            f"lien&nbsp;: <a href=\"{_esc(public_link)}\">{_esc(public_link)}</a>",
+            f"Preuve&nbsp;: <code>agent/{_esc(ticket_key)}</code>",
+        ]
+        return "<ul>" + "".join(f"<li>{ln}</li>" for ln in lines) + "</ul>"
+
+
+    def _esc(s) -> str:
+        if s is None:
+            return ""
+        return (
+            str(s)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+
+
+    def cost_line(session) -> str:
+        """dépense/tokens/outcome lus du GET /api/session (jamais du transcript).
+        Champs défensifs : toute absence -> '-'."""
+        if not isinstance(session, dict):
+            return "- (session indisponible)"
+        cost = session.get("cost")
+        tokens = session.get("tokens")
+        outcome = session.get("outcome")
+        if isinstance(tokens, dict):
+            tok = tokens.get("total", tokens.get("input", 0))
+        else:
+            tok = tokens
+        parts = []
+        try:
+            parts.append(f"coût {'-' if cost is None else round(float(cost), 5)}$")
+        except (TypeError, ValueError):
+            parts.append("coût -")
+        parts.append(f"tokens {'-' if tok is None else tok}")
+        parts.append(f"outcome {'-' if outcome is None else outcome}")
+        return " · ".join(parts)
+
+
+    def state_from(session, has_pending_permission):
+        if has_pending_permission:
+            return "BLOQUÉ (permission en attente)"
+        if isinstance(session, dict):
+            time_obj = session.get("time")
+            if isinstance(time_obj, dict) and time_obj.get("completed"):
+                return "terminé"
+            outcome = session.get("outcome")
+            if outcome in ("completed", "done", "finished"):
+                return "terminé"
+        return "en cours"
+
+
+    # --------------------------------------------------------------------------- #
+    # Compteurs de fenêtre (rate limit card + cap 3 dispatch/ticket/h)             #
+    # --------------------------------------------------------------------------- #
+    CARD_MIN_INTERVAL = 30  # s entre deux PATCH d'une même session
+    DISPATCH_WINDOW = 3600  # 1 h
+    DISPATCH_CAP = 3
+
+
+    def _meta(session) -> dict:
+        """Gabarit initial d'une fenêtre. (La metadata de session N'EST PAS
+        relisible — cf docstring — ce dict n'est que l'état « jamais vu » ; le
+        ledger réel est le store en mémoire `Ledger`.)"""
+        return {"plane_comment_uuid": None, "dispatches": [], "last_card": 0}
+
+
+    def _dispatches_in_window(meta, now) -> int:
+        ds = meta.get("dispatches") or []
+        return len([d for d in ds if (now - float(d)) < DISPATCH_WINDOW])
+
+
+    class Ledger:
+        """Store EN MÉMOIRE borné par session (clé = id de session dérivée). C'est
+        la SEULE source des fenêtres de rate-limit/cap, parce que la metadata de
+        session n'est pas relisible : le contrat mesuré (section B) dit que
+        `GET /api/session/{id}` ne rend PAS `metadata`. threadsafe : le
+        ThreadingHTTPServer traite les events en parallèle.
+
+        `now` est TOUJOURS passé par l'appelant (jamais time.time() ici) : c'est
+        ce qui rend les tests déterministes sur des epochs fictifs, et ce qui évite
+        qu'une horloge système folle ne purge des fenêtres valides. L'entrée est
+        bornée : on droppe une session sans dispatch en fenêtre ET dont le dernier
+        card-update dépasse la fenêtre (le `comment_uuid` reste re-découvrable via
+        le scan Plane, donc rien de durable n'est perdu au bornage)."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._by_session = {}
+
+        def get(self, session_id, now) -> dict:
+            with self._lock:
+                entry = self._by_session.get(session_id)
+                if entry is None:
+                    return _meta(None)
+                ds = [d for d in entry.get("dispatches", [])
+                      if (now - float(d)) < DISPATCH_WINDOW]
+                out = dict(entry)
+                out["dispatches"] = ds
+                return out
+
+        def put(self, session_id, meta, now) -> None:
+            with self._lock:
+                self._by_session[session_id] = dict(meta)
+                if len(self._by_session) > 512:  # bornage défensif, jamais infini
+                    self._prune_locked(now)
+
+        def _prune_locked(self, now) -> None:
+            stale = []
+            for sid, entry in self._by_session.items():
+                ds = [d for d in entry.get("dispatches", [])
+                      if (now - float(d)) < DISPATCH_WINDOW]
+                if not ds and (now - float(entry.get("last_card", 0))) > DISPATCH_WINDOW:
+                    stale.append(sid)
+            for sid in stale:
+                self._by_session.pop(sid, None)
+
+
+    # (Pas de ledger global : l'état de fenêtre vit sur Config.ledger, une instance
+    # par receiver — replicas: 1 en prod, une Config par cas dans les tests.)
+
+
+    def should_update_card(meta, now) -> bool:
+        return (now - float(meta.get("last_card", 0))) >= CARD_MIN_INTERVAL
+
+
+    def can_dispatch(meta, now) -> bool:
+        return _dispatches_in_window(meta, now) < DISPATCH_CAP
+
+
+    def public_link(cfg: Config, machine: str, session_id: str) -> str:
+        # TODO(deep-link): le bundle SPA montre une forme /server/<id>/session/<sid>
+        # mais le path profond exact N'A PAS été vérifié -> on n'invente pas. On
+        # émet l'hôte racine public (SSO) que l'humain navigue réellement ; le lien
+        # reste mono-ligne et sans credential. La session_id est consignée dans la
+        # metadata, pas dans l'URL.
+        return cfg.public_host_template.format(machine=machine)
+
+
+    # --------------------------------------------------------------------------- #
+    # Traitement d'un event                                                        #
+    # --------------------------------------------------------------------------- #
+    class Result:
+        def __init__(self, status: int, note: str):
+            self.status = status
+            self.note = note
+
+
+    def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result:
+        """Chemin complet. `transport` injectable. Ne lève jamais vers le handler :
+        toute anomalie devient un Result + log sans secret."""
+        transport = transport or http_transport
+        now = time.time() if now is None else now
+
+        routes = load_routes(cfg)
+        event = Event(payload)
+        slug, route = resolve_route(routes, event)
+        if route is None:
+            LOG.info("no-op : event non routé (project=%r type=%s)",
+                     event.project_identifier, event.event_type)
+            return Result(204, "unrouted")
+
+        machine = str(route.get("machine"))
+        directory = str(route.get("directory", ""))
+        ticket_key = event.ticket_key(slug)
+
+        token = read_bytes_file(cfg.plane_token_path)
+        if not token:
+            LOG.error("planeApiToken absent -> impossible d'écrire la card")
+            return Result(503, "no-plane-token")
+        plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+
+        # Work-item uuid : data.id sinon lookup par sequence_id.
+        project_uuid = event.project_uuid
+        wi_uuid = event.workitem_uuid
+        if not wi_uuid and project_uuid and event.sequence_id is not None:
+            wi_uuid = plane.resolve_workitem_uuid(project_uuid, event.sequence_id)
+        if not (project_uuid and wi_uuid):
+            LOG.info("no-op : uuid projet/work-item indisponible (ticket %s)", ticket_key)
+            return Result(202, "no-uuid")
+
+        base = resolve_machine_base(machine, routes)
+        if not base:
+            LOG.warning("route %s -> machine %s sans URL connue", slug, machine)
+            return Result(202, "unknown-machine")
+
+        password_bytes = dispatch_secret(cfg, machine)
+        if not machine_configured(cfg, machine):
+            # Échec FORT une seule fois : on pose (ou met à jour) une card qui dit
+            # « machine non configurée » et on s'arrête — jamais de retry-loop 401.
+            LOG.warning("machine %s non configurée (placeholder/absent) -> échec fort",
+                        machine)
+            card = render_card(machine, directory, "machine non configurée",
+                               "- (credential Vault absent ou placeholder)",
+                               public_link(cfg, machine, ""), ticket_key)
+            _ensure_card(plane, project_uuid, wi_uuid, None, card)
+            return Result(200, "machine-not-configured")
+
+        password = password_bytes.decode("utf-8", "replace")
+        oc = OpencodeClient(cfg, transport, base, password)
+        session_id = derive_session_id(ticket_key)
+
+        # Fenêtres EN MÉMOIRE (seule source relisible, cf docstring). Le get_session
+        # du serveur ne sert qu'à décider « session déjà créée ? » (fresh vs update) :
+        # sa réponse NE porte PAS la metadata (section B) -> on n'y lit jamais l'état
+        # de fenêtre ; l'idempotence du TRAVAIL après restart vient de l'id de prompt
+        # dérivé, et la dédup du COMMENTAIRE du scan Plane dans _ensure_card.
+        meta = cfg.ledger.get(session_id, now)
+        gstatus, session = oc.get_session(session_id)
+        fresh = gstatus != 200 or not isinstance(session, dict)
+        existing_comment = meta.get("plane_comment_uuid")
+
+        if fresh:
+            if not can_dispatch(meta, now):
+                LOG.info("cap 3/h atteint pour %s -> dispatch ignoré", ticket_key)
+                return Result(429, "dispatch-cap")
+            prompt_id = f"ops-{event.sequence_id}-dispatch"
+            prompt_text = _dispatch_prompt(ticket_key, directory, route, event)
+            # metadata = bookkeeping INFORMATIF (opaque à opencode, non relisible au
+            # GET) : elle reste utile pour un humain qui inspecterait la session, et
+            # ne porte AUCUN secret (ni mot de passe, ni token).
+            bookkeeping = {
+                "ticket_key": ticket_key,
+                "plane_project_uuid": project_uuid,
+                "plane_workitem_uuid": wi_uuid,
+                "machine": machine,
+                "directory": directory,
+                "source": "ops-12-receiver",
+            }
+            cstatus, _ = oc.create_session(
+                session_id, directory, route.get("agent"), route.get("model"), bookkeeping
+            )
+            LOG.info("create session %s (machine %s) -> HTTP %s",
+                     _short(session_id), machine, cstatus)
+            oc.send_prompt(session_id, prompt_id, prompt_text)
+        else:
+            # Rate-limit des PATCH de card (>= 30 s entre deux updates d'une même
+            # session) : trop rapproché, on ne réécrit pas Plane, on ack.
+            if not should_update_card(meta, now):
+                LOG.info("card %s rafraîchie il y a <30 s -> PATCH ignoré", ticket_key)
+                return Result(200, "throttled")
+
+        # État courant pour la card.
+        has_perm = oc.pending_permissions(session_id)
+        _, sess_now = oc.get_session(session_id)
+        state = state_from(sess_now, has_perm)
+        card = render_card(machine, directory, state, cost_line(sess_now),
+                           public_link(cfg, machine, session_id), ticket_key)
+
+        comment_uuid = _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
+
+        # Persistance des fenêtres en mémoire (liste bornée à la fenêtre glissante).
+        disp = [d for d in (meta.get("dispatches") or [])
+                if (now - float(d)) < DISPATCH_WINDOW]
+        if fresh:
+            disp.append(now)
+        cfg.ledger.put(
+            session_id,
+            {
+                "ticket_key": ticket_key,
+                "plane_comment_uuid": comment_uuid,
+                "dispatches": disp,
+                "last_card": now,
+            },
+            now,
+        )
+        return Result(200, "ok" if fresh else "updated")
+
+
+    def _dispatch_prompt(ticket_key, directory, route, event) -> str:
+        """Texte de la session headless : contexte le ticket, n'invente pas d'ordre
+        au-delà de « prends en charge ce ticket dans ce dépôt ». L'agent lui-même
+        relit le ticket sur Plane (session = worker, board = mémoire)."""
+        ident = route.get("title_prefix") or ticket_key.split("-")[0]
+        état = f", état « {event.state_name} »" if event.state_name else ""
+        return (
+            f"[dispatch OPS-12] Ticket {ticket_key} (projet {ident}) — évènement "
+            f"Plane « {event.event_type or 'update'} »{état}. Dépôt de travail : "
+            f"{directory}. Relis le ticket sur Plane (workspace ebpro), prends-le en "
+            f"charge et produis la preuve attendue ; le merge reste HITL (humain)."
+        )
+
+
+    def _ensure_card(plane: PlaneClient, project_uuid, wi_uuid, comment_uuid, card_html):
+        """POST au premier dispatch, PATCH sinon. Rate-limit de PATCH géré par
+        l'appelant (should_update_card) pour les updates ; ici on écrit."""
+        if comment_uuid:
+            status, _ = plane.patch_comment(project_uuid, wi_uuid, comment_uuid, card_html)
+            if status in (200, 201, 204):
+                return comment_uuid
+            LOG.warning("PATCH card HTTP %s -> recreation lookup", status)
+        # POST ou re-lookup après PATCH raté.
+        status, body = plane.list_comments(project_uuid, wi_uuid)
+        if status == 200 and isinstance(body, dict):
+            rows = body.get("results", body.get("data", []))
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict) and "agent/" in str(row.get("comment_html", "")) \
+                        and "Preuve" in str(row.get("comment_html", "")):
+                    cid = _first(row, "id", "comment_id")
+                    if cid:
+                        plane.patch_comment(project_uuid, wi_uuid, cid, card_html)
+                        return cid
+        status, body = plane.create_comment(project_uuid, wi_uuid, card_html)
+        if status in (200, 201) and isinstance(body, dict):
+            return _first(body, "id", "comment_id")
+        return None
+
+
+    def _short(session_id) -> str:
+        # Log d'un id de session tronqué : ce n'est PAS un secret, mais on garde
+        # les logs sobres (et aucun credential ne transite jamais ici).
+        return (session_id or "")[:12]
+
+
+    # --------------------------------------------------------------------------- #
+    # Serveur HTTP                                                                 #
+    # --------------------------------------------------------------------------- #
+    class Handler(BaseHTTPRequestHandler):
+        cfg: Config = None  # injecté par le factory
+
+        def log_message(self, fmt, *args):  # noqa: N802 - signature stdlib
+            LOG.info("%s - %s", self.address_string(), fmt % args)
+
+        def _send(self, status, body=b"", ctype="text/plain; charset=utf-8"):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/healthz":
+                self._send(200, b"ok")
+                return
+            if self.path == "/readyz":
+                ok, reason = self._ready()
+                self._send(200 if ok else 503, reason.encode("utf-8"))
+                return
+            self._send(404, b"not found")
+
+        def _ready(self):
+            try:
+                load_routes(self.cfg)
+            except (ValueError, OSError) as exc:
+                return False, ("routes: " + type(exc).__name__)
+            if not os.path.isdir(self.cfg.dispatch_dir):
+                return False, "credential dir absent"
+            # Sans la clé HMAC partagée avec Plane, TOUT event ferait 401 : le pod
+            # n'est pas « prêt » à servir. On ne teste que l'EXISTENCE du fichier
+            # (read_bytes_file -> None si absent) ; on ne logge/lit jamais le contenu
+            # (la clé planeWebhookSecret n'existe pas encore en Vault — handoff).
+            if read_bytes_file(self.cfg.webhook_secret_path) is None:
+                return False, "planeWebhookSecret absent"
+            return True, "ready"
+
+        def do_POST(self):  # noqa: N802
+            if self.path != "/plane":
+                self._send(404, b"not found")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            body = self.rfile.read(length) if length > 0 else b""
+            secret = read_bytes_file(self.cfg.webhook_secret_path)
+            sig = self.headers.get("X-Plane-Signature")
+            if not verify_signature(secret, sig, body):
+                # Log sobre : delivery id + event name seulement (contrat).
+                LOG.warning("401 signature invalide (delivery=%s)",
+                            self.headers.get("X-Plane-Delivery", "-"))
+                self._send(401, b"invalid signature")
+                return
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, b"bad json")
+                return
+            event_name = payload.get("event", "-") if isinstance(payload, dict) else "-"
+            LOG.info("event reçu delivery=%s event=%s",
+                     self.headers.get("X-Plane-Delivery", "-"), event_name)
+            try:
+                res = handle_event(self.cfg, payload)
+            except Exception as exc:  # noqa: BLE001 - jamais lever au client Plane
+                LOG.exception("erreur dispatch : %s", type(exc).__name__)
+                self._send(500, b"dispatch error")
+                return
+            self._send(res.status, res.note.encode("utf-8"))
+
+
+    def build_handler(cfg: Config):
+        handler = type("BoundHandler", (Handler,), {})
+        handler.cfg = cfg
+        return handler
+
+
+    def main():
+        logging.basicConfig(
+            level=os.environ.get("LOG_LEVEL", "INFO"),
+            format="%(asctime)s %(levelname)s opencode-receiver %(message)s",
+        )
+        cfg = Config()
+        server = ThreadingHTTPServer(("0.0.0.0", cfg.port), build_handler(cfg))
+        LOG.info("receiver à l'écoute sur :%s (POST /plane, /healthz, /readyz)", cfg.port)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+
+
+    if __name__ == "__main__":
+        main()
+  routes.json: |
+    {
+      "b27288a2-b5d5-4f03-9577-bd62e1add584": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/gitops"
+      },
+      "OPS": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/gitops"
+      },
+      "_default": null
+    }
