@@ -285,7 +285,16 @@ data:
         static = {
             "pod": "http://opencode.opencode.svc:4096",
             "lsis-1": "http://10.2.248.32:4096",
-            "lsis-2": "http://10.2.248.31:4096",
+            # lsis-2 : le serveur nominatif est l'UNITE SYSTEME opencode.service, seule a
+            # porter EnvironmentFile=/etc/opencode/opencode.env (sa ligne PATH= rend node/ npx visibles
+            # par execvp et emporte les secrets des MCP). Mesure 2026-12-15 : 4097 =
+            # unite systeme (12 MCP enfants vivants, dont node et java) ; 4096 = unite
+            # user opencode-serve.service sans EnvironmentFile (0 nvm dans son PATH, 0
+            # secret, MCP node mourants) -> en cours de decommissionnement (OPS-18).
+            # Credential : le mot de passe de cette unite vient de gopass secrets/env ;
+            # dispatch/lsis-2 a ete aligne dessus (sha12 1a491f36f9b8, 14 car) -- ne pas
+            # le "reparer" avec la credential aleatoire de 4096.
+            "lsis-2": "http://10.2.248.31:4097",
             "pcgpu": "http://10.2.248.31:14096",  # relais local -> tunnel GPU
         }
         if machine in static:
