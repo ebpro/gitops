@@ -541,8 +541,39 @@ data:
                     return len(rows) > 0
             return False
 
+        def has_messages(self, session_id):
+            """Sonde de self-heal : la session a-t-elle AU MOINS un message ?
+            Retourne True/False, ou None si l'état est INCONNU (status != 200,
+            corps non parseable) — None n'est PAS False : on ne retente pas une
+            livraison sur une réponse illisible. Forme réelle opencode v2.5.1 :
+            {"data": [...]} (data vide mesuré sur la session OPS-12) ; la forme
+            nue `[...]` reste acceptée."""
+            status, body = self.t(
+                self.base_url
+                + "/api/session/"
+                + urllib.parse.quote(session_id)
+                + "/message",
+                "GET",
+                self._hdr(),
+                None,
+                self.cfg.http_timeout,
+            )
+            if status != 200:
+                return None
+            parsed = _safe_json(body)
+            if isinstance(parsed, dict):
+                data = parsed.get("data")
+                if isinstance(data, list):
+                    return len(data) > 0
+                return None
+            if isinstance(parsed, list):
+                return len(parsed) > 0
+            return None
+
         # NOTE (anti-goal / perf) : on ne lit JAMAIS /message (transcript complet,
         # mesuré 181 566 o pour 50 messages) — interdit dans la card et inutile.
+        # EXCEPTION bornée : has_messages() ne lit que la PRÉSENCE de messages
+        # (le compteur de la liste), jamais le contenu ni le transcript.
 
 
     def _safe_json(body: bytes):
@@ -647,7 +678,8 @@ data:
         """Gabarit initial d'une fenêtre. (La metadata de session N'EST PAS
         relisible — cf docstring — ce dict n'est que l'état « jamais vu » ; le
         ledger réel est le store en mémoire `Ledger`.)"""
-        return {"plane_comment_uuid": None, "dispatches": [], "last_card": 0}
+        return {"plane_comment_uuid": None, "dispatches": [], "last_card": 0,
+                "prompted": False, "title": None}
 
 
     def _dispatches_in_window(meta, now) -> int:
@@ -828,12 +860,14 @@ data:
         fresh = gstatus != 200 or not isinstance(session, dict)
         existing_comment = meta.get("plane_comment_uuid")
         ledger_title = meta.get("title")
+        prompted = bool(meta.get("prompted"))
+        heal_dispatch = False  # self-heal du prompt initial : compte dans le cap 3/h
 
         if fresh:
             if not can_dispatch(meta, now):
                 LOG.info("cap 3/h atteint pour %s -> dispatch ignoré", ticket_key)
                 return Result(429, "dispatch-cap")
-            prompt_id = f"ops-{event.sequence_id}-dispatch"
+            prompt_id = prompt_identity(ticket_key, event.sequence_id)
             prompt_text = _dispatch_prompt(ticket_key, directory, route, event)
             title = session_title(
                 plane, project_uuid, wi_uuid, event.project_identifier,
@@ -857,12 +891,40 @@ data:
             LOG.info("create session %s (machine %s) -> HTTP %s",
                      _short(session_id), machine, cstatus)
             ledger_title = title
-            oc.send_prompt(session_id, prompt_id, prompt_text)
+            # Statut du prompt LU : un 4xx (ex. id refusé) laisse prompted=False
+            # pour que le self-heal de la branche updated rattrape au prochain event.
+            prompted = _deliver_prompt(oc, session_id, ticket_key, prompt_id,
+                                       prompt_text)
         else:
+            # Self-heal AVANT le throttle : un event trop rapproché ne doit pas
+            # empêcher le rattrapage d'un prompt initial jamais délivré (session
+            # créée mais 0 message — défaut mesuré en live). Borné aux events.
+            if not prompted:
+                hm = oc.has_messages(session_id)
+                if hm is True:
+                    prompted = True  # déjà livré (livraison antérieure au restart)
+                elif hm is False and can_dispatch(meta, now):
+                    prompt_id = prompt_identity(ticket_key, event.sequence_id)
+                    prompt_text = _dispatch_prompt(ticket_key, directory, route, event)
+                    if _deliver_prompt(oc, session_id, ticket_key, prompt_id,
+                                       prompt_text):
+                        prompted = True
+                        heal_dispatch = True
+                # hm is None (état inconnu) -> rien, retry au prochain event.
             # Rate-limit des PATCH de card (>= 30 s entre deux updates d'une même
             # session) : trop rapproché, on ne réécrit pas Plane, on ack.
             if not should_update_card(meta, now):
                 LOG.info("card %s rafraîchie il y a <30 s -> PATCH ignoré", ticket_key)
+                if prompted != bool(meta.get("prompted")) or heal_dispatch:
+                    disp = list(meta.get("dispatches") or [])
+                    if heal_dispatch:
+                        disp.append(now)
+                    cfg.ledger.put(
+                        session_id,
+                        dict(meta, ticket_key=ticket_key, dispatches=disp,
+                             prompted=prompted, title=ledger_title),
+                        now,
+                    )
                 return Result(200, "throttled")
             # Backfill du titre sur une session PRÉ-EXISTANTE : seulement si elle
             # n'a pas de title ET que le ledger n'a pas déjà enregistré la tentative
@@ -891,7 +953,7 @@ data:
         # Persistance des fenêtres en mémoire (liste bornée à la fenêtre glissante).
         disp = [d for d in (meta.get("dispatches") or [])
                 if (now - float(d)) < DISPATCH_WINDOW]
-        if fresh:
+        if fresh or heal_dispatch:
             disp.append(now)
         cfg.ledger.put(
             session_id,
@@ -901,10 +963,40 @@ data:
                 "dispatches": disp,
                 "last_card": now,
                 "title": ledger_title,
+                "prompted": prompted,
             },
             now,
         )
         return Result(200, "ok" if fresh else "updated")
+
+
+    def prompt_identity(ticket_key: str, sequence_id=None) -> str:
+        """Id de prompt IDEMPOTENT et déterministe par ticket, préfixé `msg_`
+        (l'API opencode v2.5.1 rejette 400 tout id sans ce préfixe — mesuré :
+        « Expected a string starting with "msg_" »). 24 hex alnum, stable pour un
+        même ticket (replay/self-heal renvoient le même id -> jamais de double
+        travail)."""
+        digest = hashlib.sha256(
+            ("ops12:" + ticket_key + ":dispatch").encode("utf-8")
+        ).hexdigest()
+        return "msg_" + digest[:24]
+
+
+    PROMPT_OK_STATUS = (200, 201, 202, 204)
+
+
+    def _deliver_prompt(oc: OpencodeClient, session_id: str, ticket_key: str,
+                        prompt_id: str, prompt_text: str) -> bool:
+        """Envoie le prompt et LIT son statut (l'échec 400 silencieux mesuré en
+        live venait d'un statut ignoré). Retourne True si le serveur a accepté.
+        Logs : id de prompt + ticket + code HTTP, JAMAIS le texte du prompt."""
+        pstatus, _ = oc.send_prompt(session_id, prompt_id, prompt_text)
+        LOG.info("prompt %s (session %s) -> HTTP %s",
+                 prompt_id, _short(session_id), pstatus)
+        if pstatus in PROMPT_OK_STATUS:
+            return True
+        LOG.warning("prompt refusé HTTP %s (ticket %s)", pstatus, ticket_key)
+        return False
 
 
     def _dispatch_prompt(ticket_key, directory, route, event) -> str:
@@ -921,6 +1013,22 @@ data:
         )
 
 
+    def _is_card_html(html) -> bool:
+        """Prédicat STRICT d'identification de NOTRE card : un commentaire de
+        preuve humain/lead qui cite `Preuve <code>agent/…</code>` (ex. <h4>…</h4>
+        <p>Preuve <code>agent/x</code></p>) ne doit JAMAIS être confondu avec elle
+        (défaut mesuré : le scan large « agent/ » + « Preuve » a PATCHé le
+        commentaire 511c8c88 à la place de la vraie carte). La card est produite
+        par render_card : elle COMMENCE par <ul> et porte les libellés exacts
+        `machine&nbsp;:` et `Preuve&nbsp;:`."""
+        s = str(html or "").strip()
+        return (
+            s.startswith("<ul>")
+            and "machine&nbsp;:" in s
+            and "Preuve&nbsp;:" in s
+        )
+
+
     def _ensure_card(plane: PlaneClient, project_uuid, wi_uuid, comment_uuid, card_html):
         """POST au premier dispatch, PATCH sinon. Rate-limit de PATCH géré par
         l'appelant (should_update_card) pour les updates ; ici on écrit."""
@@ -934,8 +1042,7 @@ data:
         if status == 200 and isinstance(body, dict):
             rows = body.get("results", body.get("data", []))
             for row in rows if isinstance(rows, list) else []:
-                if isinstance(row, dict) and "agent/" in str(row.get("comment_html", "")) \
-                        and "Preuve" in str(row.get("comment_html", "")):
+                if isinstance(row, dict) and _is_card_html(row.get("comment_html", "")):
                     cid = _first(row, "id", "comment_id")
                     if cid:
                         plane.patch_comment(project_uuid, wi_uuid, cid, card_html)

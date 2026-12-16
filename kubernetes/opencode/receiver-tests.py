@@ -54,6 +54,9 @@ class FakeTransport:
         self.session_outcomes = {}  # sid -> outcome (GET session)
         self.session_times = {}  # sid -> time dict (GET session)
         self.permissions = {}  # sid -> liste de permissions en attente
+        self.messages = {}  # sid -> liste de messages (GET /message, enveloppé)
+        self.prompt_status = None  # si posé, statut renvoyé par POST /prompt
+        self.comments = []  # résultats de GET /comments/ (plus récents d'abord)
         self.plane_meta_down = False  # simule un échec des GET métadonnées Plane
 
     def __call__(self, url, method, headers, data, timeout):
@@ -71,6 +74,13 @@ class FakeTransport:
             if method == "GET" and url.endswith("/permission"):
                 # Forme RÉELLE opencode v2.5.1 : enveloppée {"data": [...]}.
                 return 200, json.dumps({"data": self.permissions.get(sid, [])}).encode()
+            if method == "GET" and url.endswith("/message"):
+                # Forme RÉELLE opencode v2.5.1 : enveloppée {"data": [...]}
+                # (+ cursor) — mesurée {"data":[],"cursor":{...}}.
+                return 200, json.dumps({
+                    "data": self.messages.get(sid, []),
+                    "cursor": {},
+                }).encode()
             if method == "PATCH":
                 if isinstance(body, dict) and "title" in body and sid:
                     self.session_titles[sid] = body["title"]
@@ -86,6 +96,9 @@ class FakeTransport:
                     return 200, json.dumps({"data": sess}).encode()
                 return 404, b""
             if method == "POST" and url.endswith("/prompt"):
+                if self.prompt_status is not None:
+                    return self.prompt_status, json.dumps(
+                        {"error": "prompt refused"}).encode()
                 return 200, json.dumps({"id": (body or {}).get("id")}).encode()
 
         if url.endswith("/api/session") and method == "POST":
@@ -97,13 +110,14 @@ class FakeTransport:
             return 201, json.dumps({"id": sid}).encode()
 
         # --- Plane ---------------------------------------------------------- #
-        if url.endswith("/comments/"):
-            if method == "GET":
-                return 200, json.dumps({"results": []}).encode()
-            if method == "POST":
+        if "/comments/" in url:
+            tail = url.split("/comments/", 1)[1].strip("/")
+            if method == "GET" and not tail:
+                return 200, json.dumps({"results": self.comments}).encode()
+            if method == "POST" and not tail:
                 return 201, json.dumps({"id": "cmt-uuid-1"}).encode()
             if method == "PATCH":
-                return 200, json.dumps({"id": "cmt-uuid-1"}).encode()
+                return 200, json.dumps({"id": tail or "cmt-uuid-1"}).encode()
 
         if "/work-items/?sequence_id" in url:
             return 200, json.dumps({"results": [{"id": "wi-uuid-1"}]}).encode()
@@ -156,6 +170,23 @@ class FakeTransport:
                     out.append(json.loads(data.decode("utf-8")))
                 except Exception:  # noqa: BLE001
                     pass
+        return out
+
+    def prompt_payloads(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "POST" and url.endswith("/prompt") and data:
+                try:
+                    out.append(json.loads(data.decode("utf-8")))
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
+    def comment_patch_targets(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "PATCH" and "/comments/" in url:
+                out.append(url.split("/comments/", 1)[1].strip("/"))
         return out
 
 
@@ -322,7 +353,8 @@ class HandlerEventTests(CfgFixture):
                    if m == "POST" and u.endswith("/prompt") and d]
         self.assertEqual(len(prompts), 1)
         pid = json.loads(prompts[0].decode())["id"]
-        self.assertEqual(pid, "ops-12-dispatch")
+        self.assertTrue(pid.startswith("msg_"))  # exigence API opencode v2.5.1
+        self.assertEqual(pid, app.prompt_identity("OPS-12", 12))
         # une card POSTee
         self.assertEqual(len(ft.plane_comment_bodies()), 1)
 
@@ -685,6 +717,144 @@ class EnvelopeTests(CfgFixture):
         html = self._card_html(ft)
         self.assertIn("terminé", html)
         self.assertIn("tokens 42", html)
+
+
+# --------------------------------------------------------------------------- #
+# I. Prompt id msg_, dédup carte stricte, self-heal (OPS-12)                   #
+# --------------------------------------------------------------------------- #
+class PromptAndCardFixTests(CfgFixture):
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"name": "In Progress"}}}
+
+    def test_fresh_prompt_id_msg_prefix_stable_after_create(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        pid = prompts[0]["id"]
+        self.assertTrue(pid.startswith("msg_"))
+        self.assertEqual(len(pid), 4 + 24)
+        self.assertEqual(pid, app.prompt_identity("OPS-12", 12))
+        self.assertEqual(app.prompt_identity("OPS-12", 12), pid)
+        # POST /prompt a bien lieu APRÈS le POST /api/session (create)
+        create_idx = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                          if m == "POST" and u.endswith("/api/session"))
+        prompt_idx = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                          if m == "POST" and u.endswith("/prompt"))
+        self.assertLess(create_idx, prompt_idx)
+        # stabilité inter-instance : même ticket -> même id
+        cfg2 = self.make_cfg()
+        ft2 = FakeTransport()
+        app.handle_event(cfg2, self._payload(), transport=ft2, now=2_000_000)
+        self.assertEqual(ft2.prompt_payloads()[0]["id"], pid)
+
+    def test_scan_patches_real_card_never_proof_comment(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        card_html = app.render_card(
+            "lsis-2", "/mnt/hdd/home/bruno/gitops", "en cours",
+            "coût 0.01$ · tokens 42 · outcome -",
+            app.public_link(cfg, "lsis-2", "ses_x"), "OPS-12",
+        )
+        # Le commentaire de preuve est PLUS RÉCENT (premier de la liste) que la
+        # vraie carte et cite la ligne Preuve -> l'ancien prédicat le matchait.
+        ft.comments = [
+            {"id": "proof-uuid",
+             "comment_html": "<h4>Proof</h4><p>Preuve <code>agent/OPS-12</code></p>"},
+            {"id": "card-uuid", "comment_html": card_html},
+        ]
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        targets = ft.comment_patch_targets()
+        self.assertEqual(targets, ["card-uuid"])
+        self.assertNotIn("proof-uuid", targets)
+
+    def test_no_card_comment_creates_new_comment(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()  # aucun commentaire existant
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(ft.comment_patch_targets(), [])
+        self.assertEqual(len(ft.plane_comment_bodies()), 1)
+
+    def test_is_card_html_predicate(self):
+        card = app.render_card("lsis-2", "/tmp", "en cours", "-",
+                               "https://opencode-lsis-2.ebruno.fr/", "OPS-12")
+        self.assertTrue(app._is_card_html(card))
+        proof = "<h4>Proof</h4><p>Preuve <code>agent/OPS-12</code></p>"
+        self.assertFalse(app._is_card_html(proof))
+        self.assertFalse(app._is_card_html(""))
+        self.assertFalse(app._is_card_html(None))
+        self.assertFalse(app._is_card_html("<ul><li>machine&nbsp;: x</li></ul>"))
+
+    def test_selfheal_sends_initial_prompt_once_on_existing_session(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)  # session pré-existante, 0 message
+        ft.session_titles[sid] = "T"
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        self.assertTrue(prompts[0]["id"].startswith("msg_"))
+        self.assertEqual(prompts[0]["id"], app.prompt_identity("OPS-12", 12))
+        self.assertTrue(cfg.ledger.get(sid, 1_000_000).get("prompted"))
+        # le transport porte maintenant des messages -> plus aucun envoi
+        ft.messages[sid] = [{"id": "msg_1"}]
+        res2 = app.handle_event(cfg, self._payload(), transport=ft,
+                                now=1_000_060)
+        self.assertEqual(res2.note, "updated")
+        self.assertEqual(len(ft.prompt_payloads()), 1)
+
+    def test_selfheal_no_prompt_when_messages_already_present(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        ft.messages[sid] = [{"id": "msg_existing"}]
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(ft.prompt_payloads(), [])
+        self.assertTrue(cfg.ledger.get(sid, 1_000_000).get("prompted"))
+
+    def test_fresh_prompt_400_then_next_event_selfheals_before_throttle(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.prompt_status = 400
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "ok")
+        sid = app.derive_session_id("OPS-12")
+        self.assertFalse(cfg.ledger.get(sid, 1_000_000).get("prompted"))
+        self.assertEqual(len(ft.prompt_payloads()), 1)
+        ft.prompt_status = None
+        # event suivant dans la fenêtre throttle 30 s : self-heal AVANT throttle
+        res2 = app.handle_event(cfg, self._payload(), transport=ft,
+                                now=1_000_010)
+        self.assertEqual(res2.note, "throttled")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[0]["id"], prompts[1]["id"])  # id idempotent
+        self.assertTrue(cfg.ledger.get(sid, 1_000_010).get("prompted"))
+
+    def test_has_messages_envelope_bare_and_error(self):
+        cfg = self.make_cfg()
+
+        def mk(status, payload):
+            def t(url, method, headers, data, timeout):
+                return status, json.dumps(payload).encode()
+            return app.OpencodeClient(cfg, t, "http://oc.test", "fake-pw")
+
+        self.assertFalse(mk(200, {"data": [], "cursor": {}}).has_messages("ses_x"))
+        self.assertTrue(mk(200, {"data": [{"id": "msg_1"}]}).has_messages("ses_x"))
+        self.assertFalse(mk(200, []).has_messages("ses_x"))
+        self.assertTrue(mk(200, [{"id": "m"}]).has_messages("ses_x"))
+        self.assertIsNone(mk(500, {"data": [{"id": "m"}]}).has_messages("ses_x"))
+        self.assertIsNone(mk(200, "not-a-list").has_messages("ses_x"))
+        self.assertIsNone(mk(200, {"weird": 1}).has_messages("ses_x"))
 
 
 if __name__ == "__main__":
