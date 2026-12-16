@@ -51,6 +51,9 @@ class FakeTransport:
         self.calls = []  # (method, url, headers, data)
         self.sessions = set()
         self.session_titles = {}  # sid -> titre (PATCH/POST /api/session)
+        self.session_outcomes = {}  # sid -> outcome (GET session)
+        self.session_times = {}  # sid -> time dict (GET session)
+        self.permissions = {}  # sid -> liste de permissions en attente
         self.plane_meta_down = False  # simule un échec des GET métadonnées Plane
 
     def __call__(self, url, method, headers, data, timeout):
@@ -66,7 +69,8 @@ class FakeTransport:
         if "/api/session/" in url:
             sid = url.split("/api/session/")[1].split("/")[0]
             if method == "GET" and url.endswith("/permission"):
-                return 200, json.dumps([]).encode()
+                # Forme RÉELLE opencode v2.5.1 : enveloppée {"data": [...]}.
+                return 200, json.dumps({"data": self.permissions.get(sid, [])}).encode()
             if method == "PATCH":
                 if isinstance(body, dict) and "title" in body and sid:
                     self.session_titles[sid] = body["title"]
@@ -74,10 +78,12 @@ class FakeTransport:
             if method == "GET":  # retrieve session
                 if sid in self.sessions:
                     sess = {"id": sid, "cost": 0.0123, "tokens": {"total": 42},
-                            "outcome": None, "time": {}}
+                            "outcome": self.session_outcomes.get(sid),
+                            "time": self.session_times.get(sid, {})}
                     if sid in self.session_titles:
                         sess["title"] = self.session_titles[sid]
-                    return 200, json.dumps(sess).encode()
+                    # Forme RÉELLE opencode v2.5.1 : enveloppée {"data": {...}}.
+                    return 200, json.dumps({"data": sess}).encode()
                 return 404, b""
             if method == "POST" and url.endswith("/prompt"):
                 return 200, json.dumps({"id": (body or {}).get("id")}).encode()
@@ -587,6 +593,98 @@ class SessionTitleTests(CfgFixture):
         self.assertEqual(res.note, "updated")
         self.assertEqual(ft.session_title_patches(sid), [])
         self.assertEqual(ft.session_titles[sid], "Titre déjà posé")
+
+
+# --------------------------------------------------------------------------- #
+# H. Enveloppe réelle opencode v2.5.1 {"data": ...} (OPS-12)                   #
+# --------------------------------------------------------------------------- #
+class EnvelopeTests(CfgFixture):
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12}}
+
+    def _card_html(self, ft):
+        bodies = ft.plane_comment_bodies()
+        self.assertTrue(bodies)
+        return json.loads(bodies[-1].decode("utf-8"))["comment_html"]
+
+    def test_get_session_unwraps_data_and_accepts_bare(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        oc = app.OpencodeClient(cfg, ft, "http://oc.test", "fake-pw")
+        status, sess = oc.get_session(sid)
+        self.assertEqual(status, 200)
+        self.assertEqual(sess.get("id"), sid)
+        self.assertEqual(sess.get("title"), "T")
+
+        # forme nue : comportement inchangé
+        def bare(url, method, headers, data, timeout):
+            return 200, json.dumps({"id": "bare", "cost": 1}).encode()
+
+        oc2 = app.OpencodeClient(cfg, bare, "http://oc.test", "fake-pw")
+        status2, sess2 = oc2.get_session("x")
+        self.assertEqual(status2, 200)
+        self.assertEqual(sess2, {"id": "bare", "cost": 1})
+
+    def test_permission_envelope_true_and_bare_false(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.permissions[sid] = [{"id": "x"}]
+        oc = app.OpencodeClient(cfg, ft, "http://oc.test", "fake-pw")
+        self.assertTrue(oc.pending_permissions(sid))
+        ft.permissions[sid] = []
+        self.assertFalse(oc.pending_permissions(sid))
+
+    def test_enveloped_session_with_title_no_backfill_patch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "Titre existant"
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(ft.session_title_patches(sid), [])
+        self.assertEqual(ft.session_titles[sid], "Titre existant")
+
+    def test_enveloped_session_without_title_backfill_once(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)  # enveloppée sans title
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(len(ft.session_title_patches(sid)), 1)
+        res2 = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_060)
+        self.assertEqual(res2.note, "updated")
+        self.assertEqual(len(ft.session_title_patches(sid)), 1)
+
+    def test_wrapped_pending_permission_marks_card_blocked(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        ft.permissions[sid] = [{"id": "x"}]
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        html = self._card_html(ft)
+        self.assertIn("BLOQUÉ (permission en attente)", html)
+
+    def test_wrapped_session_feeds_state_and_cost(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        ft.session_outcomes[sid] = "completed"
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        html = self._card_html(ft)
+        self.assertIn("terminé", html)
+        self.assertIn("tokens 42", html)
 
 
 if __name__ == "__main__":

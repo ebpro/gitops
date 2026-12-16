@@ -455,7 +455,14 @@ data:
                 None,
                 self.cfg.http_timeout,
             )
-            return status, _safe_json(body)
+            parsed = _safe_json(body)
+            # Forme RÉELLE mesurée opencode v2.5.1 : {"data": {...}} (enveloppé).
+            # On déballer si et seulement si dict avec data dict ; la forme nue
+            # (mocks/tests antérieurs) reste acceptée telle quelle.
+            if status == 200 and isinstance(parsed, dict) \
+                    and isinstance(parsed.get("data"), dict):
+                return status, parsed["data"]
+            return status, parsed
 
         def create_session(self, session_id, directory, agent, model, metadata,
                            title=None):
@@ -521,10 +528,15 @@ data:
             )
             if status != 200:
                 return False
-            if isinstance(body, list):
-                return len(body) > 0
-            if isinstance(body, dict):
-                rows = body.get("results", body.get("permissions"))
+            parsed = _safe_json(body)
+            if isinstance(parsed, list):
+                return len(parsed) > 0
+            if isinstance(parsed, dict):
+                # Forme RÉELLE mesurée opencode v2.5.1 : {"data": [...]}.
+                data = parsed.get("data")
+                if isinstance(data, list):
+                    return len(data) > 0
+                rows = parsed.get("results", parsed.get("permissions"))
                 if isinstance(rows, list):
                     return len(rows) > 0
             return False
