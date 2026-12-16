@@ -215,6 +215,9 @@ class Event:
         self.state_name = _first(self.data, "state_name", "stateName")
         if self.state_name is None and isinstance(self.data.get("state"), dict):
             self.state_name = self.data["state"].get("name")
+        # Hint défensif pour le titre de session : le payload webhook peut
+        # porter le nom du ticket (champ externe non garanti) -> sinon lookup.
+        self.name = _first(self.data, "name", "title")
 
     def ticket_key(self, slug: str) -> str:
         seq = self.sequence_id if self.sequence_id is not None else "?"
@@ -358,6 +361,42 @@ class PlaneClient:
         )
         return status, _safe_json(body)
 
+    def get_project_identifier(self, project_uuid):
+        """Code humain du projet (« OPS ») lu sur la ressource projet Plane.
+        Le webhook réel ne porte pas toujours `project_identifier` -> lookup.
+        Tout échec (status != 200, corps non dict, exception) -> None."""
+        url = (
+            f"{self.cfg.plane_api_base}/workspaces/{self.cfg.plane_workspace}"
+            f"/projects/{project_uuid}/"
+        )
+        try:
+            status, body = self.t(
+                url, "GET", self._hdr(), None, self.cfg.http_timeout
+            )
+        except Exception:
+            return None
+        parsed = _safe_json(body)
+        if status != 200 or not isinstance(parsed, dict):
+            return None
+        val = parsed.get("identifier")
+        return str(val) if val not in (None, "") else None
+
+    def get_workitem_name(self, project_uuid, wi_uuid):
+        """Nom du work-item (« Route Plane webhooks… ») pour le titre de
+        session. Même contrat défensif : tout échec -> None."""
+        url = self.base(project_uuid, wi_uuid) + "/"
+        try:
+            status, body = self.t(
+                url, "GET", self._hdr(), None, self.cfg.http_timeout
+            )
+        except Exception:
+            return None
+        parsed = _safe_json(body)
+        if status != 200 or not isinstance(parsed, dict):
+            return None
+        val = parsed.get("name")
+        return str(val) if val not in (None, "") else None
+
     def resolve_workitem_uuid(self, project_uuid, sequence_id):
         """Fallback quand `data.id` n'est pas un uuid : lookup par sequence_id
         (accepté « une lookup par event » par le contrat, section C)."""
@@ -394,12 +433,15 @@ class OpencodeClient:
         )
         return status, _safe_json(body)
 
-    def create_session(self, session_id, directory, agent, model, metadata):
+    def create_session(self, session_id, directory, agent, model, metadata,
+                       title=None):
         payload = {
             "id": session_id,
             "location": {"directory": directory},
             "metadata": metadata,
         }
+        if title:
+            payload["title"] = title
         if agent:
             payload["agent"] = agent
         if model:
@@ -409,6 +451,19 @@ class OpencodeClient:
         status, body = self.t(
             self.base_url + "/api/session",
             "POST",
+            {**self._hdr(), "Content-Type": "application/json"},
+            json.dumps(payload).encode("utf-8"),
+            self.cfg.http_timeout,
+        )
+        return status, _safe_json(body)
+
+    def set_title(self, session_id, title):
+        """Backfill du titre d'une session EXISTANTE (PATCH /api/session/{id}).
+        Best-effort : l'appelant ignore le status et logge sans valeur sensible."""
+        payload = {"title": title}
+        status, body = self.t(
+            self.base_url + "/api/session/" + urllib.parse.quote(session_id),
+            "PATCH",
             {**self._hdr(), "Content-Type": "application/json"},
             json.dumps(payload).encode("utf-8"),
             self.cfg.http_timeout,
@@ -479,13 +534,19 @@ def derive_session_id(ticket_key: str) -> str:
 
 def render_card(machine, directory, state, cost_info, public_link, ticket_key) -> str:
     """Card Plane : HTML de 6 lignes max (li). Aucune credential, aucun token,
-    aucun transcript. `cost_info` est déjà une chaîne pré-formatée (numbers)."""
+    aucun transcript. `cost_info` est déjà une chaîne pré-formatée (numbers).
+    Sur la ligne `lien`, un deep-link session (contient `/server/`) reçoit un
+    libellé court « ouvrir la session » (href intact) ; sinon l'URL brute."""
+    if "/server/" in str(public_link):
+        link_html = f"<a href=\"{_esc(public_link)}\">ouvrir la session</a>"
+    else:
+        link_html = f"<a href=\"{_esc(public_link)}\">{_esc(public_link)}</a>"
     lines = [
         f"machine&nbsp;: <code>{_esc(machine)}</code>",
         f"dossier&nbsp;: <code>{_esc(directory)}</code>",
         f"état&nbsp;: <strong>{_esc(state)}</strong>",
         f"dépense&nbsp;: {_esc(cost_info)}",
-        f"lien&nbsp;: <a href=\"{_esc(public_link)}\">{_esc(public_link)}</a>",
+        f"lien&nbsp;: {link_html}",
         f"Preuve&nbsp;: <code>agent/{_esc(ticket_key)}</code>",
     ]
     return "<ul>" + "".join(f"<li>{ln}</li>" for ln in lines) + "</ul>"
@@ -616,13 +677,46 @@ def can_dispatch(meta, now) -> bool:
     return _dispatches_in_window(meta, now) < DISPATCH_CAP
 
 
+def _b64url(text: str) -> str:
+    """base64url UTF-8 SANS padding — forme exacte du `serverKey` du bundle SPA
+    opencode (b64url(decode(p)) === p exigé par le parseur de route)."""
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+
 def public_link(cfg: Config, machine: str, session_id: str) -> str:
-    # TODO(deep-link): le bundle SPA montre une forme /server/<id>/session/<sid>
-    # mais le path profond exact N'A PAS été vérifié -> on n'invente pas. On
-    # émet l'hôte racine public (SSO) que l'humain navigue réellement ; le lien
-    # reste mono-ligne et sans credential. La session_id est consignée dans la
-    # metadata, pas dans l'URL.
-    return cfg.public_host_template.format(machine=machine)
+    """Lien de la card. Origine = scheme://netloc de l'hôte public (même si la
+    template portait un path, on ne garde que l'origine — le `serverKey` SPA
+    est `location.origin` sans slash final). Sans session_id (machine non
+    configurée) -> racine publique. Sinon deep-link SPA vérifié :
+    /server/<b64url(origin)>/session/<session_id>. Jamais de credential."""
+    host = cfg.public_host_template.format(machine=machine)
+    parts = urllib.parse.urlsplit(host)
+    if parts.scheme and parts.netloc:
+        origin = f"{parts.scheme}://{parts.netloc}"
+    else:
+        origin = host.rstrip("/")
+    if not session_id:
+        return origin + "/"
+    return f"{origin}/server/{_b64url(origin)}/session/{session_id}"
+
+
+def session_title(plane, project_uuid, wi_uuid, identifier_hint, sequence_id,
+                  name_hint, ticket_key) -> str:
+    """Titre parlant de la session : « <CODE>-<seq> — <nom du ticket> », tronqué
+    à 120 caractères. Le code humain vient du hint payload s'il existe, sinon
+    d'un lookup projet Plane ; le nom du hint sinon du lookup work-item. Tout
+    échec / exception -> fallback `code` (jamais ticket_key nu si ident+seq
+    connus ; jamais lever)."""
+    code = ticket_key
+    try:
+        identifier = identifier_hint or plane.get_project_identifier(project_uuid)
+        if identifier and sequence_id is not None:
+            code = f"{identifier}-{sequence_id}"
+        name = name_hint or plane.get_workitem_name(project_uuid, wi_uuid)
+        title = f"{code} — {name}" if name else code
+        return str(title)[:120]
+    except Exception:
+        return str(code)[:120]
 
 
 # --------------------------------------------------------------------------- #
@@ -697,6 +791,7 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
     gstatus, session = oc.get_session(session_id)
     fresh = gstatus != 200 or not isinstance(session, dict)
     existing_comment = meta.get("plane_comment_uuid")
+    ledger_title = meta.get("title")
 
     if fresh:
         if not can_dispatch(meta, now):
@@ -704,6 +799,10 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
             return Result(429, "dispatch-cap")
         prompt_id = f"ops-{event.sequence_id}-dispatch"
         prompt_text = _dispatch_prompt(ticket_key, directory, route, event)
+        title = session_title(
+            plane, project_uuid, wi_uuid, event.project_identifier,
+            event.sequence_id, event.name, ticket_key,
+        )
         # metadata = bookkeeping INFORMATIF (opaque à opencode, non relisible au
         # GET) : elle reste utile pour un humain qui inspecterait la session, et
         # ne porte AUCUN secret (ni mot de passe, ni token).
@@ -716,10 +815,12 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
             "source": "ops-12-receiver",
         }
         cstatus, _ = oc.create_session(
-            session_id, directory, route.get("agent"), route.get("model"), bookkeeping
+            session_id, directory, route.get("agent"), route.get("model"),
+            bookkeeping, title=title,
         )
         LOG.info("create session %s (machine %s) -> HTTP %s",
                  _short(session_id), machine, cstatus)
+        ledger_title = title
         oc.send_prompt(session_id, prompt_id, prompt_text)
     else:
         # Rate-limit des PATCH de card (>= 30 s entre deux updates d'une même
@@ -727,6 +828,20 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
         if not should_update_card(meta, now):
             LOG.info("card %s rafraîchie il y a <30 s -> PATCH ignoré", ticket_key)
             return Result(200, "throttled")
+        # Backfill du titre sur une session PRÉ-EXISTANTE : seulement si elle
+        # n'a pas de title ET que le ledger n'a pas déjà enregistré la tentative
+        # (idempotence ; la fenêtre ledger évite un PATCH à chaque event).
+        existing_title = session.get("title") if isinstance(session, dict) else None
+        if not existing_title:
+            title = session_title(
+                plane, project_uuid, wi_uuid, event.project_identifier,
+                event.sequence_id, event.name, ticket_key,
+            )
+            if title and meta.get("title") != title:
+                tstatus, _ = oc.set_title(session_id, title)
+                LOG.info("backfill title session %s -> HTTP %s",
+                         _short(session_id), tstatus)
+                ledger_title = title
 
     # État courant pour la card.
     has_perm = oc.pending_permissions(session_id)
@@ -749,6 +864,7 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
             "plane_comment_uuid": comment_uuid,
             "dispatches": disp,
             "last_card": now,
+            "title": ledger_title,
         },
         now,
     )

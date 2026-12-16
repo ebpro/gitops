@@ -13,6 +13,7 @@ Lancement :  python3 kubernetes/opencode/receiver-tests.py
 import importlib.util
 import json
 import os
+import re
 import tempfile
 import unittest
 
@@ -49,6 +50,8 @@ class FakeTransport:
     def __init__(self):
         self.calls = []  # (method, url, headers, data)
         self.sessions = set()
+        self.session_titles = {}  # sid -> titre (PATCH/POST /api/session)
+        self.plane_meta_down = False  # simule un échec des GET métadonnées Plane
 
     def __call__(self, url, method, headers, data, timeout):
         self.calls.append((method, url, dict(headers), data))
@@ -64,10 +67,16 @@ class FakeTransport:
             sid = url.split("/api/session/")[1].split("/")[0]
             if method == "GET" and url.endswith("/permission"):
                 return 200, json.dumps([]).encode()
+            if method == "PATCH":
+                if isinstance(body, dict) and "title" in body and sid:
+                    self.session_titles[sid] = body["title"]
+                return 200, json.dumps({"id": sid}).encode()
             if method == "GET":  # retrieve session
                 if sid in self.sessions:
                     sess = {"id": sid, "cost": 0.0123, "tokens": {"total": 42},
                             "outcome": None, "time": {}}
+                    if sid in self.session_titles:
+                        sess["title"] = self.session_titles[sid]
                     return 200, json.dumps(sess).encode()
                 return 404, b""
             if method == "POST" and url.endswith("/prompt"):
@@ -77,6 +86,8 @@ class FakeTransport:
             sid = (body or {}).get("id")
             if sid:
                 self.sessions.add(sid)
+                if isinstance(body, dict) and body.get("title"):
+                    self.session_titles[sid] = body["title"]
             return 201, json.dumps({"id": sid}).encode()
 
         # --- Plane ---------------------------------------------------------- #
@@ -91,6 +102,22 @@ class FakeTransport:
         if "/work-items/?sequence_id" in url:
             return 200, json.dumps({"results": [{"id": "wi-uuid-1"}]}).encode()
 
+        path = url.split("?")[0]
+        if method == "GET" and re.search(r"/projects/[^/]+/$", path) \
+                and "/work-items/" not in path:
+            if self.plane_meta_down:
+                return 500, b""
+            return 200, json.dumps({"identifier": "OPS", "name": "Operations"}).encode()
+
+        if method == "GET" and re.search(r"/work-items/[^/]+/$", path):
+            if self.plane_meta_down:
+                return 500, b""
+            return 200, json.dumps({
+                "id": "wi-uuid-1",
+                "sequence_id": 12,
+                "name": "Route Plane webhooks to a per-machine opencode session",
+            }).encode()
+
         return 500, json.dumps({"error": "unhandled " + url}).encode()
 
     # helpers d'assertion ---------------------------------------------------- #
@@ -103,6 +130,27 @@ class FakeTransport:
 
     def opencode_called(self):
         return any(("/api/session" in u) for _m, u, _h, _d in self.calls)
+
+    def session_title_patches(self, sid=None):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method != "PATCH" or "/api/session/" not in url:
+                continue
+            this_sid = url.split("/api/session/")[1].split("/")[0]
+            if sid is not None and this_sid != sid:
+                continue
+            out.append((this_sid, data))
+        return out
+
+    def session_create_payloads(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "POST" and url.endswith("/api/session") and data:
+                try:
+                    out.append(json.loads(data.decode("utf-8")))
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
 
 
 class CfgFixture(unittest.TestCase):
@@ -385,6 +433,160 @@ class WindowTests(unittest.TestCase):
         # second dispatch quasi immediate sur la MEME session -> throttle
         res = app.handle_event(cfg, payload, transport=ft, now=1_000_005)
         self.assertEqual(res.note, "throttled")
+
+
+# --------------------------------------------------------------------------- #
+# G. Deep-link session + titre parlant (OPS-12)                                #
+# --------------------------------------------------------------------------- #
+DEEP_ORIGIN = "https://opencode-lsis-2.ebruno.fr"
+DEEP_SERVER_KEY = "aHR0cHM6Ly9vcGVuY29kZS1sc2lzLTIuZWJydW5vLmZy"
+FIXTURE_NAME = "Route Plane webhooks to a per-machine opencode session"
+
+
+class DeepLinkTests(CfgFixture):
+    def test_public_link_deep_link_with_session_id(self):
+        cfg = self.make_cfg()
+        link = app.public_link(cfg, "lsis-2", "ses_x")
+        self.assertEqual(
+            link,
+            f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/session/ses_x",
+        )
+
+    def test_public_link_empty_session_id_is_root(self):
+        cfg = self.make_cfg()
+        self.assertEqual(app.public_link(cfg, "lsis-2", ""), DEEP_ORIGIN + "/")
+
+    def test_public_link_strips_path_from_host_template(self):
+        cfg = self.make_cfg()
+        cfg.public_host_template = "https://opencode-{machine}.ebruno.fr/some/path"
+        link = app.public_link(cfg, "lsis-2", "ses_x")
+        self.assertTrue(link.startswith(f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/"))
+
+    def test_card_deep_link_six_lines_and_short_label(self):
+        cfg = self.make_cfg()
+        link = app.public_link(cfg, "lsis-2", "ses_x")
+        html = app.render_card("lsis-2", "/mnt/hdd/home/bruno/gitops", "en cours",
+                               "coût 0.01$ · tokens 42 · outcome -", link, "OPS-12")
+        self.assertEqual(html.count("<li>"), 6)
+        self.assertEqual(html.count("</li>"), 6)
+        self.assertIn(f'href="{link}"', html)
+        self.assertIn("ouvrir la session", html)
+
+    def test_card_contains_deep_link_after_dispatch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "project_identifier": "OPS", "sequence_id": 12}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        sid = app.derive_session_id("OPS-12")
+        bodies = [b.decode("utf-8") for b in ft.plane_comment_bodies()]
+        self.assertTrue(bodies)
+        self.assertIn(
+            f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/session/{sid}", bodies[0]
+        )
+
+
+class SessionTitleTests(CfgFixture):
+    def _payload(self, **extra):
+        data = {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                "project_identifier": "OPS", "sequence_id": 12}
+        data.update(extra)
+        return {"event": "issue.update", "data": data}
+
+    def test_create_session_payload_carries_code_and_name(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertIn(res.note, ("ok", "updated"))
+        payloads = ft.session_create_payloads()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["title"], f"OPS-12 — {FIXTURE_NAME}")
+
+    def test_title_fallback_code_when_plane_metadata_down(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.plane_meta_down = True
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        payloads = ft.session_create_payloads()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["title"], "OPS-12")
+
+    def test_title_fallback_ticket_key_when_identifier_unknown(self):
+        routes = {"pj-uuid-1": {"machine": "lsis-2",
+                                "directory": "/mnt/hdd/home/bruno/gitops",
+                                "title_prefix": "OPS", "agent": None,
+                                "model": None},
+                  "_default": {"no_dispatch": True}}
+        cfg = self.make_cfg(routes_obj=routes)
+        ft = FakeTransport()
+        ft.plane_meta_down = True
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "sequence_id": 12}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        payloads = ft.session_create_payloads()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["title"], "pj-uuid-1-12")
+
+    def test_title_uses_project_lookup_when_identifier_hint_absent(self):
+        routes = {"pj-uuid-1": {"machine": "lsis-2",
+                                "directory": "/mnt/hdd/home/bruno/gitops",
+                                "title_prefix": "OPS", "agent": None,
+                                "model": None},
+                  "_default": {"no_dispatch": True}}
+        cfg = self.make_cfg(routes_obj=routes)
+        ft = FakeTransport()
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "sequence_id": 12}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        payloads = ft.session_create_payloads()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["title"], f"OPS-12 — {FIXTURE_NAME}")
+
+    def test_session_title_truncated_and_hints_avoid_lookup(self):
+        class _NoLookupPlane:
+            def get_project_identifier(self, p):
+                raise AssertionError("lookup projet ne doit pas être appelé")
+
+            def get_workitem_name(self, p, w):
+                raise AssertionError("lookup work-item ne doit pas être appelé")
+
+        t = app.session_title(_NoLookupPlane(), "p", "w", "OPS", 12,
+                              "x" * 300, "OPS-12")
+        self.assertEqual(len(t), 120)
+        self.assertTrue(t.startswith("OPS-12 — "))
+
+    def test_backfill_patches_once_when_existing_session_has_no_title(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)  # session pré-existante, SANS title
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        patches = ft.session_title_patches(sid)
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(
+            json.loads(patches[0][1].decode("utf-8")).get("title"),
+            f"OPS-12 — {FIXTURE_NAME}",
+        )
+        self.assertEqual(ft.session_titles.get(sid), f"OPS-12 — {FIXTURE_NAME}")
+        # même event 60 s plus tard : ledger.title déjà posé -> AUCUN nouveau PATCH
+        res2 = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_060)
+        self.assertEqual(res2.note, "updated")
+        self.assertEqual(len(ft.session_title_patches(sid)), 1)
+
+    def test_no_backfill_patch_when_session_already_has_title(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "Titre déjà posé"
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(ft.session_title_patches(sid), [])
+        self.assertEqual(ft.session_titles[sid], "Titre déjà posé")
 
 
 if __name__ == "__main__":
