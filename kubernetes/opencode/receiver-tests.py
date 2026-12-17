@@ -182,6 +182,18 @@ class FakeTransport:
                     pass
         return out
 
+    def comment_patch_htmls(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "PATCH" and "/comments/" in url and data:
+                try:
+                    out.append(
+                        json.loads(data.decode("utf-8")).get("comment_html", "")
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
     def comment_patch_targets(self):
         out = []
         for method, url, headers, data in self.calls:
@@ -951,6 +963,179 @@ class PromptCodeTests(CfgFixture):
         self.assertIn("OPS-21", text)
         self.assertNotIn("b27288a2", text)
         self.assertNotIn("[dispatch OPS-12]", text)
+
+
+# --------------------------------------------------------------------------- #
+# K. state_from enum réel + watcher fin-de-session (OPS-12)                    #
+# --------------------------------------------------------------------------- #
+class StateFromTests(unittest.TestCase):
+    def test_real_outcome_enum(self):
+        self.assertEqual(app.state_from({"outcome": "succeeded"}, False), "terminé")
+        self.assertEqual(app.state_from({"outcome": "failed"}, False), "échec")
+        self.assertEqual(app.state_from({"outcome": "interrupted"}, False),
+                         "interrompu")
+
+    def test_legacy_and_defaults(self):
+        self.assertEqual(app.state_from({"outcome": "completed"}, False), "terminé")
+        self.assertEqual(app.state_from({"outcome": "done"}, False), "terminé")
+        self.assertEqual(app.state_from({"time": {"completed": 123}}, False),
+                         "terminé")
+        self.assertEqual(app.state_from({"outcome": "canceled"}, False),
+                         "interrompu")
+        self.assertEqual(app.state_from({"outcome": None}, False), "en cours")
+        self.assertEqual(app.state_from({}, False), "en cours")
+        self.assertEqual(app.state_from(None, False), "en cours")
+
+    def test_pending_permission_has_priority(self):
+        self.assertEqual(app.state_from({"outcome": "succeeded"}, True),
+                         "BLOQUÉ (permission en attente)")
+        self.assertEqual(app.state_from({"outcome": "failed"}, True),
+                         "BLOQUÉ (permission en attente)")
+
+
+class WatcherTests(CfgFixture):
+    def _ctx(self, cfg, ft, sid, registered_at=1_000_000):
+        return {
+            "session_id": sid,
+            "machine": "lsis-2",
+            "directory": "/mnt/hdd/home/bruno/gitops",
+            "ticket_key": "OPS-12",
+            "project_uuid": "pj-uuid-1",
+            "wi_uuid": "wi-uuid-1",
+            "base_url": "http://oc.test",
+            "password": "fake-pw",
+            "cfg": cfg,
+            "transport": ft,
+            "registered_at": registered_at,
+        }
+
+    def _seed_ledger(self, cfg, sid, comment_uuid="card-uuid"):
+        cfg.ledger.put(sid, dict(app._meta(None),
+                                 plane_comment_uuid=comment_uuid), 1_000_000)
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12}}
+
+    def test_step_in_progress_no_patch_then_succeeded_patches_and_removes(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_x"
+        ft.sessions.add(sid)  # outcome None -> en cours
+        self._seed_ledger(cfg, sid)
+        self.assertTrue(cfg.watcher.register(self._ctx(cfg, ft, sid)))
+        cfg.watcher.step(now=1_000_010)
+        self.assertEqual(ft.comment_patch_htmls(), [])
+        self.assertIn(sid, cfg.watcher.watched())
+        # outcome terminal -> carte finale PATCHée avec état/coût/tokens/outcome
+        ft.session_outcomes[sid] = "succeeded"
+        cfg.watcher.step(now=1_000_025)
+        htmls = ft.comment_patch_htmls()
+        self.assertEqual(len(htmls), 1)
+        self.assertIn("terminé", htmls[0])
+        self.assertIn("tokens 42", htmls[0])
+        self.assertIn("outcome succeeded", htmls[0])
+        self.assertNotIn(sid, cfg.watcher.watched())
+        calls_after = len(ft.calls)
+        cfg.watcher.step(now=1_000_040)  # 2e step -> plus AUCUN appel
+        self.assertEqual(len(ft.calls), calls_after)
+
+    def test_step_failed_and_interrupted_labels(self):
+        for outcome, label in (("failed", "échec"), ("interrupted", "interrompu")):
+            cfg = self.make_cfg()
+            ft = FakeTransport()
+            sid = "ses_" + outcome
+            ft.sessions.add(sid)
+            ft.session_outcomes[sid] = outcome
+            self._seed_ledger(cfg, sid)
+            cfg.watcher.register(self._ctx(cfg, ft, sid))
+            cfg.watcher.step(now=1_000_010)
+            htmls = ft.comment_patch_htmls()
+            self.assertEqual(len(htmls), 1)
+            self.assertIn(label, htmls[0])
+            self.assertIn(f"outcome {outcome}", htmls[0])
+            self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_step_404_removes_without_patch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_missing"  # absent -> GET 404
+        cfg.watcher.register(self._ctx(cfg, ft, sid))
+        cfg.watcher.step(now=1_000_010)
+        self.assertEqual(ft.comment_patch_htmls(), [])
+        self.assertEqual(ft.comment_patch_targets(), [])
+        self.assertEqual(len(ft.plane_comment_bodies()), 0)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_step_expiry_removes_without_patch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_old"
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"  # même terminale : expirée d'abord
+        cfg.watcher.register(self._ctx(cfg, ft, sid, registered_at=0))
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertEqual(ft.comment_patch_htmls(), [])
+        self.assertEqual(ft.calls, [])  # aucun GET/PATCH pour une veille expirée
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_register_idempotent_and_max(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ctx = self._ctx(cfg, ft, "ses_a")
+        self.assertTrue(cfg.watcher.register(ctx))
+        self.assertTrue(cfg.watcher.register(ctx))
+        self.assertEqual(cfg.watcher.watched(), ["ses_a"])
+        for i in range(app.WATCH_MAX - 1):
+            self.assertTrue(cfg.watcher.register(self._ctx(cfg, ft, f"ses_{i}")))
+        self.assertEqual(len(cfg.watcher.watched()), app.WATCH_MAX)
+        self.assertFalse(cfg.watcher.register(self._ctx(cfg, ft, "ses_extra")))
+        self.assertNotIn("ses_extra", cfg.watcher.watched())
+        # idempotent même quand plein : un id déjà veillé reste accepté
+        self.assertTrue(cfg.watcher.register(ctx))
+
+    def test_handle_event_register_only_when_prompt_accepted(self):
+        payload = self._payload()
+        sid = app.derive_session_id("OPS-12")
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.prompt_status = 400
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        cfg2 = self.make_cfg()
+        ft2 = FakeTransport()
+        app.handle_event(cfg2, payload, transport=ft2, now=1_000_000)
+        self.assertIn(sid, cfg2.watcher.watched())
+
+    def test_selfheal_prompt_accepted_registers_watcher(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)  # pré-existante, 0 message -> self-heal
+        ft.session_titles[sid] = "T"
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(len(ft.prompt_payloads()), 1)
+        self.assertIn(sid, cfg.watcher.watched())
+
+    def test_watcher_end_to_end_after_handle_event(self):
+        # Flux réel : dispatch fresh -> carte POSTée -> session terminée ->
+        # watcher PATCH la MÊME carte (commentaire cmt-uuid-1 du POST).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertIn(sid, cfg.watcher.watched())
+        ft.session_outcomes[sid] = "succeeded"
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.comment_patch_targets(), ["cmt-uuid-1"])
+        htmls = ft.comment_patch_htmls()
+        self.assertIn("terminé", htmls[0])
+        self.assertIn("outcome succeeded", htmls[0])
+        self.assertEqual(htmls[0].count("<li>"), 6)  # card toujours <= 6 lignes
+        self.assertNotIn(sid, cfg.watcher.watched())
 
 
 if __name__ == "__main__":

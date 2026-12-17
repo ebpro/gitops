@@ -95,6 +95,137 @@ data:
 
     LOG = logging.getLogger("opencode-receiver")
 
+    # --------------------------------------------------------------------------- #
+    # Watcher fin-de-session (retour sur le ticket)                                #
+    # --------------------------------------------------------------------------- #
+    WATCH_INTERVAL = 15.0  # s entre deux polls d'une même session
+    WATCH_MAX_SECONDS = 21600.0  # 6 h : au-delà, la veille expire (retirée)
+    WATCH_MAX = 64  # nb max de sessions veillées simultanément
+
+
+    class SessionWatcher:
+        """Veille fin-de-session : après un dispatch ACCEPTÉ (prompt 2xx), poll
+        `GET /api/session/<id>` jusqu'à l'outcome terminal (succeeded/failed/
+        interrupted) puis PATCH la carte Plane avec l'état final (état, coût,
+        tokens, outcome) — le webhook Plane n'arrive plus après la fin, cf défaut
+        mesuré sur OPS-21 (carte figée « en cours · coût 0.0$ · outcome - »).
+
+        Un seul thread daemon, lancé UNIQUEMENT par serve() (jamais par Config ->
+        aucun thread dans les tests unitaires ; les tests appellent step() en
+        synchrone avec un transport factice). Le registre vit sur l'instance
+        Config (cfg.watcher) : une instance par receiver (replicas: 1)."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._ctx_by_session = {}
+            self._thread = None
+
+        def register(self, ctx) -> bool:
+            """Enregistre (idempotent par session_id). Refuse au-delà de WATCH_MAX."""
+            sid = ctx.get("session_id")
+            if not sid:
+                return False
+            with self._lock:
+                if sid in self._ctx_by_session:
+                    return True
+                if len(self._ctx_by_session) >= WATCH_MAX:
+                    LOG.warning("watcher plein (%d) -> session %s non veillée",
+                                WATCH_MAX, _short(sid))
+                    return False
+                entry = dict(ctx)
+                if entry.get("registered_at") is None:
+                    entry["registered_at"] = time.time()
+                self._ctx_by_session[sid] = entry
+                return True
+
+        def watched(self):
+            with self._lock:
+                return list(self._ctx_by_session.keys())
+
+        def remove(self, session_id):
+            with self._lock:
+                self._ctx_by_session.pop(session_id, None)
+
+        def start(self, cfg):
+            """Lance le thread daemon (une seule fois). Appelé par serve() seul."""
+            if self._thread is not None:
+                return
+            self._thread = threading.Thread(
+                target=self._loop, args=(cfg,), name="session-watcher", daemon=True
+            )
+            self._thread.start()
+
+        def _loop(self, cfg):
+            while True:
+                try:
+                    self.step(cfg)
+                except Exception as exc:  # noqa: BLE001 - la boucle ne meurt jamais
+                    LOG.warning("watcher step: %s", type(exc).__name__)
+                time.sleep(WATCH_INTERVAL)
+
+        def step(self, cfg=None, now=None):
+            """Un tour de veille (synchrone, testable). `time.sleep` uniquement
+            dans _loop ; ici aucun sleep."""
+            now = time.time() if now is None else now
+            with self._lock:
+                items = list(self._ctx_by_session.items())
+            for sid, ctx in items:
+                try:
+                    self._step_one(sid, ctx, cfg, now)
+                except Exception as exc:  # noqa: BLE001 - une session ne bloque pas les autres
+                    LOG.warning("watcher %s: %s", _short(sid), type(exc).__name__)
+
+        def _step_one(self, sid, ctx, cfg, now):
+            cfg = cfg or ctx.get("cfg")
+            if (now - float(ctx.get("registered_at", now))) > WATCH_MAX_SECONDS:
+                LOG.warning("veille %s expirée (> %ss) -> retirée",
+                            _short(sid), int(WATCH_MAX_SECONDS))
+                self.remove(sid)
+                return
+            if cfg is None:
+                return
+            transport = ctx.get("transport") or http_transport
+            password = ctx.get("password", "")
+            if isinstance(password, bytes):
+                password = password.decode("utf-8", "replace")
+            oc = OpencodeClient(cfg, transport, ctx.get("base_url", ""), password)
+            status, sess = oc.get_session(sid)
+            if status == 404 or not isinstance(sess, dict):
+                LOG.info("session %s introuvable/illisible (HTTP %s) -> veille arrêtée",
+                         _short(sid), status)
+                self.remove(sid)
+                return
+            outcome = sess.get("outcome")
+            if outcome is None:
+                return  # pas encore terminal : on continue de veiller, pas de PATCH
+            # Session terminée : carte finale construite EXACTEMENT comme handle_event.
+            token = read_bytes_file(cfg.plane_token_path)
+            if not token:
+                LOG.error("planeApiToken absent -> carte finale non écrite (%s)",
+                          _short(sid))
+                return  # reste veillé : retry au tour suivant
+            plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+            has_perm = oc.pending_permissions(sid)
+            state = state_from(sess, has_perm)
+            machine = str(ctx.get("machine", ""))
+            directory = str(ctx.get("directory", ""))
+            ticket_key = str(ctx.get("ticket_key", ""))
+            card = render_card(machine, directory, state, cost_line(sess),
+                               public_link(cfg, machine, sid), ticket_key)
+            meta = cfg.ledger.get(sid, now)
+            comment_uuid = _ensure_card(
+                plane, ctx.get("project_uuid"), ctx.get("wi_uuid"),
+                meta.get("plane_comment_uuid"), card,
+            )
+            cfg.ledger.put(
+                sid,
+                dict(meta, plane_comment_uuid=comment_uuid, last_card=now),
+                now,
+            )
+            LOG.info("session %s terminée (outcome=%s) -> carte mise à jour",
+                     _short(sid), outcome)
+            self.remove(sid)
+
 
     # --------------------------------------------------------------------------- #
     # Configuration                                                                #
@@ -135,6 +266,9 @@ data:
             # Dans les tests chaque Config est isolée : pas d'accumulation croisée
             # entre cas qui partagent le même ticket synthétique OPS-12.
             self.ledger = Ledger()
+            # Veille fin-de-session : simple registre ici (AUCUN thread avant
+            # serve() -> les tests unitaires ne lancent aucun thread).
+            self.watcher = SessionWatcher()
 
 
     # --------------------------------------------------------------------------- #
@@ -657,11 +791,18 @@ data:
         if has_pending_permission:
             return "BLOQUÉ (permission en attente)"
         if isinstance(session, dict):
+            outcome = session.get("outcome")
+            # Enum RÉEL mesuré de l'API opencode v2.5.1 : succeeded | failed |
+            # interrupted (absent tant que la session n'est pas terminale) ; les
+            # formes historiques (completed/done/finished) restent acceptées.
+            if outcome in ("succeeded", "completed", "done", "finished"):
+                return "terminé"
+            if outcome in ("failed", "error"):
+                return "échec"
+            if outcome in ("interrupted", "cancelled", "canceled", "aborted"):
+                return "interrompu"
             time_obj = session.get("time")
             if isinstance(time_obj, dict) and time_obj.get("completed"):
-                return "terminé"
-            outcome = session.get("outcome")
-            if outcome in ("completed", "done", "finished"):
                 return "terminé"
         return "en cours"
 
@@ -916,6 +1057,13 @@ data:
             # pour que le self-heal de la branche updated rattrape au prochain event.
             prompted = _deliver_prompt(oc, session_id, ticket_key, prompt_id,
                                        prompt_text)
+            if prompted:
+                # Veille fin-de-session (retour sur le ticket) : uniquement si le
+                # dispatch a été accepté par opencode.
+                cfg.watcher.register(_watch_ctx(
+                    session_id, machine, directory, ticket_key, project_uuid,
+                    wi_uuid, base, password, cfg, transport, now,
+                ))
         else:
             # Self-heal AVANT le throttle : un event trop rapproché ne doit pas
             # empêcher le rattrapage d'un prompt initial jamais délivré (session
@@ -936,6 +1084,11 @@ data:
                                        prompt_text):
                         prompted = True
                         heal_dispatch = True
+                        cfg.watcher.register(_watch_ctx(
+                            session_id, machine, directory, ticket_key,
+                            project_uuid, wi_uuid, base, password, cfg, transport,
+                            now,
+                        ))
                 # hm is None (état inconnu) -> rien, retry au prochain event.
             # Rate-limit des PATCH de card (>= 30 s entre deux updates d'une même
             # session) : trop rapproché, on ne réécrit pas Plane, on ack.
@@ -995,6 +1148,26 @@ data:
             now,
         )
         return Result(200, "ok" if fresh else "updated")
+
+
+    def _watch_ctx(session_id, machine, directory, ticket_key, project_uuid,
+                   wi_uuid, base_url, password, cfg, transport, now) -> dict:
+        """Contexte de veille fin-de-session pour une session dispatchée. `password`
+        n'est jamais loggé ni mis dans la carte (veille = même credential Basic que
+        le dispatch, en mémoire seulement)."""
+        return {
+            "session_id": session_id,
+            "machine": machine,
+            "directory": directory,
+            "ticket_key": ticket_key,
+            "project_uuid": project_uuid,
+            "wi_uuid": wi_uuid,
+            "base_url": base_url,
+            "password": password,
+            "cfg": cfg,
+            "transport": transport,
+            "registered_at": now,
+        }
 
 
     def prompt_identity(ticket_key: str, sequence_id=None) -> str:
@@ -1173,12 +1346,11 @@ data:
         return handler
 
 
-    def main():
-        logging.basicConfig(
-            level=os.environ.get("LOG_LEVEL", "INFO"),
-            format="%(asctime)s %(levelname)s opencode-receiver %(message)s",
-        )
-        cfg = Config()
+    def serve(cfg: Config):
+        """Démarre le thread daemon du watcher fin-de-session PUIS le serveur HTTP.
+        SEUL chemin qui lance un thread : les tests unitaires ne l'appellent jamais
+        (ils pilotent `cfg.watcher.step(now=...)` en synchrone)."""
+        cfg.watcher.start(cfg)
         server = ThreadingHTTPServer(("0.0.0.0", cfg.port), build_handler(cfg))
         LOG.info("receiver à l'écoute sur :%s (POST /plane, /healthz, /readyz)", cfg.port)
         try:
@@ -1187,6 +1359,15 @@ data:
             pass
         finally:
             server.server_close()
+
+
+    def main():
+        logging.basicConfig(
+            level=os.environ.get("LOG_LEVEL", "INFO"),
+            format="%(asctime)s %(levelname)s opencode-receiver %(message)s",
+        )
+        cfg = Config()
+        serve(cfg)
 
 
     if __name__ == "__main__":
