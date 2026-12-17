@@ -57,6 +57,16 @@ ROUTES = {
         "machine": "lsis-2",
         "directory": "/mnt/hdd/home/bruno/gitops",
     },
+    # Projet Plane de test « GPU dispatch test » (disposable, DoD #3) -> laptop
+    # pc-bruno-gpu via le relais 10.2.248.31:14096 ; dossier DISTANT.
+    "5ca06972-3abf-475f-93d4-b225afb70c1f": {
+        "machine": "pcgpu",
+        "directory": "/home/bruno/gitops",
+    },
+    "GPU": {
+        "machine": "pcgpu",
+        "directory": "/home/bruno/gitops",
+    },
     "_default": None,
 }
 

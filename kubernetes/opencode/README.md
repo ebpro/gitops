@@ -322,11 +322,13 @@ kubectl -n opencode get endpoints opencode-receiver
 {
   "b27288a2-b5d5-4f03-9577-bd62e1add584": {"machine": "lsis-2", "directory": "/mnt/hdd/home/bruno/gitops"},
   "OPS": {"machine": "lsis-2", "directory": "/mnt/hdd/home/bruno/gitops"},
+  "5ca06972-3abf-475f-93d4-b225afb70c1f": {"machine": "pcgpu", "directory": "/home/bruno/gitops"},
+  "GPU": {"machine": "pcgpu", "directory": "/home/bruno/gitops"},
   "_default": null
 }
 ```
 
-- **Source de la table = le dict `ROUTES` de `receiver/gen.py` (L51-61)** : le
+- **Source de la table = le dict `ROUTES` de `receiver/gen.py` (L51-71)** : le
   ConfigMap `opencode-receiver` (clé `routes.json`, montée en
   `/etc/opencode-routes/routes.json`) est ré-émis depuis ce dict. Édition =
   éditer `gen.py` puis le relancer (cf § Tests et génération).
@@ -347,10 +349,12 @@ kubectl -n opencode get endpoints opencode-receiver
 | `pod` | `http://opencode.opencode.svc:4096` | le serveur in-cluster (DNS du svc) |
 | `lsis-1` | `http://10.2.248.32:4096` | nodeIP LAN |
 | `lsis-2` | `http://10.2.248.31:4097` | le serveur nominatif est l'unité **système** `opencode.service` (4097), seule à charger `EnvironmentFile=/etc/opencode/opencode.env` (sa ligne `PATH=` rend node/npx visibles par execvp et emporte les secrets des MCP) ; l'unité user sur 4096 est en décommissionnement (OPS-18). Le mot de passe vient de cette unité ; la clé `dispatch/lsis-2` est alignée dessus — ne pas la « réparer » avec la credential aléatoire de 4096. |
-| `pcgpu` | `http://10.2.248.31:14096` | relais local vers le tunnel ssh du GPU |
+| `pcgpu` | `http://10.2.248.31:14096` | laptop `pc-bruno-gpu` (10.2.251.152) joint par le relais local `10.2.248.31:14096` (socat → tunnel ssh vers le laptop) ; dossier de travail DISTANT `/home/bruno/gitops` ; hôte public `opencode-pcgpu.ebruno.fr`. |
 
 Routage actuel : `OPS` et l'uuid projet `b27288a2-…` → machine `lsis-2`, dossier
-`/mnt/hdd/home/bruno/gitops` ; `_default: null`.
+`/mnt/hdd/home/bruno/gitops` ; `GPU` et l'uuid projet `5ca06972-…` (projet de
+test Plane « GPU dispatch test », disposable, DoD #3) → machine `pcgpu`, dossier
+`/home/bruno/gitops` ; `_default: null`.
 
 ### Secrets
 
