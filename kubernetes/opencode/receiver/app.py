@@ -744,23 +744,38 @@ def public_link(cfg: Config, machine: str, session_id: str) -> str:
     return f"{origin}/server/{_b64url(origin)}/session/{session_id}"
 
 
-def session_title(plane, project_uuid, wi_uuid, identifier_hint, sequence_id,
-                  name_hint, ticket_key) -> str:
-    """Titre parlant de la session : « <CODE>-<seq> — <nom du ticket> », tronqué
-    à 120 caractères. Le code humain vient du hint payload s'il existe, sinon
-    d'un lookup projet Plane ; le nom du hint sinon du lookup work-item. Tout
-    échec / exception -> fallback `code` (jamais ticket_key nu si ident+seq
-    connus ; jamais lever)."""
-    code = ticket_key
+def ticket_code(plane, project_uuid, identifier_hint, sequence_id,
+                ticket_key) -> str:
+    """Code HUMAIN du ticket (« OPS-21 ») : `identifier` = hint payload s'il
+    existe, sinon lookup projet Plane ; code = `<identifier>-<sequence_id>` si
+    les deux sont connus, sinon `ticket_key` (fallback univoque — jamais un
+    fragment d'uuid projet tronqué). Ne lève jamais."""
     try:
         identifier = identifier_hint or plane.get_project_identifier(project_uuid)
         if identifier and sequence_id is not None:
-            code = f"{identifier}-{sequence_id}"
+            return f"{identifier}-{sequence_id}"
+    except Exception:
+        pass
+    return ticket_key
+
+
+def session_title(plane, project_uuid, wi_uuid, identifier_hint, sequence_id,
+                  name_hint, ticket_key, code=None) -> str:
+    """Titre parlant de la session : « <CODE>-<seq> — <nom du ticket> », tronqué
+    à 120 caractères. Le code humain (ticket_code) vient du hint payload s'il
+    existe, sinon d'un lookup projet Plane — réutilisable via `code` quand
+    l'appelant l'a déjà résolu (pas de double lookup) ; le nom du hint sinon du
+    lookup work-item. Tout échec / exception -> fallback `code` (jamais
+    ticket_key nu si ident+seq connus ; jamais lever)."""
+    try:
+        if not code:
+            code = ticket_code(plane, project_uuid, identifier_hint,
+                               sequence_id, ticket_key)
         name = name_hint or plane.get_workitem_name(project_uuid, wi_uuid)
         title = f"{code} — {name}" if name else code
         return str(title)[:120]
     except Exception:
-        return str(code)[:120]
+        return str(code or ticket_key)[:120]
 
 
 # --------------------------------------------------------------------------- #
@@ -838,16 +853,22 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
     ledger_title = meta.get("title")
     prompted = bool(meta.get("prompted"))
     heal_dispatch = False  # self-heal du prompt initial : compte dans le cap 3/h
+    resolved_code = None  # code humain du ticket, résolu une fois et réutilisé
 
     if fresh:
         if not can_dispatch(meta, now):
             LOG.info("cap 3/h atteint pour %s -> dispatch ignoré", ticket_key)
             return Result(429, "dispatch-cap")
         prompt_id = prompt_identity(ticket_key, event.sequence_id)
-        prompt_text = _dispatch_prompt(ticket_key, directory, route, event)
+        resolved_code = ticket_code(
+            plane, project_uuid, event.project_identifier,
+            event.sequence_id, ticket_key,
+        )
+        prompt_text = _dispatch_prompt(ticket_key, directory, route, event,
+                                       code=resolved_code)
         title = session_title(
             plane, project_uuid, wi_uuid, event.project_identifier,
-            event.sequence_id, event.name, ticket_key,
+            event.sequence_id, event.name, ticket_key, code=resolved_code,
         )
         # metadata = bookkeeping INFORMATIF (opaque à opencode, non relisible au
         # GET) : elle reste utile pour un humain qui inspecterait la session, et
@@ -881,7 +902,12 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
                 prompted = True  # déjà livré (livraison antérieure au restart)
             elif hm is False and can_dispatch(meta, now):
                 prompt_id = prompt_identity(ticket_key, event.sequence_id)
-                prompt_text = _dispatch_prompt(ticket_key, directory, route, event)
+                resolved_code = ticket_code(
+                    plane, project_uuid, event.project_identifier,
+                    event.sequence_id, ticket_key,
+                )
+                prompt_text = _dispatch_prompt(ticket_key, directory, route,
+                                               event, code=resolved_code)
                 if _deliver_prompt(oc, session_id, ticket_key, prompt_id,
                                    prompt_text):
                     prompted = True
@@ -910,6 +936,7 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
             title = session_title(
                 plane, project_uuid, wi_uuid, event.project_identifier,
                 event.sequence_id, event.name, ticket_key,
+                code=resolved_code,
             )
             if title and meta.get("title") != title:
                 tstatus, _ = oc.set_title(session_id, title)
@@ -975,15 +1002,20 @@ def _deliver_prompt(oc: OpencodeClient, session_id: str, ticket_key: str,
     return False
 
 
-def _dispatch_prompt(ticket_key, directory, route, event) -> str:
+def _dispatch_prompt(ticket_key, directory, route, event, code=None) -> str:
     """Texte de la session headless : contexte le ticket, n'invente pas d'ordre
     au-delà de « prends en charge ce ticket dans ce dépôt ». L'agent lui-même
-    relit le ticket sur Plane (session = worker, board = mémoire)."""
-    ident = route.get("title_prefix") or ticket_key.split("-")[0]
+    relit le ticket sur Plane (session = worker, board = mémoire).
+
+    Le ticket est nommé par son CODE HUMAIN (`code`, ex. OPS-21) — jamais le
+    nom du receveur (`[dispatch OPS-12]` en dur a induit l'agent headless en
+    erreur le 2026-12-17) ni un fragment d'uuid projet tronqué. Sans `code`
+    résolu, fallback ticket_key (univoque)."""
+    code = code or ticket_key
     état = f", état « {event.state_name} »" if event.state_name else ""
     return (
-        f"[dispatch OPS-12] Ticket {ticket_key} (projet {ident}) — évènement "
-        f"Plane « {event.event_type or 'update'} »{état}. Dépôt de travail : "
+        f"[dispatch] Ticket {code} — évènement Plane "
+        f"« {event.event_type or 'update'} »{état}. Dépôt de travail : "
         f"{directory}. Relis le ticket sur Plane (workspace ebpro), prends-le en "
         f"charge et produis la preuve attendue ; le merge reste HITL (humain)."
     )

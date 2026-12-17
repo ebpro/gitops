@@ -857,5 +857,101 @@ class PromptAndCardFixTests(CfgFixture):
         self.assertIsNone(mk(200, {"weird": 1}).has_messages("ses_x"))
 
 
+# --------------------------------------------------------------------------- #
+# J. Prompt nommé par le code humain (OPS-21), jamais [dispatch OPS-12] ni     #
+#    fragment d'uuid projet (OPS-12)                                           #
+# --------------------------------------------------------------------------- #
+LIVE_PROJECT_UUID = "b27288a2-b5d5-4f03-9577-bd62e1add584"
+
+
+class PromptCodeTests(CfgFixture):
+    def _routes_uuid(self):
+        # Route réelle : le payload live ne porte PAS project_identifier ->
+        # slug = project_uuid, ticket_key = "<uuid>-21".
+        return {
+            LIVE_PROJECT_UUID: {
+                "machine": "lsis-2",
+                "directory": "/mnt/hdd/home/bruno/gitops",
+                "agent": None,
+                "model": None,
+            },
+            "_default": {"no_dispatch": True},
+        }
+
+    def _live_like_payload(self):
+        return {"event": "issue",
+                "data": {"id": "1d9c4c89-9b6c-420b-b02f-0a7c93e1ace8",
+                         "project": LIVE_PROJECT_UUID, "sequence_id": 21,
+                         "state": {"name": "Backlog"}}}
+
+    def test_fresh_prompt_names_human_code_no_uuid_fragment(self):
+        cfg = self.make_cfg(routes_obj=self._routes_uuid())
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._live_like_payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "ok")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        text = prompts[0]["text"]
+        self.assertIn("OPS-21", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+        self.assertNotIn(LIVE_PROJECT_UUID, text)
+        self.assertNotIn("b27288a2", text)
+        self.assertNotIn("(projet ", text)
+        for forbidden in FORBIDDEN:
+            self.assertNotIn(forbidden.decode(), text)
+        # titre toujours <code> — <name>
+        title = ft.session_create_payloads()[0]["title"]
+        self.assertEqual(title, f"OPS-21 — {FIXTURE_NAME}")
+
+    def test_prompt_hint_identifier_used_without_uuid(self):
+        cfg = self.make_cfg()  # route OPS par identifier
+        ft = FakeTransport()
+        payload = {"event": "issue",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "project_identifier": "OPS", "sequence_id": 21}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        text = ft.prompt_payloads()[0]["text"]
+        self.assertIn("OPS-21", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+        self.assertNotIn("pj-uuid-1", text)
+
+    def test_prompt_fallback_ticket_key_when_plane_metadata_down(self):
+        cfg = self.make_cfg(routes_obj=self._routes_uuid())
+        ft = FakeTransport()
+        ft.plane_meta_down = True
+        res = app.handle_event(cfg, self._live_like_payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "ok")
+        text = ft.prompt_payloads()[0]["text"]
+        # fallback univoque : ticket_key complet, jamais tronqué
+        self.assertIn(f"{LIVE_PROJECT_UUID}-21", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+
+    def test_dispatch_prompt_defaults_to_ticket_key_without_code(self):
+        ev = app.Event({"event": "issue", "data": {"state": {"name": "Backlog"}}})
+        text = app._dispatch_prompt("OPS-21", "/repo", {}, ev)
+        self.assertIn("Ticket OPS-21", text)
+        self.assertIn("état « Backlog »", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+
+    def test_selfheal_prompt_uses_human_code(self):
+        cfg = self.make_cfg(routes_obj=self._routes_uuid())
+        ft = FakeTransport()
+        ticket_key = f"{LIVE_PROJECT_UUID}-21"
+        sid = app.derive_session_id(ticket_key)
+        ft.sessions.add(sid)  # session pré-existante, 0 message
+        ft.session_titles[sid] = "T"
+        res = app.handle_event(cfg, self._live_like_payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        text = prompts[0]["text"]
+        self.assertIn("OPS-21", text)
+        self.assertNotIn("b27288a2", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
