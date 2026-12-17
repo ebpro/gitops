@@ -114,6 +114,10 @@ while sleep "$CHECK_INTERVAL"; do
     fi
     if [ "$fails" -ne 0 ]; then log "endpoint recovered"; fi
     fails=0
+    # cooldown exists ONLY to space out resolve retries after a resolve failure
+    # (review P2, 2026-12-17): a stale cooldown would otherwise delay the next
+    # rebuild by RESOLVE_COOLDOWN_CHECKS cycles after recovery.
+    cooldown=0
     continue
   fi
 

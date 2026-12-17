@@ -9,16 +9,18 @@
 #
 # What it does:
 #   1. pre-flight (read-only): resolver must return a node over ssh (run as
-#      the unit's User when root); failure is a WARNING, not a blocker — the
-#      service retries on its own, and a refused install is worse than a
-#      self-healing one.
+#      the unit's User when root) + the autossh binary must be executable;
+#      failures are WARNINGs, not blockers — the service retries on its own,
+#      and a refused install is worse than a self-healing one.
 #   2. backs up the existing /etc/systemd/system/autossh-tunnel.service
 #      (timestamped .bak) — rollback recipe in README.md.
 #   3. installs scripts to /usr/local/libexec/ouranos-tunnel/ and the unit
 #      (same name => drop-in replacement).
 #   4. daemon-reload, enable (idempotent), restart-or-start.
-#   5. post-checks: unit active + http://127.0.0.1:8001/v1/models answers
-#      401/200 (401 = live vLLM rejecting the keyless probe).
+#   5. post-checks: poll (up to ~45 s — the resolver alone can take 25 s on a
+#      slow SMS day) for unit active + http://127.0.0.1:8001/v1/models
+#      answering 401/200 (401 = live vLLM rejecting the keyless probe). On
+#      failure the ERROR line prints the exact rollback command.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,6 +64,19 @@ else
   log "WARNING: installing anyway — the service re-resolves every cycle."
 fi
 
+# --- 1b. pre-flight: autossh binary executable (review P1, 2026-12-17:
+#      /usr/bin/autossh is the dpkg-canonical path on compute-lsis-2, measured
+#      2026-12-17 — /usr/lib/autossh/autossh is the real binary it wraps;
+#      enforce the fact instead of trusting it) ---
+AUTOSSH_BIN="${OURANOS_AUTOSSH:-/usr/bin/autossh}"
+if [ -x "$AUTOSSH_BIN" ]; then
+  log "pre-flight OK: autossh at $AUTOSSH_BIN"
+else
+  log "WARNING: autossh not executable at $AUTOSSH_BIN — the service will"
+  log "WARNING: crash-loop until fixed (install package 'autossh', or export"
+  log "WARNING: OURANOS_AUTOSSH=<path> before running this installer)."
+fi
+
 # --- 2. backup existing unit ---
 if [ -f "$UNIT" ]; then
   BAK="$UNIT.bak-$(date +%Y%m%d%H%M%S)"
@@ -91,18 +106,38 @@ else
 fi
 
 # --- 5. post-checks (never in dry-run) ---
+# Startup budget: the resolver alone can take SSH_TOTAL_TIMEOUT (25 s) on a
+# slow SMS day before the child starts (review P1, 2026-12-17 — a single probe
+# at ~10 s was a false-negative gate that could abort a healthy install).
+# Poll up to POST_CHECK_WAIT seconds for BOTH conditions before declaring
+# failure; on failure print the exact rollback command (review P2).
 if [ "$DRY" -eq 0 ]; then
-  sleep 5
-  if systemctl is-active --quiet "$UNIT_NAME"; then
-    log "unit is active"
+  POST_CHECK_WAIT="${OURANOS_POST_CHECK_WAIT:-45}"
+  gate_ok=0
+  waited=0
+  code=""
+  while [ "$waited" -lt "$POST_CHECK_WAIT" ]; do
+    if systemctl is-active --quiet "$UNIT_NAME"; then
+      code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
+      case "$code" in
+        401|200) gate_ok=1; break ;;
+      esac
+    fi
+    sleep 3
+    waited=$((waited + 3))
+  done
+  if [ "$gate_ok" -eq 1 ]; then
+    log "unit active + tunnel healthy: $HEALTH_URL -> HTTP $code (live vLLM, gated in ~${waited}s)"
   else
-    log "ERROR: unit NOT active — journalctl -u $UNIT_NAME -n 30"; exit 1
+    log "ERROR: post-check failed after ${waited}s (unit: $(systemctl is-active "$UNIT_NAME" 2>/dev/null || echo '?'), probe HTTP '${code:-none}')"
+    log "ERROR: check: journalctl -u $UNIT_NAME -n 30"
+    if [ -n "${BAK:-}" ]; then
+      log "rollback: sudo cp -a '$BAK' '$UNIT' && sudo systemctl daemon-reload && sudo systemctl restart $UNIT_NAME"
+    else
+      log "rollback: restore the unit backup noted above (no backup existed — fresh install)"
+    fi
+    exit 1
   fi
-  code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
-  case "$code" in
-    401|200) log "tunnel healthy: $HEALTH_URL -> HTTP $code (live vLLM)" ;;
-    *)       log "ERROR: tunnel probe got HTTP '$code' — check: journalctl -u $UNIT_NAME -n 30"; exit 1 ;;
-  esac
   CACHE_NODE="$(sudo -u "$UNIT_USER" sh -c 'cat "$HOME/.cache/ouranos-tunnel/node" 2>/dev/null' || true)"
   log "tunnel currently pointing at: ${CACHE_NODE:-<unknown>}"
 fi

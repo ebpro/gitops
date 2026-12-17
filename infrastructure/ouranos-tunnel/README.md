@@ -71,11 +71,15 @@ infrastructure/ouranos-tunnel/install.sh --dry-run   # preview (no root needed)
 sudo infrastructure/ouranos-tunnel/install.sh        # real install
 ```
 
-Install steps: pre-flight resolver check (warning-only) → timestamped backup
-of the old unit → scripts to `/usr/local/libexec/ouranos-tunnel/` → unit to
+Install steps: pre-flight resolver check + autossh-binary check (both
+warning-only) → timestamped backup of the old unit → scripts to
+`/usr/local/libexec/ouranos-tunnel/` → unit to
 `/etc/systemd/system/autossh-tunnel.service` → `daemon-reload` → `enable` →
-`restart` (brief `:8001` blip — the old autossh is replaced) → post-checks
-(unit active + probe 401/200).
+`restart` (brief `:8001` blip — the old autossh is replaced) → post-checks:
+poll up to ~45 s (`OURANOS_POST_CHECK_WAIT`) for unit active + probe 401/200 —
+the resolver alone can take 25 s on a slow SMS day, so a single early probe
+would be a false-negative gate. On post-check failure the ERROR line prints
+the exact rollback command (with the concrete backup filename).
 
 ## Validation
 
@@ -107,6 +111,9 @@ Post-install acceptance (OPS-24):
    ~60 s and the litellm smoke must stay green with zero manual intervention.
 
 ## Rollback
+
+`install.sh` prints the ready-to-paste rollback command on post-check failure
+(it knows the concrete backup filename). Manual recipe:
 
 ```sh
 sudo cp /etc/systemd/system/autossh-tunnel.service.bak-<ts> \
