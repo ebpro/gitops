@@ -1,0 +1,152 @@
+# ci-gate: static validation gate for the gitops repo.
+# Triggers: push(main) + every pull_request. Four parallel jobs, each pinned
+# to exactly ONE container image (no :latest), executed via `docker run` on
+# the self-hosted runner's DinD (pattern proven by arc-selftest.yaml).
+# Images & arch policy (gate must behave the same on any node of the ARC
+# pool, which has amd64 AND arm64 runners):
+#   yamllint    giantswarm/yamllint:1.37.1      (entrypoint /usr/local/bin/yamllint) — amd64-ONLY: arch pinned + binfmt step (python under qemu-user is OK)
+#   kubeconform ghcr.io/yannh/kubeconform:v0.8.0 (entrypoint /kubeconform) — multi-arch {amd64, arm64}: runs NATIVE, no pin
+#   helm        alpine/helm:3.22.1              (entrypoint helm; v3 == ArgoCD v3.5.1 renderer) — multi-arch {amd64, arm64}: runs NATIVE, no pin
+#   gitleaks    zricethezav/gitleaks:v8.30.1    (entrypoint gitleaks) — multi-arch {amd64, arm64}: runs NATIVE, no pin
+# Why native: Go binaries emulated under qemu-user CRASH on arm64 runners —
+# run #3 (2026-11-29, ARC runner arm) died "runtime: lfstack.push invalid
+# packing" before the scan started. The 3 multi-arch jobs therefore carry no
+# arch pin (each runs on the node's own arch); only yamllint keeps its pin
+# + binfmt step.
+
+name: ci-gate
+
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+
+concurrency:
+  group: ci-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  yamllint:
+    name: yamllint (relaxed + documented exclusions)
+    runs-on: [ebpro-org, linux, self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Register QEMU binfmt (yamllint image is amd64-only)
+        run: docker run --privileged --rm tonistiigi/binfmt --install amd64
+      - name: Run yamllint
+        run: |
+          # yamllint 1.37.1 has no CLI exclude flag, so the config-side
+          # exclusions are inline (-d). Relaxed preset over the four
+          # top-level dirs. Excluded paths and why (no new repo file):
+          #   helm/releases/*/templates/*
+          #     Helm Go templates are not standalone-parseable YAML
+          #     ({{ }} blocks) -> "syntax" false positives.
+          #     (TODO: replace with a template-aware linter)
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            giantswarm/yamllint:1.37.1 \
+            -d '{extends: relaxed, ignore: ["helm/releases/*/templates/*"]}' \
+            bootstrap/ helm/releases/ kubernetes/ .github/
+
+  kubeconform:
+    name: kubeconform (strict, k8s 1.36.4 schemas)
+    runs-on: [ebpro-org, linux, self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Run kubeconform
+        run: |
+          # --kubernetes-version 1.36.4 == cluster K3s v1.36.4+k3s1.
+          # (The contract's "-k" flag does not exist in v0.8.0;
+          #  --kubernetes-version is the correct one — source-verified.)
+          # -strict: reject unknown fields. -ignore-missing-schemas:
+          # custom CRDs without upstream schemas (CNPG, Cilium, ...) are
+          # skipped, not failed. Schema JSON is fetched at runtime from
+          # raw.githubusercontent.com (runner egress required).
+          # Exclusions (not standalone K8s resources — validated indirectly
+          # via ArgoCD render): kustomize patches (bootstrap/argocd-overlay/
+          # patches/*, one is a YAML array) and patch-*.yaml (link-shortener
+          # pull-secret patch), Helm values (bootstrap/helm-values/*), and
+          # kustomization.yaml files.
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            ghcr.io/yannh/kubeconform:v0.8.0 \
+            -summary -strict -ignore-missing-schemas --kubernetes-version 1.36.4 \
+            $(find kubernetes bootstrap -name '*.yaml' -not -path '*/patches/*' -not -path '*/helm-values/*' -not -name 'patch-*' -not -name 'kustomization.yaml')
+
+  helm-lint:
+    name: helm lint (charts only)
+    runs-on: [ebpro-org, linux, self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Run helm lint
+        run: |
+          # Only directories carrying a Chart.yaml are linted (currently
+          # helm/releases/nexus/ only); values-only overlay dirs are
+          # skipped silently (no failure). Any chart lint failure is
+          # propagated via rc — a bare "|| true" would make this job
+          # tautologically green.
+          rc=0
+          for d in helm/releases/*/; do
+            d="${d%/}"
+            if [ ! -f "$d/Chart.yaml" ]; then
+              echo "skip: $d (no Chart.yaml — values-only overlay)"
+              continue
+            fi
+            echo "lint: $d"
+            docker run --rm \
+              -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+              -w "$GITHUB_WORKSPACE" \
+              alpine/helm:3.22.1 \
+              lint "$d" || rc=1
+          done
+          exit $rc
+
+  gitleaks:
+    name: gitleaks (working tree, no history)
+    runs-on: [ebpro-org, linux, self-hosted]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Run gitleaks
+        run: |
+          # --no-git is INTENTIONAL (documented per contract): scan the
+          # working tree only, not git history. History carries 2 Synapse
+          # + 1 Gitea credential literals (audited, rotated, inert; repo
+          # is in transition to private). A full history scan would pin
+          # this gate red forever; --no-git still gates every NEW line of
+          # content on every push/PR, which is the risk this gate covers.
+          # --redact: never print a potential secret value in the log — it
+          # also masks the Secret column in the report (documented v8).
+          # Report goes to a workspace file, then cat + rm — NOT /dev/stdout:
+          # the --redact + /dev/stdout combo mutes the whole CSV in gitleaks
+          # v8 (stderr says "leaks found: N", stdout stays empty — documented
+          # pitfall, runs #2 and #8). File+cat keeps RuleID/Description/lines/
+          # file visible for triage. The file lives only in the ephemeral
+          # runner workspace and is rm'ed before the step ends — no
+          # .gitignore entry needed (even a stale copy is harmless: its
+          # Secret column is masked, so a re-scan cannot re-leak).
+          rc=0
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            zricethezav/gitleaks:v8.30.1 \
+            detect --source "$GITHUB_WORKSPACE" --no-git --redact --exit-code 1 \
+              --report-format csv --report-path "$GITHUB_WORKSPACE/gitleaks-report.csv" || rc=$?
+          echo "gitleaks exit=$rc"
+          if [ -f "$GITHUB_WORKSPACE/gitleaks-report.csv" ]; then
+            echo "=== gitleaks report (redacted: RuleID,Description,lines,file — Secret column masked by --redact) ==="
+            cat "$GITHUB_WORKSPACE/gitleaks-report.csv"
+            rm -f "$GITHUB_WORKSPACE/gitleaks-report.csv"
+          else
+            echo "no report file produced"
+          fi
+          exit $rc

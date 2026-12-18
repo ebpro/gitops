@@ -28,8 +28,19 @@ operations and are intentionally not managed by ArgoCD:
      gitopsGiteaToken="<token with write on ebpro/gitops>"
    ```
 
-2. **Image** `harbor.ebruno.fr/library/opencode:1.18.29` must exist in Harbor,
-   built from the `ebpro/opencode-config` repo Dockerfile.
+   > **9th key / gateway dependency:** `opencode-secrets` also sources one
+   > **additional** key, `litellmMasterKey`, from Vault path
+   > **`secret/llm-gateway`** via a cross-path `remoteRef` (see
+   > `external-secret.yaml`). It is **NOT** part of `secret/opencode`, so
+   > `opencode-secrets` ends up with **9 keys total** and the deployment
+   > consumes it as `LITELLM_MASTER_KEY`. `secret/llm-gateway` is **shared
+   > with the llm-gateway workload** and must also exist for a full sync —
+   > until it does the ExternalSecret stays unsynced.
+
+2. **Image** `harbor.ebruno.fr/bruno/opencode:b74ef1d` must exist in Harbor.
+   It lives in the **PRIVATE `bruno`** Harbor project and is built by
+   **Woodpecker** (gitea repo `bruno/opencode-image`); the tag is the **short
+   commit SHA**.
 
 3. **`harbor-registry-secret`** must exist in ns `opencode` (one-off copy from
    ns `ci`):
@@ -40,16 +51,541 @@ operations and are intentionally not managed by ArgoCD:
      | kubectl apply -f -
    ```
 
-4. **Model endpoint** reaches vLLM on host `10.2.248.31:8001` via the existing
+4. **`harbor-bruno-pull`** (HARD PREREQUISITE) must exist in ns `opencode`.
+   The image `harbor.ebruno.fr/bruno/opencode:b74ef1d` lives in the **PRIVATE
+   Harbor project `bruno`**, so the pod needs a pull secret with `bruno`
+   access. The generic `harbor-registry-secret` robot is scoped to
+   `link-shortener` and **CANNOT pull `bruno`** — without this secret the pod
+   stays `ImagePullBackOff`. Credentials come from Vault
+   `secret/data/harbor/bruno` (robot `robot$opencode-k3s`):
+
+   ```sh
+   kubectl -n opencode create secret docker-registry harbor-bruno-pull \
+     --docker-server=https://harbor.ebruno.fr \
+     --docker-username 'robot$opencode-k3s' \
+     --docker-password '<vault secret/data/harbor/bruno:password>'
+   ```
+
+5. **Model endpoint** reaches vLLM on host `10.2.248.31:8001` via the existing
    autossh tunnel.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `external-secret.yaml` | ExternalSecret → Vault `secret/opencode` (8 keys) |
+| `external-secret.yaml` | ExternalSecret → 10 keys from Vault `secret/opencode` + `litellmMasterKey` from `secret/llm-gateway` (11 keys total ; les 2 clés `githubSshKey`/`giteaSshKey` ajoutées par la migration V2, cf. runbook ci-dessous) |
 | `pvc.yaml` | 20Gi `local-path` PVC for agent data (`XDG_DATA_HOME=/data`) |
 | `serviceaccount-rbac.yaml` | SA + read-only ClusterRole for the kubernetes MCP server |
 | `deployment.yaml` | The `opencode web` server (Recreate strategy, RWO PVC) |
 | `service.yaml` | ClusterIP :4096 |
 | `ingress.yaml` | Traefik IngressRoute + oauth2-proxy ForwardAuth (SSO) |
+
+## Runbook migration V2 (2026-12)
+
+Migration du déploiement in-cluster vers OpenCode **V2.5.1** (`@opencode/cli`,
+binaire `opencode`), **master seul — phase 1**. La config partagée vit dans le
+repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
+`~/.config/opencode`) et est clonée au démarrage du pod par l'initContainer
+`config-sync` (deps npm/MCP installées dans l'emptyDir `config`).
+
+> **État initial volontaire : `replicas: 0`.** La bascule à 1 n'intervient qu'
+> après la migration des données (S5/S6). Les étapes S1–S5 sont des opérations
+> data-level / HITL, hors ArgoCD (seed Vault et clés **jamais** dans le repo).
+
+- **S1 — Clés SSH.** Compte machine GitHub `agent-lead` + clé SSH ed25519 du
+  compte Gitea `agent-lead`. Les clés **privées** vont dans Vault via
+  gopass/stdin — **jamais** dans le chat ni dans le repo ; les clés
+  **publiques** sont enregistrées sur les forges (deploy key GitHub en lecture
+  seule sur `ebpro/opencode-config` ; clé SSH côté Gitea).
+- **S2 — Seed Vault.** Ajouter à `secret/opencode` les 2 propriétés
+  `githubSshKey`, `giteaSshKey`. Sans elles, l'ExternalSecret
+  `opencode-secrets` (11 clés) reste unsynced et le pod ne démarre pas.
+  **Option A actée 2026-12-12 :** le provider ouranos1 de la config
+  partagée route via le gateway litellm in-cluster
+  (`http://litellm.llm-gateway.svc.cluster.local:4000/v1`, auth
+  `LITELLM_MASTER_KEY` déjà câblé, CiliumNetworkPolicy llm-gateway
+  autorise déjà le ns opencode) — qwenKey retiré des manifests.
+  Exposition LAN du gateway : `litellm.ebruno.fr`
+  (`kubernetes/ingress/litellm-*.yaml`), record DNS OVH créé HITL.
+- **S3 — Build de l'image.** Woodpecker `bruno/opencode-image` : builder
+  `@opencode/cli` **2.5.1** en multi-arch (`buildx` amd64+arm64), tag = short
+  SHA. Prérequis Dockerfile : binaire V2 (entrypoint `serve`, port 4096),
+  `git`, `openssh-client`, `node >= 22`. Remplacer ensuite le placeholder
+  `V2-PENDING-BUILD` par le short SHA dans `deployment.yaml` (**2
+  occurrences** : initContainer `config-sync` + conteneur principal).
+- **S4 — Commit + push (HITL) → ArgoCD sync.** Push de `main` ; ArgoCD applique
+  le nouveau manifeste avec `replicas: 0` — aucun rollout, la bascule est
+  volontairement différée.
+- **S5 — Migration des données.**
+  1. Backup tar des data-dirs hôtes : `~/.local/share/opencode` sur
+     `compute-lsis-2` = **base maîtresse (~8.9G)** ;
+     `compute-lsis-1.lis-lab.fr` = sessions à exporter. Backup tar **aussi** du
+     contenu du PVC actuel (`opencode-data`).
+  2. Adoption : data-dir `compute-lsis-2` → PVC `/data`
+     (`XDG_DATA_HOME=/data`, chemins relatifs identiques).
+  3. Export des sessions de `compute-lsis-1` via l'API V2
+     (`GET /api/experimental/session/{id}/export?sanitize=false`, corps
+     `{info, messages}`) sur une **copie one-shot**, puis import dans le
+     master (`POST /api/experimental/session/import`).
+  4. Copier `auth.json` + `mcp-auth.json` vers le PVC — **jamais imprimés**.
+- **S6 — Scale `replicas: 1` → vérifs.** Comptage des sessions, SSO
+  `opencode.ebruno.fr`, serveurs MCP (deps installées par `config-sync`),
+  provider `ouranos1` via litellm (`LITELLM_MASTER_KEY`, déjà câblé).
+- **S7 — Phase 2 (hors commit).** Worker arm64 `lima-k3s-agent` +
+  NetworkPolicies egress.
+- **S8 — Soak 30 j** puis décommissionnement des services hôtes.
+
+> **Note config V1/V2 :** la config V1 de `opencode-config` est lue telle
+> quelle par V2 (normalisation mémoire) ; une conversion native optionnelle
+> est possible ultérieurement.
+
+### Notes d'exploitation — clés SSH
+
+- Le conteneur principal partage l'emptyDir `config` avec `config-sync` : il
+  **peut** utiliser la clé `0600` `/xdg/.ssh/github_agent_lead` via
+  `GIT_SSH_COMMAND` pour d'éventuels clones GitHub runtime — ou préférer
+  HTTPS + `GITHUB_TOKEN` (déjà câblé) avec :
+  `git config --global url."https://x-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"`.
+- Idem Gitea avec `/xdg/.ssh/gitea_agent_lead`.
+- Les clés montées dans `/ssh-keys` (mode `0440`, groupe `fsGroup 1000`) ne
+  sont **jamais** utilisées en direct par OpenSSH (il refuse les clés avec
+  bits groupe/others — « Bad owner or permissions ») : `config-sync` les copie
+  en `0600` dans `/xdg/.ssh` à chaque démarrage.
+
+### Propagation des mises à jour de config (OPS-11, 2026-12-14)
+
+Modèle : **pull-at-boot pur**. `config-sync` (initContainer `node:22`) reclone
+`ebpro/opencode-config` dans l'emptyDir `/xdg` a chaque demarrage du pod ;
+aucun surveillant ne tourne entre les demarrages. **Couplage temporel reel :
+une modification de config poussee sur GitHub devient effective au prochain
+redemarrage du pod** — mise l'echelle, rollout git, reboot de noeud, ou lever
+explicite ci-dessous.
+
+**Niveau 1 — le levier d'operateur (documente, git-propre, seul mecanisme
+en place) :**
+
+```bash
+kubectl delete pod -n opencode -l app.kubernetes.io/name=opencode
+# selfHeal recree le pod depuis le Deployment INCHANGE ; config-sync
+# reclonche le HEAD courant d'origin.
+```
+
+- Aucune derive git : le manifeste ne bouge pas, l'app ArgoCD reste
+  `Synced/Healthy` (seule la sante transite par `Progressing` pendant la
+  reprise, ~40 s mesure).
+- **NE JAMAIS utiliser `kubectl rollout restart`** sur cette app : l'annotation
+  `restartedAt` survivante dans le pod-template live cree un OutOfSync fantome
+  permanent apres sync vert (classe documentee au ledger global, OPS-8).
+- Fraicheur verifiable sans secret : `git -C /xdg/opencode rev-parse HEAD`
+  (dans le conteneur `opencode`, emptyDir partage) compare a
+  `git ls-remote https://github.com/ebpro/opencode-config.git HEAD`.
+
+**Epreuve mesuree le 2026-12-14 (reproductible) :** clone du pod a
+`907ee98` / origin a `c78b4e7` → lever niveau 1 → nouveau pod
+`opencode-56d54698cd-rll56` Ready en ~36 s, clone = `c78b4e7` (== origin),
+app `Synced/Healthy` tout du long, diff git vide. Le delta etait naturel
+(aucune ecriture dans le repo de config, conforme a l'anti-goal).
+
+**Niveau 2 — declencheur automatique (NON arbitre, NON implemente) :** un
+poller de HEAD ou un write-back d'annotation de revision (facon ArgoCD
+image-updater) ne se justifie que si un besoin reel de fraicheur sans
+redemarrage apparait. Decision humaine requise ; si go, ecrire d'abord un
+ticket-suivi au format contrat, puis un manifeste additionnel dans
+`kubernetes/opencode/` uniquement.
+
+## Route « un serveur par machine » (2026-12-14, `ingress-hosts.yaml`)
+
+`opencode-lsis-1` / `opencode-lsis-2` / `opencode-pcgpu` en `*.ebruno.fr`
+marchent comme `opencode.ebruno.fr` (SSO + pair one-time) mais visent le
+`opencode serve` de la machine (Endpoints statiques, pas de selecteur).
+
+Par hote (ex. pcgpu ; systemd-user pour survivre aux sessions) :
+
+```bash
+# une fois : autorite locale du port (le GPU a ufw qui ne laissait passer que 22)
+sudo ufw allow from 10.2.0.0/16 to any port 4096 proto tcp
+# service utilisateur — LE FLAG --SERVICE EST ESSENTIEL :
+# sans lui, `opencode pair` (qui ne connait que le background service) leve un
+# daemon sur un port ephemere distinct du serve route : split front/daemon,
+# /auth/connect 401 garanti (mesure pod + mesure GPU 2026-12-14).
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/opencode-serve.service <<'UNIT'
+[Unit]
+Description=opencode v2 server (route ebruno.fr par machine)
+[Service]
+ExecStart=%h/.opencode/bin/opencode serve --service --hostname 0.0.0.0 --port 4096 --print-logs
+Environment=OPENCODE_DISABLE_AUTOUPDATE=true
+Restart=on-failure
+[Install]
+WantedBy=default.target
+UNIT
+systemctl --user daemon-reload && systemctl --user enable --now opencode-serve
+# cote client : login navigateur puis lien frais a chaque appareil
+opencode pair --url https://opencode-pcgpu.ebruno.fr
+```
+
+Verifs lead (apres push + rollout) : `curl -o /dev/null -w '%{http_code}'
+https://opencode-<hote>.ebruno.fr/` = 302 SSO ; `kubectl get endpoints -n
+opencode` peuple ; reconciler keycloak applique les redirectUris en <=15 min.
+Hote eteint = 502 sur SA route uniquement. Canary SSO : les 3 nouvelles paires
+(client proxy, callback) ne sont pas encore sous sonde — extension prevue.
+
+## Receveur OPS-12 (dispatcher Plane → opencode) — 2026-12-17
+
+Chaîne : **Plane → webhook → receveur → `opencode serve` → carte Plane**. Un
+webhook Plane (créé en UI, famille « Work items ») poste chaque évènement sur le
+Service `opencode-receiver` (ns `opencode`, ClusterIP, **aucune route publique** :
+anti-goal du ticket) ; le receveur vérifie la signature HMAC, route le projet vers
+une machine, ouvre — ou met à jour — une session headless sur le `opencode serve`
+de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket.
+
+| Fichier | Rôle |
+|---|---|
+| `receiver/app.py` | LE code (stdlib seule : `http.server`, `hmac`, `hashlib`, `json`, `urllib`), monté par le ConfigMap en `/app/app.py` — aucun build d'image. |
+| `receiver/gen.py` | Générateur : possède `receiver-configmap.yaml` **et** l'annotation `checksum/config` du Deployment. |
+| `receiver-configmap.yaml` | GÉNÉRÉ — porte `app.py` + `routes.json`. **Ne jamais éditer à la main.** |
+| `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
+| `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
+| `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
+| `receiver-tests.py` | 66 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+
+### Flux d'un évènement
+
+1. Plane (ns `plane`) POSTe sur
+   `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. Le webhook
+   est **workspace-wide** (workspace `ebpro`, famille « Work items ») : il couvre
+   tous les projets du workspace, le filtrage est fait par le receveur, pas par
+   Plane.
+
+   > **Côté Plane, cette URL de cluster doit figurer dans
+   > `WEBHOOK_ALLOWED_HOSTS`** (garde SSRF de Plane : une URL qui résout une IP
+   > privée est rejetée par défaut). La valeur vit dans Vault `secret/plane`,
+   > via l'ExternalSecret `plane-app-secrets` — le chart `plane-ce` 1.9.2 n'a
+   > aucun pass-through pour cette variable, cf
+   > `helm/releases/plane/values.yaml` L33-71. Sans elle, l'émission est avalée
+   > **en silence** et rien n'arrive ici.
+
+2. **Signature** : `X-Plane-Signature` = `hex(hmac_sha256(secret, corps))`,
+   vérifiée sur les **octets bruts** du corps (jamais sur une re-sérialisation :
+   un réordonnancement de clés change le digest) en comparaison à temps constant
+   (`verify_signature`, `app.py` L284-293). Le secret est lu dans
+   `/etc/opencode-dispatch/planeWebhookSecret`. Signature absente, malformée ou
+   fausse → **401 `invalid signature`**, log sobre (delivery id seulement).
+3. `routes.json` est **relue à chaque évènement** (montage répertoire, pas
+   subPath) : ajouter un projet = un commit, aucun redeploy.
+4. Projet non routé → **HTTP 204 `unrouted`**, zéro appel réseau (ni Plane, ni
+   opencode).
+5. Sinon : résolution machine → session (créée ou existante) → prompt → carte →
+   mise sous veille.
+
+Réponses de `POST /plane` :
+
+| Situation | HTTP | Corps |
+|---|---|---|
+| signature absente / invalide | 401 | `invalid signature` |
+| corps non JSON | 400 | `bad json` |
+| projet non routé (`_default: null`, `_disabled: true`) | 204 | `unrouted` |
+| jeton Plane absent du montage | 503 | `no-plane-token` |
+| uuid projet ou work-item indisponible | 202 | `no-uuid` |
+| machine sans URL connue | 202 | `unknown-machine` |
+| credential machine absent ou placeholder | 200 | `machine-not-configured` |
+| cap 3 dispatch/h atteint | 429 | `dispatch-cap` |
+| carte rafraîchie il y a < 30 s | 200 | `throttled` |
+| dispatch fresh | 200 | `ok` |
+| session existante mise à jour | 200 | `updated` |
+| exception inattendue | 500 | `dispatch error` |
+| autre chemin | 404 | `not found` |
+
+### Endpoints
+
+| Méthode | Chemin | Comportement |
+|---|---|---|
+| `POST` | `/plane` | le webhook (table ci-dessus). |
+| `GET` | `/healthz` | **200 `ok`** tant que la boucle HTTP vit — c'est la liveness : un `routes.json` cassé ne tue pas le pod (`receiver-deployment.yaml` L109-116). |
+| `GET` | `/readyz` | **200 `ready`** si `routes.json` parse en objet ET le répertoire de credentials existe ET le fichier `planeWebhookSecret` existe ; sinon **503** + raison : `routes: <TypeErreur>`, `credential dir absent`, `planeWebhookSecret absent`. Seule l'EXISTENCE des fichiers est testée, jamais leur contenu (readiness, 10 s). |
+
+```bash
+# la raison d'un 503 (le corps d'une sonde HTTP n'apparait pas dans describe)
+kubectl -n opencode exec deploy/opencode-receiver -- python3 -c \
+  "import urllib.request,urllib.error
+try:
+ print(urllib.request.urlopen('http://127.0.0.1:8090/readyz').read().decode())
+except urllib.error.HTTPError as e:
+ print(e.code, e.read().decode())"
+# un pod non-pret est exclu du Service -> endpoints vides
+kubectl -n opencode get endpoints opencode-receiver
+```
+
+### Configuration et routage (`routes.json`)
+
+```json
+{
+  "b27288a2-b5d5-4f03-9577-bd62e1add584": {"machine": "lsis-2", "directory": "/mnt/hdd/home/bruno/gitops"},
+  "OPS": {"machine": "lsis-2", "directory": "/mnt/hdd/home/bruno/gitops"},
+  "5ca06972-3abf-475f-93d4-b225afb70c1f": {"machine": "pcgpu", "directory": "/home/bruno/gitops"},
+  "GPU": {"machine": "pcgpu", "directory": "/home/bruno/gitops"},
+  "_default": null
+}
+```
+
+- **Source de la table = le dict `ROUTES` de `receiver/gen.py` (L51-71)** : le
+  ConfigMap `opencode-receiver` (clé `routes.json`, montée en
+  `/etc/opencode-routes/routes.json`) est ré-émis depuis ce dict. Édition =
+  éditer `gen.py` puis le relancer (cf § Tests et génération).
+- **Clé de route** = `project_identifier` (ex. `OPS`) **ou** `project_uuid` —
+  jamais un nom de repo. `resolve_route` (`app.py` L361-390) essaie l'identifier
+  puis l'uuid, et retient le premier qui porte une `machine`.
+- **`"_default": null` = aucun dispatch** pour un projet non listé (un `_default`
+  ne déclenche que s'il porte une `machine`).
+- **`"_disabled": true`** = circuit global : aucun dispatch, quel que soit le
+  projet.
+- **`"_machines"`** = override optionnel de la table machine→URL (toléré, pas
+  requis).
+- **Table machine→URL statique, dans le code** (`resolve_machine_base`,
+  `app.py` L393-419) :
+
+| machine | URL du `opencode serve` | note |
+|---|---|---|
+| `pod` | `http://opencode.opencode.svc:4096` | le serveur in-cluster (DNS du svc) |
+| `lsis-1` | `http://10.2.248.32:4096` | nodeIP LAN |
+| `lsis-2` | `http://10.2.248.31:4097` | le serveur nominatif est l'unité **système** `opencode.service` (4097), seule à charger `EnvironmentFile=/etc/opencode/opencode.env` (sa ligne `PATH=` rend node/npx visibles par execvp et emporte les secrets des MCP) ; l'unité user sur 4096 est en décommissionnement (OPS-18). Le mot de passe vient de cette unité ; la clé `dispatch/lsis-2` est alignée dessus — ne pas la « réparer » avec la credential aléatoire de 4096. |
+| `pcgpu` | `http://10.2.248.31:14096` | laptop `pc-bruno-gpu` (10.2.251.152) joint par le relais local `10.2.248.31:14096` (socat → tunnel ssh vers le laptop) ; dossier de travail DISTANT `/home/bruno/gitops` ; hôte public `opencode-pcgpu.ebruno.fr`. |
+
+Routage actuel : `OPS` et l'uuid projet `b27288a2-…` → machine `lsis-2`, dossier
+`/mnt/hdd/home/bruno/gitops` ; `GPU` et l'uuid projet `5ca06972-…` (projet de
+test Plane « GPU dispatch test », disposable, DoD #3) → machine `pcgpu`, dossier
+`/home/bruno/gitops` ; `_default: null`.
+
+### Secrets
+
+`receiver-external-secret.yaml` → ExternalSecret `opencode-dispatch` (ns
+`opencode`, `refreshInterval: 5m`, `creationPolicy: Owner`) → Secret du même nom
+monté en `/etc/opencode-dispatch` (mode 0440 + `fsGroup 65532`). **Un fichier par
+clé** : le nom du fichier est le nom de clé que lit `app.py`.
+
+| Fichier monté | Source Vault | Consommateur |
+|---|---|---|
+| `pod`, `lsis-1`, `lsis-2`, `pcgpu` | `secret/opencode/dispatch`, property homonyme | mot de passe du `opencode serve` de chaque machine (Basic `opencode:<mdp>`) |
+| `planeApiToken` | `secret/plane` → `leadApiToken` | écriture de la carte (en-tête `X-Api-Key`, surface `/api/v1/`) |
+| `planeWebhookSecret` | `secret/opencode/dispatch` → `planeWebhookSecret`, **`optional: true`** | vérification HMAC des webhooks |
+
+- **Relecture par requête** : chaque lecture est un `open()` sur le fichier monté
+  (`read_bytes_file`, `app.py` L253-261) → une rotation posée dans Vault est
+  vivante en <= 5 min (refresh ESO), **sans restart du pod**.
+- **`planeWebhookSecret`** : secret **généré par Plane** au moment d'enregistrer
+  le webhook — **la source de vérité est le webhook Plane (UI)**. La valeur est
+  recopiée dans le store gopass de l'hôte admin (entrée
+  `opencode/dispatch/plane-webhook-secret`), seedée dans Vault, et collée à
+  l'identique dans le champ « secret » du webhook Plane. `optional: true` : tant
+  que la clé Vault est absente, le Secret se crée **sans** ce fichier — le pod
+  vit, `/readyz` répond `planeWebhookSecret absent`, et le passage en ready est
+  automatique dès le seed Vault (refresh 5m).
+- **Placeholder** `PENDING-MIRROR-lsis1` (`app.py` L70) : une machine dont le
+  secret vaut ce littéral (ou est absent/vide) produit un **échec fort** — carte
+  « machine non configurée », aucun appel opencode, aucune boucle de 401.
+- **Aucun secret** dans une variable d'env, une URL, la carte ou les logs : les
+  logs ne portent que l'id de session tronqué (12 car.), l'id de prompt, l'id de
+  delivery et des codes HTTP.
+
+### Dispatch : session, prompt, idempotence
+
+- **Clé de ticket** : `ticket_key = <slug>-<sequence_id>` (`Event.ticket_key`,
+  `app.py` L356-358) — `slug` = l'identifier du projet s'il est présent dans le
+  payload, sinon l'uuid projet ; `sequence_id` lu par alternatives (`sequenceId`,
+  `seq`), `?` si absent.
+- **Id de session dérivé** : `ses_` + `sha256("ops12:" + ticket_key)[:22]`
+  (`derive_session_id`, L701-709) → **un ticket = une session**, corrélation
+  stable entre évènements et entre redémarrages, **sans DB**.
+- **Titre** (`session_title`, L903-919) : `<code> — <nom>`, ex.
+  `OPS-21 — <nom du ticket>`, tronqué à 120 car. `code` = `<identifier>-<seq>`
+  (identifier = hint du payload sinon lookup `GET …/projects/<uuid>/`) ; `nom` =
+  hint du payload sinon lookup du work-item.
+- **Création** : `POST /api/session` avec `{id, location:{directory}, metadata,
+  title, agent?, model?}`. La `metadata` est opaque pour opencode et **non
+  relisible** au GET : elle n'est qu'un bookkeeping informatif (ticket_key, uuid
+  projet, uuid work-item, machine, directory, source) et ne porte aucun secret.
+- **Prompt** : `POST /api/session/<id>/prompt` avec `{text, id}`. L'`id` =
+  `msg_` + `sha256("ops12:" + ticket_key + ":dispatch")[:24]` (`prompt_identity`,
+  L1149-1158) — l'API opencode v2.5.1 rejette en 400 tout id sans le préfixe
+  `msg_` ; un id rejoué ne double jamais le travail.
+- **Texte du prompt** : contexte minimal, aucune instruction inventée —
+  `[dispatch] Ticket <code> — évènement Plane « <event> »[, état « <state> »].
+  Dépôt de travail : <directory>. Relis le ticket sur Plane (workspace ebpro),
+  prends-le en charge et produis la preuve attendue ; le merge reste HITL
+  (humain).` (le code humain est préféré au `ticket_key` ; fallback `ticket_key`.)
+- **Auth** sur le `opencode serve` : `Authorization: Basic base64("opencode:" +
+  mot de passe)` — jamais de token dans l'URL.
+- **Cap** : 3 dispatch par ticket et par heure (`DISPATCH_CAP=3`,
+  `DISPATCH_WINDOW=3600`), comptés dans le ledger mémoire.
+
+**Session déjà existante** (le `GET /api/session/<id>` répond 200) — trois temps,
+dans cet ordre :
+
+1. **Self-heal, AVANT le throttle** : si le ledger local dit `prompted=false`,
+   une sonde `GET /api/session/<id>/message` teste la **présence** de messages
+   (jamais le transcript ; `has_messages` L654-681).
+   - `true` → la livraison avait eu lieu (antérieure à un restart) : marquage
+     `prompted=true`, plus de sonde ;
+   - `false` + cap ok → on **renvoie le même prompt id** (livraison idempotente),
+     et la session passe sous veille si le serveur l'accepte ;
+   - état illisible (`None`) → on ne retente pas, on réessaiera au prochain
+     évènement.
+2. **Throttle de carte** : >= 30 s entre deux PATCH d'une même session
+   (`CARD_MIN_INTERVAL=30`), sinon réponse `throttled` sans réécrire Plane.
+3. **Backfill de titre** : si la session pré-existante n'a pas de `title` et que
+   le ledger n'a pas déjà enregistré la tentative → `PATCH /api/session/<id>`
+   `{title}`.
+
+### La carte Plane
+
+`render_card` (`app.py` L712-729) : un commentaire HTML de **6 lignes** dans un
+`<ul>` — aucun transcript, aucune credential.
+
+| Ligne | Contenu |
+|---|---|
+| `machine` | machine cible (`lsis-2`, `pcgpu`, …) |
+| `dossier` | le répertoire de travail (`directory`) |
+| `état` | `en cours`, `terminé`, `échec`, `interrompu` — ou `BLOQUÉ (permission en attente)` si `GET /api/session/<id>/permission` rend des permissions en attente (prioritaire) |
+| `dépense` | `coût <n>$ · tokens <n> · outcome <n ou ->` (lus du `GET /api/session`, défaut `-` sur toute absence) |
+| `lien` | deep-link UI `https://opencode-<machine>.ebruno.fr/server/<b64url(scheme://netloc)>/session/<session_id>`, libellé « ouvrir la session » (href intact) ; sans session → racine publique |
+| `Preuve` | `agent/<ticket_key>` |
+
+- Le `serverKey` (`b64url(origin)`, sans padding) est la forme exacte attendue
+  par le parseur de route du bundle SPA opencode ; l'`origin` vient de
+  `PUBLIC_HOST_TEMPLATE` (`https://opencode-{machine}.ebruno.fr/`).
+- **Un seul commentaire-carte par ticket** (`_ensure_card`, L1213-1234) : POST au
+  premier dispatch, PATCH ensuite. Si le PATCH échoue, ou si le ledger a été vidé
+  (rollout), le receveur scanne les commentaires du ticket et **déduplique par le
+  prédicat strict `_is_card_html`** (le commentaire commence par `<ul>` ET porte
+  `machine&nbsp;:` ET `Preuve&nbsp;:`) : un commentaire humain qui cite
+  `Preuve agent/…` n'est jamais pris pour la carte. Aucune carte trouvée → POST.
+
+### Retour de fin de session (`SessionWatcher`)
+
+Défaut mesuré : après la fin d'une session, Plane n'envoie plus de webhook → la
+carte restait figée à « en cours · coût 0.0$ · outcome - ». Le watcher comble ce
+trou (`app.py` L82-203).
+
+- Un seul thread daemon (`session-watcher`), démarré par `serve()` **seul** (les
+  tests unitaires ne lancent aucun thread : ils pilotent `watcher.step(now=…)` en
+  synchrone).
+- Poll `GET /api/session/<id>` toutes les **15 s** (`WATCH_INTERVAL`), veille
+  expirée au-delà de **6 h** (`WATCH_MAX_SECONDS=21600`), au plus **64 sessions**
+  veillées (`WATCH_MAX`) ; au-delà le registre refuse (log « watcher plein ») et
+  la session n'est pas veillée.
+- À l'apparition de `outcome` (`succeeded` / `failed` / `interrupted`) → la
+  **même** carte est reconstruite et PATCHée (`_ensure_card`) : état
+  `terminé` / `échec` / `interrompu`, coût, tokens, outcome ; log
+  `session <id> terminée (outcome=…) -> carte mise à jour`, puis la session sort
+  du registre. Session 404 → veille arrêtée sans PATCH.
+- **Enregistrement seulement si le prompt a été accepté** (dispatch fresh ou
+  self-heal accepté ; `PROMPT_OK_STATUS = (200, 201, 202, 204)`).
+- Ordre de grandeur : 64 sessions × un poll / 15 s ≈ 4 requêtes/s au pire (calcul
+  dérivé des constantes, pas une mesure).
+
+### Ledger et état
+
+- Le ledger des fenêtres (cap 3/h, throttle 30 s, `prompted`, `comment_uuid`) vit
+  **en mémoire du process** (`Ledger`, L807-850 ; bornage défensif à 512
+  entrées) : la `metadata` de session n'étant pas relisible au GET, c'est la
+  seule source de ces fenêtres.
+- D'où le contrat de réplication : **`replicas: 1` + stratégie `Recreate`**
+  (`receiver-deployment.yaml` L25-31) → un seul process, un seul ledger, aucun
+  chevauchement old/new pendant un rollout.
+- **Non persisté** : après un rollout le ledger repart vide. Conséquences : le
+  cap 3/h repart de zéro, et la branche « session existante » fait une sonde
+  `/message` par session au 1er évènement (puis marquage). Ce qui est durable
+  l'est ailleurs : l'idempotence du **travail** vient de l'id de prompt dérivé,
+  et le `comment_uuid` est re-découvert par scan Plane.
+
+### Tests et génération
+
+```bash
+# 66 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+python3 kubernetes/opencode/receiver-tests.py
+
+# APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :
+python3 kubernetes/opencode/receiver/gen.py
+# -> re-emet receiver-configmap.yaml ET l'annotation checksum/config du
+#    Deployment (sha256-<16hex app.py>.<16hex routes.json>) => rollout ArgoCD
+python3 kubernetes/opencode/receiver/gen.py --check   # garde : exit 1 sur derive
+```
+
+- `receiver-configmap.yaml` est **généré** : l'éditer à la main fait diverger
+  l'annotation du contenu réellement monté, ce que `--check` refuse.
+- `app.py` est monté en `/app` (montage répertoire) mais lancé **une fois** au
+  démarrage du conteneur (`python3 /app/app.py`) : un edit de code n'est vivant
+  qu'au prochain démarrage du pod — c'est l'annotation `checksum/config` qui
+  déclenche ce rollout, git-push-only.
+- Brancher `gen.py --check` dans la CI est une décision du lead (hors périmètre
+  du ticket).
+
+### Exploitation et diagnostic
+
+```bash
+kubectl -n opencode logs deploy/opencode-receiver --tail=200 -f
+kubectl -n opencode get pods,endpoints -l app.kubernetes.io/name=opencode-receiver
+```
+
+Lignes de log à connaître (aucune ne porte de secret) :
+
+| Ligne | Sens |
+|---|---|
+| `event reçu delivery=… event=…` | évènement accepté (signature valide) |
+| `401 signature invalide (delivery=…)` | secret HMAC désaligné, ou en-tête absent |
+| `no-op : event non routé (project=… type=…)` | projet absent de `routes.json` (204) |
+| `create session <ses> (machine lsis-2) -> HTTP 201` | session créée |
+| `prompt msg_… (session <ses>) -> HTTP 200` | prompt accepté |
+| `prompt refusé HTTP 400 (ticket OPS-…)` | prompt refusé → `prompted=false`, self-heal au prochain évènement |
+| `backfill title session <ses> -> HTTP …` | titre posé sur une session pré-existante |
+| `session <ses> terminée (outcome=succeeded) -> carte mise à jour` | retour du watcher |
+| `card OPS-… rafraîchie il y a <30 s -> PATCH ignoré` | throttle (200 `throttled`) |
+| `cap 3/h atteint pour OPS-… -> dispatch ignoré` | cap (429 `dispatch-cap`) |
+| `machine lsis-2 non configurée (placeholder/absent) -> échec fort` | credential non miroiré |
+| `planeApiToken absent -> impossible d'écrire la card` | montage sans jeton Plane (503) |
+| `watcher plein (64) -> session <ses> non veillée` | registre saturé |
+| `veille <ses> expirée (> 21600s) -> retirée` | plafond 6 h |
+| `session <ses> introuvable/illisible (HTTP 404) -> veille arrêtée` | session supprimée côté serveur |
+
+**401 en boucle** = `planeWebhookSecret` désaligné entre ses trois états : le
+webhook Plane (source de vérité), l'entrée gopass, la feuille Vault
+`secret/opencode/dispatch`. Comparer par empreinte (sha12 / longueur), **jamais
+la valeur** ; corriger Vault, puis laisser ESO reprendre (<= 5 min, aucun
+restart).
+
+**Vérifier une carte** — commentaires du ticket dans l'UI Plane (ou
+`GET /api/v1/workspaces/ebpro/projects/<uuid>/work-items/<uuid>/comments/` avec
+l'en-tête `X-Api-Key` du jeton lead) : la carte est le commentaire qui commence
+par `<ul>` et porte `machine&nbsp;:` et `Preuve&nbsp;:`.
+
+**Vérifier une session** — UI `https://opencode-lsis-2.ebruno.fr/` (SSO, un lien
+frais par appareil via `opencode pair`, cf section précédente), ou directement le
+deep-link de la ligne `lien` de la carte. Repartir « fresh » exige que la session
+dérivée cesse d'exister côté serveur opencode (suppression de session : geste
+opérateur, **hors receveur** — `app.py` ne fait jamais de DELETE) ; l'évènement
+suivant du ticket recrée alors la session avec le même id dérivé.
+
+### Limites connues (à lire avant de conclure à une panne)
+
+1. **Veille et ledger sont en mémoire** — un rollout (ou un redémarrage du pod)
+   les perd : une session en cours perd son retour de carte (la carte reste au
+   dernier état écrit), le cap 3/h repart de zéro, et le rattrapage se fait au
+   prochain évènement du ticket (sonde `/message`).
+2. **Pas de timer de self-heal** — le rattrapage d'un prompt jamais délivré n'est
+   déclenché que par un **nouvel évènement** du ticket. Un ticket silencieux
+   reste en l'état.
+3. **Pas de retry du PATCH de fin de session** : si l'écriture de la carte finale
+   échoue (Plane indisponible), la session sort quand même du registre et la
+   carte reste figée. Seule l'absence du jeton Plane (`planeApiToken absent`) est
+   ré-essayée au tour suivant.
+4. **Webhook workspace-wide** : tous les projets de `ebpro` arrivent ici ; le
+   filtrage est `routes.json` (204 `unrouted` par évènement non routé) — le
+   webhook ne peut pas être rétréci à un seul projet.
+5. **Panne des métadonnées Plane** (lookup projet / work-item) : le prompt et le
+   titre retombent sur le `ticket_key` complet (ex. `OPS-21`) — le dispatch reste
+   valide, seul le titre est moins parlant.
+6. **Plafonds du watcher** : 64 sessions veillées et 6 h de veille — au-delà,
+   aucune carte de fin n'est écrite.
+7. **`machine non configurée`** : un évènement ultérieur refait le test et
+   dispatche dès que le credential miroir arrive (ESO <= 5 min) ; entre-temps la
+   carte dit « machine non configurée » et aucun appel opencode n'est émis.

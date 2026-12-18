@@ -1,0 +1,21 @@
+# Headers TLS/HSTS pour l'edge apicurio.
+#
+# Historique : ce fichier portait deux middlewares jumeaux de
+# reposilite-middleware.yaml — `fwd-auth` (forwardAuth oauth2-proxy) et
+# `fwd-auth-headers` (sslRedirect + HSTS). La bascule OIDC native Keycloak
+# (2026-12-09) supprime `fwd-auth` : l'UI Apicurio authentifie elle-meme les
+# humains, oauth2-proxy ne vit plus sur cette edge. `fwd-auth-headers` est
+# conserve (independant de oauth2-proxy) — le nom historique est laisse tel
+# quel pour ne pas renommer une reference vivante (freeze rule).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: fwd-auth-headers
+  namespace: apicurio
+spec:
+  headers:
+    sslRedirect: true
+    sslHost: apicurio.ebruno.fr
+    stsSeconds: 63072000
+    stsIncludeSubdomains: true
+    stsPreload: true

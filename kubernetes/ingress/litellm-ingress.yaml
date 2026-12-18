@@ -1,0 +1,32 @@
+# Gateway LLM litellm (ns llm-gateway, svc litellm:4000, pod hostNetwork).
+# DNS record A litellm.ebruno.fr -> 10.2.248.31 cree cote OVH (HITL,
+# 2026-12-11) ; cert wildcard *.ebruno.fr Traefik ACME DNS-01. Pas de
+# second host litellm-api ni fwd-auth : auth = cles litellm, decision
+# lead 2026-12-12.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: litellm-ingress
+  namespace: llm-gateway
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt-ovh
+    traefik.ingress.kubernetes.io/service.namespace: llm-gateway
+    traefik.ingress.kubernetes.io/router.middlewares: llm-gateway-litellm-lan-only@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: litellm.ebruno.fr
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: litellm
+                port:
+                  number: 4000
+  tls:
+    - hosts:
+      - litellm.ebruno.fr

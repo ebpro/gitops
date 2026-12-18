@@ -41,6 +41,8 @@ spec:
       containers:
         - name: redis
           image: redis:7.2-alpine
+          # v1.5.0+ externe Redis exige les keyspace notifications (docs plane)
+          command: ["redis-server", "--notify-keyspace-events", "KEA"]
           ports:
             - containerPort: 6379
               name: redis

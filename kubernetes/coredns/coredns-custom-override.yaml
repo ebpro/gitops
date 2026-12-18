@@ -7,4 +7,3 @@ data:
   gitea-keycloak.override: |
     # Disabled to avoid CoreDNS CrashLoopBackOff due to 'hosts' plugin collision
     # Use pod-level hostAliases instead.
-    
