@@ -16,9 +16,11 @@ metadata:
   labels:
     app.kubernetes.io/name: opencode
 spec:
-  # replicas: 0 VOLONTAIRE — ne passer a 1 qu'apres la migration des donnees
-  # V2 (README.md, runbook S5/S6).
-  replicas: 0
+  # replicas: 0 etait VOLONTAIRE jusqu'a la migration des donnees V2
+  # (README.md, runbook S5/S6). S5 execute 2026-12-14 : PVC opencode-data
+  # ensemence depuis le data-dir maitre compute-lsis-2 (snapshot sqlite
+  # 06:13Z + tree complete ; empreinte dans /mnt/hdd/home/bruno/s5-backup).
+  replicas: 1
   strategy:
     type: Recreate
   selector:
@@ -49,12 +51,21 @@ spec:
         # dans l'emptyDir `config` et installe ses deps npm (serveurs MCP)
         # avant le demarrage du serveur. Memes image que le conteneur principal.
         - name: config-sync
-          # remplacer par le short SHA du build Woodpecker @opencode/cli 2.5.1 avant push
-          image: harbor.ebruno.fr/bruno/opencode:46c451c
+          # tooling d'init (ssh+git+npm presentes), PAS l'image produit :
+          # bruno/opencode:46c451c n'a pas de binaire ssh -> clone impossible
+          # a chaque boot (mesure S6 2026-12-14 : Init:Error, ssh: not found).
+          image: node:22
           env:
             # HOME inscriptible pour que ssh y ecrive known_hosts (accept-new)
             - name: HOME
               value: /xdg
+            # Source de la valeur semee dans service.json apres le clone (le
+            # mode --service ne lit pas l'env : voir le commentaire ci-dessous).
+            - name: OPENCODE_SERVER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-secrets
+                  key: serverPassword
           command:
             - sh
             - -c
@@ -75,9 +86,26 @@ spec:
               # (pas de rm sur /xdg/.ssh : les copies sont reecrites a chaque run)
               rm -rf /xdg/opencode
               git clone --depth 1 git@github.com:ebpro/opencode-config.git /xdg/opencode
+              # Le fichier de service (mot de passe du serve) vit DANS ce clone :
+              # XDG_CONFIG_HOME=/xdg, donc /xdg/opencode/service.json. Or, mesure
+              # 2026-12-14 en isolation totale : en mode `serve --service`, le
+              # serveur IGNORE OPENCODE_SERVER_PASSWORD et CREE un mot de passe
+              # aleatoire quand le fichier est absent (Basic avec l'env -> 401,
+              # avec le fichier -> 200 ; le fichier porte une valeur != l'env).
+              # L'env ne gagne que dans `serve` sans --service : c'est le test de
+              # ce soir qui avait mene a la conclusion inverse, en mode plain.
+              # Le clone etant detruit/reconstruit a chaque boot (rm -rf ci-
+              # dessus), sans cette seed le credential du pod changerait a chaque
+              # restart : aucun dispatch automatisable (OPS-12) ne tiendrait.
+              # NB: service.json est gitignore dans ebpro/opencode-config.
+              printf '{"password":"%s"}\n' "$OPENCODE_SERVER_PASSWORD" > /xdg/opencode/service.json
+              chmod 600 /xdg/opencode/service.json
               cd /xdg/opencode
               # lockfile d'abord (npm ci), repli npm install
-              npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+              # npm = deps MCP du config repo ; non bloquant pour demarrer :
+              # sans node_modules, le server sert quand meme sessions/config
+              # (les stdio MCP seront absents -> suite OPS-11/OCP-8).
+              npm ci --no-audit --no-fund || npm install --no-audit --no-fund || echo "WARN: npm deps failed"
           volumeMounts:
             - name: config
               mountPath: /xdg
@@ -88,11 +116,44 @@ spec:
         - name: opencode
           # remplacer par le short SHA du build Woodpecker @opencode/cli 2.5.1 avant push
           image: harbor.ebruno.fr/bruno/opencode:46c451c
+          # --service EST le serveur web pairing (mesure 2026-12-14) : sans ce
+          # flag, `serve` = front 401 sur /auth/connect et le daemon pairing
+          # tourne sur un port ephemere (49374) que l'ingress ne connait pas ;
+          # avec, pair -> /auth/connect = 200 sur le port du pod. Le CMD par
+          # defaut de l'image (serve sans --service) rend le pod inappairable.
+          command:
+            - opencode
+            - serve
+            - --service
+            - --hostname
+            - 0.0.0.0
+            - --port
+            - "4096"
+            - --print-logs
           ports:
             - name: http
               containerPort: 4096
               protocol: TCP
           env:
+            # OPENCODE_SERVER_PASSWORD REMIS (2026-12-14, soirnee OPS-12) -
+            # la decision du matin (« cle laisse dans le Secret, inutilisee »)
+            # etait fondee sur une lecture exacte mais incomplete : oui, la
+            # cause du 401 /auth/connect etait la scission front/daemon (--service),
+            # et oui le password ne servait RIEN tant que le pod regenerait le
+            # sien a chaque boot (l'init fait `rm -rf /xdg/opencode`). Mais la
+            # mesure du soir tranche la priorite : un serve lance avec
+            # OPENCODE_SERVER_PASSWORD=fromENV et un service.json porteur de
+            # fromFILE authentifie by ENV (Basic -> 200 ; le mot de passe du
+            # fichier -> 401). L'env est donc le LEVIER de durabilite, pas un
+            # verrou inutile. Sans lui, le credential du pod change a chaque
+            # pull-at-boot (OPS-11) : aucun dispatch automatisable n'est possible.
+            # Les deux variables lues par le binaire existent (OPENCODE_PASSWORD
+            # et OPENCODE_SERVER_PASSWORD, toutes deux -> 200) ; on emploie la
+            # seconde, la plus explicite.
+            # Consequence assumee : le mot de passe du pod devient la cle
+            # serverPassword de Vault (feuille opencode + miroir dispatch),
+            # donc durable. Un re-appairage navigateur du pod reste necessaire
+            # au premier roll (il l'etait deja a chaque restart).
             - name: OPENCODE_SERVER_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -142,6 +203,15 @@ spec:
                   key: litellmMasterKey
             - name: OPENCODE_DISABLE_AUTOUPDATE
               value: "true"
+            # machines: federation de workers distants (V2 experimental) :
+            # une session importee vit a (machine=compute-lsis-2, path hote) ;
+            # sans ce flag le server repond "Machines are ... disabled" et
+            # l'UI affiche "emplacement de session indisponible" (mesure
+            # 2026-12-14). Le worker hote rejoint par URL directe podIP:4096
+            # (ClusterIP injoignable du host, mesure ; nodePort = option
+            # future si rejonction a chaque rollout devient penible).
+            - name: OPENCODE_FLAGS
+              value: "machines"
             - name: XDG_CONFIG_HOME
               value: "/xdg"
             - name: XDG_DATA_HOME

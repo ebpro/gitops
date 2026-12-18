@@ -53,6 +53,9 @@ spec:
             - --whitelist-domain=opencode.ebruno.fr
             - --whitelist-domain=repo.ebruno.fr
             - --whitelist-domain=apicurio.ebruno.fr
+            - --whitelist-domain=opencode-lsis-1.ebruno.fr
+            - --whitelist-domain=opencode-lsis-2.ebruno.fr
+            - --whitelist-domain=opencode-pcgpu.ebruno.fr
             - --reverse-proxy=true
             - --skip-auth-route=/ready
             - --skip-auth-route=/healthz

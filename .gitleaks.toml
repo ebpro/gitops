@@ -41,3 +41,17 @@ id = "ci-gate-fp-5"
 description = "ExternalSecret remoteRef.key = Vault path pointer (secret/data/oidc/..., not a secret value); cross-checked against live Vault list secret/metadata/oidc (entry exists); sibling remoteRef lines in the same file prove the identical shape"
 paths = [ '''kubernetes/postgresql/keycloak-external-secret.yaml''' ]
 regexes = [ '''key: oidc/sonarqube''' ]
+
+# FP prouvé par exécution le 2026-12-17 (PR #37 / OPS-23 ; run ci-gate 50013384432,
+# job gitleaks 154168340371 : `generic-api-key` sur receiver-tests.py:492). Le littéral
+# `DEEP_SERVER_KEY` est la base64 de l'URL PUBLIQUE `https://opencode-lsis-2.ebruno.fr`
+# (== DEEP_ORIGIN, la ligne juste au-dessus) — fixture de construction de deep-link,
+# jamais une crédential. Preuve : `echo aHR0cHM6Ly9vcGVuY29kZS1sc2lzLTIuZWJydW5vLmZy | base64 -d`
+# rend l'URL publique ; les tests comparent l'URL générée à
+# `f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/..."`. La règle générique matche l'entropie de
+# la base64 d'une URL (FP déterministe). Ce FP préexiste sur main depuis OPS-12 (a3fbd33).
+[[allowlists]]
+id = "ci-gate-fp-6"
+description = "Deep-link test fixture: DEEP_SERVER_KEY is base64 of the public server URL (https://opencode-lsis-2.ebruno.fr), identical to DEEP_ORIGIN; not a credential (pre-existing on main since OPS-12)"
+paths = [ '''kubernetes/opencode/receiver-tests.py''' ]
+regexes = [ '''aHR0cHM6Ly9vcGVuY29kZS1sc2lzLTIuZWJydW5vLmZy''' ]
