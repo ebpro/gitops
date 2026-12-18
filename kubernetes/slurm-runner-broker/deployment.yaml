@@ -27,10 +27,16 @@ spec:
       app.kubernetes.io/instance: slurm-runner-broker
   template:
     metadata:
-      # No synthetic rollout annotation any more: both images below are pinned
-      # to an immutable digest, and changing that digest is itself the git-only
-      # lever that alters the pod template and drives the Recreate rollout.
-      # (kubectl rollout restart is not permitted on this ArgoCD-managed app.)
+      # Rollout levers (kubectl rollout restart is not permitted on this
+      # ArgoCD-managed app):
+      #  * image change  -> bump the pinned digest below (immutable; Harbor
+      #    retains old digests for rollback);
+      #  * config change -> envFrom never hot-reloads, so the checksum of the
+      #    broker-config data lines below is the git-only template lever that
+      #    drives the Recreate restart (2026-11-17: SLURM_TIME bump;
+      #    2026-11-19: SLURM_PARTITION ouranos -> cpu).
+      annotations:
+        slurm-runner-broker/config: c2bf51efec5e5134e00ed4eb1a0fae6271c6190f5254adeac63fc907f1f28580
       labels:
         app.kubernetes.io/name: slurm-runner-broker
         app.kubernetes.io/instance: slurm-runner-broker
@@ -72,7 +78,7 @@ spec:
         # (same image, same uid) so the main container gets a real HOME.
         - name: seed-ssh
           # Same immutable digest as the broker container below.
-          image: harbor.ebruno.fr/library/slurm-runner-broker@sha256:02b63cf9d00d79901b99a4af63990cfe4579dbd5298b3f7b72048a6f90be9e52
+          image: harbor.ebruno.fr/library/slurm-runner-broker@sha256:4b22d08e1c8f3e775f9dc9e8b0b4a4ee1e80c79a7de6de8b13bef3645d720f5d
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -100,8 +106,8 @@ spec:
       containers:
         - name: broker
           # Pinned to an immutable digest, not :latest. This is the deploy
-          # lever: Harbor tag sha-6d21861 (nested commit 6d21861, Woodpecker
-          # pipeline 23) == this digest. A new broker build reaches the cluster
+          # lever: Harbor tag sha-bb2fd4d (commit bb2fd4d, Woodpecker
+          # pipeline 27) == this digest. A new broker build reaches the cluster
           # only when someone edits this line, so an unrelated CI push can never
           # move it, and a rollout can never pull a half-built image. To roll
           # back, put the previous digest back here (Harbor retains them).
@@ -111,7 +117,7 @@ spec:
           # live object, so every pod start re-contacted Harbor — on a cold
           # cluster boot the broker sat in ImagePullBackoff until Harbor and its
           # DB were up, for an image already on the node.
-          image: harbor.ebruno.fr/library/slurm-runner-broker@sha256:02b63cf9d00d79901b99a4af63990cfe4579dbd5298b3f7b72048a6f90be9e52
+          image: harbor.ebruno.fr/library/slurm-runner-broker@sha256:4b22d08e1c8f3e775f9dc9e8b0b4a4ee1e80c79a7de6de8b13bef3645d720f5d
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:

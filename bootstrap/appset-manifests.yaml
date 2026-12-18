@@ -13,6 +13,7 @@ spec:
         directories:
           - path: kubernetes/cilium
           - path: kubernetes/ci
+          - path: kubernetes/ci-rotation
           - path: kubernetes/coredns
           - path: kubernetes/oauth2-proxy
           - path: kubernetes/ingress
@@ -21,8 +22,6 @@ spec:
           - path: kubernetes/garage-storage
           - path: kubernetes/arc
           - path: kubernetes/keycloak-realm
-          - path: kubernetes/matrix/element
-          - path: kubernetes/matrix/synapse
           - path: kubernetes/alertmanager
           - path: kubernetes/alertmanager/alertmanager-config
           - path: kubernetes/observability
@@ -37,6 +36,8 @@ spec:
   template:
     metadata:
       name: '{{path.basename}}'
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
     spec:
       project: platform
       ignoreDifferences:

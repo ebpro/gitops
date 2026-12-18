@@ -1,0 +1,57 @@
+# gitleaks v8.30.1 — allowlist du gate CI (job gitleaks de .github/workflows/ci-gate.yaml)
+# Politique: analyse worktree-only (--no-git), pas d'exclusions larges, une entrée par
+# faux positif justifié, preuve en commentaire. Le premier run Actions est l'oracle.
+# Schéma vérifié source v8.30.1 config/config.go:20 — global `allowlists` (pluriel),
+# champs `paths`/`regexes` (tableaux). La version initiale `[[allowlist]]`+`regex`/`path`
+# était silencieusement ignorée (clés inconnues), d'où cette correction.
+[extend]
+useDefault = true
+
+[[allowlists]]
+id = "ci-gate-fp-1"
+description = "Kubernetes Secret object name in microcks values (not a credential)"
+regexes = [ '''microcks-mongodb-connection''' ]
+
+# Marqueurs de rotation du realm export (scrub 2026-11-30, batch de rotation planifié) :
+# PENDING-ROTATION = à rotater via Vault (secret/data/oidc/<client>) + admin API Keycloak.
+# Le live realm n'a JAMAIS relu ces valeurs : import = IGNORE_EXISTING + le reconciler
+# `push_client_secret` skippe les clients existants (bootstrap/keycloak-reconciler/configmap.yaml L270-273).
+# Source de vérité = realm live + Vault. Preuve regex (match RE2 vérifié le 2026-11-30) :
+# - la regex générique couvre les 12 marqueurs 2026-11-30 (11 client secrets + clientSecret
+#   IdP gitea) ET le vieux marqueur harbor L1106 (`ROTATED-2026-08-19-source-of-truth-...`)
+#   → pas de littéral harbor ;
+# - le vieux marqueur backstage L929 (sans segment date) ne matche PAS la regex générique
+#   → littéral strictement nécessaire.
+# - mesuré 2026-12-04 : seul PENDING-ROTATION vivant = L2345 (gitea-IdP) ; le 11ᵉ (synapse) est mort avec le bloc client en 7feebf5.
+[[allowlists]]
+id = "ci-gate-fp-3"
+description = "Realm-export rotation markers (PENDING-ROTATION = rotate via Vault + admin API, batch planned; live realm never re-read these values — IGNORE_EXISTING import + reconciler skip; source of truth = live realm + Vault secret/data/oidc/<client>)"
+paths = [ '''kubernetes/keycloak-realm/platform-realm-configmap.yaml''' ]
+regexes = [ '''ROTATED-[0-9A-Za-z-]+-source-of-truth-[0-9A-Za-z_-]+''', '''ROTATED-source-of-truth-Vault-secret-keycloak-clientSecretBackstage-live-realm-wins''' ]
+
+# FP prouvés par exécution le 2026-11-30 (mission G2 ; gate run 46411374836 sur PR #33) :
+[[allowlists]]
+id = "ci-gate-fp-4"
+description = "Upstream default placeholder of microcks chart 1.14.0 — UUID byte-identical to the official tarball microcks-1.14.0.tgz from microcks.io/helm (verified 2026-11-30); vendored file, never a live credential"
+paths = [ '''helm/vendor/microcks/values.yaml''' ]
+regexes = [ '''serviceAccountCredentials: ab54d329-e435-41ae-a900-ec6b3fe15c54''' ]
+
+[[allowlists]]
+id = "ci-gate-fp-5"
+description = "ExternalSecret remoteRef.key = Vault path pointer (secret/data/oidc/..., not a secret value); cross-checked against live Vault list secret/metadata/oidc (entry exists); sibling remoteRef lines in the same file prove the identical shape"
+paths = [ '''kubernetes/postgresql/keycloak-external-secret.yaml''' ]
+regexes = [ '''key: oidc/sonarqube''' ]
+
+# FP prouvé par exécution le 2026-12-17 (PR #37 / OPS-23 ; run ci-gate 50013384432,
+# job gitleaks 154168340371 : `generic-api-key` sur receiver-tests.py:492). Le littéral
+# `DEEP_SERVER_KEY` est la base64 de l'URL PUBLIQUE `https://opencode-lsis-2.ebruno.fr`
+# (== DEEP_ORIGIN, la ligne juste au-dessus) — fixture de construction de deep-link,
+# jamais une crédential. Preuve : `echo aHR0cHM6Ly9vcGVuY29kZS1sc2lzLTIuZWJydW5vLmZy | base64 -d`
+# rend l'URL publique ; les tests comparent l'URL générée à
+# `f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/..."`. La règle générique matche l'entropie de
+# la base64 d'une URL (FP déterministe). Ce FP préexiste sur main depuis OPS-12 (a3fbd33).
+[[allowlists]]
+id = "ci-gate-fp-6"
+description = "Deep-link test fixture: DEEP_SERVER_KEY is base64 of the public server URL (https://opencode-lsis-2.ebruno.fr), identical to DEEP_ORIGIN; not a credential (pre-existing on main since OPS-12)"
+paths = [ '''kubernetes/opencode/receiver-tests.py''' ]
+regexes = [ '''aHR0cHM6Ly9vcGVuY29kZS1sc2lzLTIuZWJydW5vLmZy''' ]

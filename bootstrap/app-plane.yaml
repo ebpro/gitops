@@ -3,18 +3,20 @@ kind: Application
 metadata:
   name: plane
   namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
   annotations:
     argocd.argoproj.io/sync-wave: '20'
 spec:
   project: platform
   source:
     repoURL: https://helm.plane.so
-    targetRevision: 1.6.1
+    targetRevision: 1.9.2
     chart: plane-ce
     helm:
       releaseName: plane
       valueFiles:
-      - https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/plane/values.yaml?v=7
+      - https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/plane/values.yaml?v=9
   destination:
     server: https://kubernetes.default.svc
     namespace: plane

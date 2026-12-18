@@ -1,0 +1,252 @@
+# SSO redirect_uri drift canary — blackbox-exporter, manifests bruts (zéro helm).
+#
+# Contexte : kube-prometheus-stack 80.6.0 n'embarque AUCUN sous-chart blackbox
+# (les CRDs sont le seul sous-chart `crds`) → le prober est déployé ici en
+# manifests standard, appliqués par l'App ArgoCD `observability` (AppSet
+# kubernetes-manifests, bootstrap/appset-manifests.yaml:29, path par basename).
+#
+# Les Probes (sso-canary-probes.yaml) ciblent ce Service via
+# spec.prober.url = blackbox.kube-prometheus:9115 — le nom `blackbox` est requis.
+---
+# NB rollout : sans helm, un edit du blob `modules` ci-dessous NE redémarre PAS le pod
+# (blackbox ne recharge pas son CM à chaud) → bumpers configRevision du pod à chaque changement.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blackbox-config
+  namespace: kube-prometheus
+  labels:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+data:
+  blackbox.yaml: |
+    modules:
+      # Sain : Keycloak rend 200 (page de login) pour une paire client/redirect valide.
+      sso-login:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [200]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+      # Watchdog inverse : Keycloak DOIT rejeter (400) un redirect_uri inconnu.
+      sso-login-reject:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [400]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+      # ── Lot B edge-canaries (oracle mesuré 2026-12-01) ──────────────────────
+      # fwd-auth : la racine d'une app protégée par oauth2-proxy DOIT répondre
+      # 302 dont la Location pointe sur l'authorize Keycloak avec le redirect_uri
+      # de l'app. Encodage exact du paramètre non tranché → regex tolérante
+      # (les deux formes %3A%2F%2F et :// sont acceptées).
+      fwd-sonarqube:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [302]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+          fail_if_header_not_matches:
+            - header: Location
+              allow_missing: false
+              regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)sonarqube\.ebruno\.fr'
+      fwd-pactbroker:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [302]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+          fail_if_header_not_matches:
+            - header: Location
+              allow_missing: false
+              regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)pactbroker\.ebruno\.fr'
+      fwd-opencode:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [302]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+          fail_if_header_not_matches:
+            - header: Location
+              allow_missing: false
+              regexp: '^https://keycloak\.ebruno\.fr/.*redirect_uri=https(%3A%2F%2F|://)opencode\.ebruno\.fr'
+      # oauth2-proxy lui-même : /oauth2/auth sans session = 401 (mesuré 2026-12-01).
+      oauth2-authz:
+        prober: http
+        timeout: 8s
+        http:
+          valid_status_codes: [401]
+          follow_redirects: false
+          preferred_ip_protocol: ip4
+      # DNS : la CIBLE de la sonde est le SERVEUR (kube-dns) ; un module par nom
+      # résolu. Sain = NOERROR et au moins un RR A en réponse.
+      # qname porté par le module : spec.dns n'existe pas dans le CRD Probe installé (pruning silencieux prouvé 2026-12-01)
+      dns-keycloak:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: keycloak.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-gitea:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: gitea.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-harbor:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: harbor.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-oauth2proxy:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: oauth2proxy.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      dns-microcks-grpc:
+        prober: dns
+        timeout: 5s
+        dns:
+          query_name: microcks-grpc.ebruno.fr
+          query_type: A
+          query_class: IN
+          transport_protocol: udp
+          recursion_desired: true
+          valid_rcodes:
+            - NOERROR
+          validate_answer_rrs:
+            fail_if_none_matches_regexp:
+              - '\tIN\tA\t'
+      # TCP brut vers le relais matrix du domicile (tiers — pas de HTTP à sonder ici).
+      tcp-famillebruno:
+        prober: tcp
+        timeout: 5s
+        tcp:
+          tls: false
+          preferred_ip_protocol: ip4
+          ip_protocol_fallback: false
+      # Module TCP générique (simple prise de connexion) — consommateur actuel :
+      # canari NodePort SSH gitea (gitea-ssh-canary-probes.yaml, port 30022 ouvert 2026-12-07).
+      tcp_connect:
+        prober: tcp
+        timeout: 5s
+        tcp:
+          tls: false
+          preferred_ip_protocol: ip4
+          ip_protocol_fallback: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: blackbox-exporter
+  namespace: kube-prometheus
+  labels:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus-blackbox-exporter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prometheus-blackbox-exporter
+      # Édit du blob modules sans helm ⇒ reload manuel : bumpers cette valeur à 3, 4…
+      annotations:
+        configRevision: "5"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+        - name: blackbox-exporter
+          image: quay.io/prometheus/blackbox-exporter:v0.29.1
+          args:
+            - --config.file=/etc/blackbox/blackbox.yaml
+          ports:
+            - name: http
+              containerPort: 9115
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9115
+          readinessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9115
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/blackbox
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: blackbox-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  # Nom imposé : Probe.spec.prober.url référence blackbox.kube-prometheus:9115
+  name: blackbox
+  namespace: kube-prometheus
+  labels:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: prometheus-blackbox-exporter
+  ports:
+    - name: http
+      port: 9115
+      targetPort: http

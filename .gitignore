@@ -24,3 +24,6 @@ id_rsa*
 *.db
 # --- ArgoCD v3 hidden write-back dotfiles (never committable) ---
 .argocd-source*
+
+# --- scratch agent (sources téléchargés, diagnostics) ---
+.debug-tmp/

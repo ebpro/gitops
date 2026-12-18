@@ -6,7 +6,7 @@ metadata:
   labels:
     app.kubernetes.io/name: open-webui
 spec:
-  replicas: 0
+  replicas: 1
   strategy:
     type: Recreate
   selector:
@@ -18,9 +18,26 @@ spec:
         app.kubernetes.io/name: open-webui
     spec:
       terminationGracePeriodSeconds: 60
+      # Re-enabled on the arm64 worker 2026-12-10 (operator-validated).
+      # Image ghcr.io/open-webui/open-webui:v0.14.0 = multi-arch OCI index
+      # (amd64+arm64, manifest vérifié le 2026-12-10 pour le bump v0.11.3→
+      # v0.14.0 ; 0.13/0.14 portent des migrations DB — ScheduledBackup
+      # open-webui-db-backup jouait encore 12 h avant le bump). The PVC is local-path
+      # WaitForFirstConsumer: on claim recreation it re-provisions on THIS
+      # node (the old PV was node-bound to compute-lsis-2; helper pods of
+      # the provisioner are assigned via spec.nodeName, taint-immune).
+      # NOTE: LiteLLM backend (llm-gateway) réactivé 2026-12-10 — le backend
+      # mobile A100/ouranos s'enregistre via kubernetes/llm-gateway/slurm/.
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
       containers:
         - name: open-webui
-          image: ghcr.io/open-webui/open-webui:v0.11.3
+          image: ghcr.io/open-webui/open-webui:v0.14.0
           ports:
             - name: http
               containerPort: 8080
@@ -58,6 +75,11 @@ spec:
             - name: WEBUI_URL
               value: https://openwebui.ebruno.fr
             - name: ENABLE_SIGNUP
+              value: "false"
+            # SSO-only (operator-validated 2026-12-10): hides the local
+            # email/password login form; Keycloak OIDC is the only sign-in
+            # path in the UI. Var verified live in v0.14.0 config.py:1725.
+            - name: ENABLE_LOGIN_FORM
               value: "false"
             - name: ENABLE_OAUTH_SIGNUP
               value: "true"

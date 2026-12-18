@@ -1,0 +1,85 @@
+# PR-3: rotation d'expiration Reposilite (extension seule - zero rotation de secret,
+# zero consommateur touche ; rollback = suspend: true). Semantique API verrouillee par
+# la sonde G-B 2026-11-30 : PUT = remplacement total (interdit ici), PATCH = partiel sans
+# rotation (seul verbe utilise). Lock = CAS Vault secret/rotation/state + Forbid.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ci-rotation
+  namespace: ci-rotation
+  labels:
+    app.kubernetes.io/name: ci-rotation
+    app.kubernetes.io/component: reposilite-expiry
+spec:
+  schedule: "17 4 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 172800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: ci-rotation
+            app.kubernetes.io/component: reposilite-expiry
+        spec:
+          serviceAccountName: ci-rotation
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            # fsGroup makes the 0400 secret mount group-readable for uid 1000
+            # (kubelet chgrp tmpfs volume to this GID); fixes PermissionError
+            # seen on the first manual job run 2026-11-30.
+            fsGroup: 1000
+          containers:
+            - name: rotate
+              # docker.io only (Harbor must never be on the rotation path)
+              image: docker.io/library/python:3.12-alpine
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-u", "/opt/script/rotate_reposilite.py"]
+              env:
+                - name: VAULT_ADDR
+                  value: "http://vault-active.vault.svc.cluster.local:8200"
+                - name: REPOSILITE_URL
+                  value: "http://reposilite.reposilite.svc.cluster.local:8080"
+                - name: REPOSILITE_TOKENS
+                  value: "ci-reader,ci-deployer,root"
+                - name: EXPIRY_THRESHOLD_DAYS
+                  value: "7"
+                - name: EXPIRY_EXTEND_DAYS
+                  value: "90"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests: {cpu: 20m, memory: 32Mi}
+                limits: {cpu: 100m, memory: 96Mi}
+              volumeMounts:
+                - name: script
+                  mountPath: /opt/script
+                  readOnly: true
+                - name: approle
+                  mountPath: /var/run/secrets/vault-approle
+                  readOnly: true
+          volumes:
+            - name: script
+              configMap:
+                name: ci-rotation-script
+                defaultMode: 0444
+            - name: approle
+              secret:
+                secretName: vault-ci-rotation-approle
+                defaultMode: 0400
+                items:
+                  - key: role-id
+                    path: role-id
+                  - key: secret-id
+                    path: secret-id

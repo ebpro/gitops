@@ -1,0 +1,28 @@
+# Service du receiver OPS-12 — ClusterIP UNIQUEMENT.
+#
+# Anti-goal explicite du ticket : aucune route publique, aucune IngressRoute.
+# Plane (ns plane, dans le cluster) joint ce service par DNS de cluster :
+#   http://opencode-receiver.opencode.svc.cluster.local:8090/plane
+# C'est cet hôte qu'il faut mettre dans WEBHOOK_ALLOWED_HOSTS côté Plane (le
+# rejet SSRF des IP privées/hôtes non-listés est le piège de phase 0 ; voir le
+# commentaire dans helm/releases/plane/values.yaml).
+#
+# Port unique 8090->8090, targetPort nommé `http` (même convention que
+# kubernetes/opencode/service.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: opencode-receiver
+  namespace: opencode
+  labels:
+    app.kubernetes.io/name: opencode-receiver
+    app.kubernetes.io/component: dispatcher
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8090
+      protocol: TCP
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: opencode-receiver

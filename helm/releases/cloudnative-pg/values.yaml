@@ -1,5 +1,13 @@
 installCRDs: true
 
+# PodMonitor operateur (chart 0.29.0, cle verifiee dans le tgz : monitoring.podMonitorEnabled) :
+# scrape le port "metrics" (8080) du pod operateur pour alimenter les regles CNPG reelles.
+# selectorLabels = name+instance => ne scrape QUE le pod du release suivi (instance=cloudnative-pg),
+# pas le deploy orphelin cnpg-cloudnative-pg (instance=cnpg, non trace ArgoCD — finding 2026-12-09).
+# Remplace la garde de silence CNPGMetricsNotScraped (platform-alerts.yaml) une fois les series verifiees.
+monitoring:
+  podMonitorEnabled: true
+
 tolerations:
   - key: kubernetes.io/arch
     operator: Equal

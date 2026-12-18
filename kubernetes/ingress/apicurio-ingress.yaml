@@ -1,3 +1,15 @@
+# Auth OIDC native Keycloak (bascule oauth2-proxy, 2026-12-09).
+#
+# Avant : motif B house — Ingress networking avec middleware fwd-auth
+# (oauth2-proxy) + un IngressRoute de secours /oauth2/ (priority 20) parce que
+# l'annotation router.middlewares ne sait pas exprimer la negation !PathPrefix.
+# Desormais : l'UI Apicurio authentifie elle-meme les humains via Keycloak
+# (client public `apicurio-registry`, flux authorization code + PKCE) et l'API
+# valide les Bearer tokens du client confidentiel `registry-api`. oauth2-proxy
+# ne vit plus sur cette edge : ni fwd-auth, ni route /oauth2/ de secours.
+#
+# Le middleware `fwd-auth-headers` (sslRedirect + HSTS) EST CONSERVE : il ne
+# depend pas de oauth2-proxy et protege toujours le service public.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -7,6 +19,7 @@ metadata:
     traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
     traefik.ingress.kubernetes.io/router.tls: "true"
     traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt-ovh
+    traefik.ingress.kubernetes.io/router.middlewares: apicurio-fwd-auth-headers@kubernetescrd
 spec:
   ingressClassName: traefik
   rules:

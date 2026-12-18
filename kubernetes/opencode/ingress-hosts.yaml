@@ -1,0 +1,232 @@
+# Route les serveurs opencode PAR HOTE derriere le meme SSO que le pod.
+# Modele (mesure 2026-12-14) : chaque hote lance `opencode serve --hostname
+# 0.0.0.0` (port 4096) ; Traefik route par Host() vers l'IP de l'hote via un
+# Service sans selecteur + Endpoints statiques ; meme middleware fwd-auth
+# (oauth2-proxy -> Keycloak) que opencode.ebruno.fr ; pair local a chaque
+# hote : `opencode pair --url https://<hote>.ebruno.fr`.
+# Hote eteint/hors VLAN = 502 sur sa route seule (les autres vivent).
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opencode-lsis-1
+  namespace: opencode
+spec:
+  ports:
+    - name: http
+      port: 4096
+      protocol: TCP
+      targetPort: 4096
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: opencode-lsis-1
+  namespace: opencode
+subsets:
+  - addresses:
+      - ip: 10.2.248.32
+    ports:
+      - name: http
+        port: 4096
+        protocol: TCP
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: opencode-lsis-1-headers
+  namespace: opencode
+spec:
+  headers:
+    sslRedirect: true
+    sslHost: opencode-lsis-1.ebruno.fr
+    stsSeconds: 63072000
+    stsIncludeSubdomains: true
+    stsPreload: true
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: opencode-lsis-1-ingress
+  namespace: opencode
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`opencode-lsis-1.ebruno.fr`) && PathPrefix(`/oauth2/`)
+      priority: 20
+      services:
+        - name: oauth2-proxy
+          namespace: oauth2-proxy
+          port: 4180
+    - kind: Rule
+      match: Host(`opencode-lsis-1.ebruno.fr`) && !PathPrefix(`/oauth2/`)
+      priority: 10
+      middlewares:
+        - name: fwd-auth
+        - name: opencode-lsis-1-headers
+      services:
+        - name: opencode-lsis-1
+          namespace: opencode
+          port: 4096
+  tls:
+    certResolver: letsencrypt-ovh
+
+---
+  # OPS-18 (mesure 2026-12-15) : la cible reelle est le serveur de l'unite SYSTEME
+  # opencode.service (port 4097), seule a charger le fichier d'env genere par la sync
+  # -- donc la PATH qui rend node/npx atteignables par execvp et les secrets des MCP.
+  # L'unite user sur 4096 est decommissionnee. Ici, seul le port de l'Endpoints route
+  # (Service sans selecteur) ; targetPort est garde coherent pour la lisibilite, il
+  # n'a aucun effet ; spec.ports.port reste 4096 : c'est le port CLUSTER reference par
+  # l'IngressRoute, le changer casserait la route.
+apiVersion: v1
+kind: Service
+metadata:
+  name: opencode-lsis-2
+  namespace: opencode
+spec:
+  ports:
+    - name: http
+      port: 4096
+      protocol: TCP
+      targetPort: 4097
+---
+  # OPS-18 (mesure 2026-12-15) : la cible reelle est le serveur de l'unite SYSTEME
+  # opencode.service (port 4097), seule a charger le fichier d'env genere par la sync
+  # -- donc la PATH qui rend node/npx atteignables par execvp et les secrets des MCP.
+  # L'unite user sur 4096 est decommissionnee. Ici, seul le port de l'Endpoints route
+  # (Service sans selecteur) ; targetPort est garde coherent pour la lisibilite, il
+  # n'a aucun effet ; spec.ports.port reste 4096 : c'est le port CLUSTER reference par
+  # l'IngressRoute, le changer casserait la route.
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: opencode-lsis-2
+  namespace: opencode
+subsets:
+  - addresses:
+      - ip: 10.2.248.31
+    ports:
+      - name: http
+        port: 4097
+        protocol: TCP
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: opencode-lsis-2-headers
+  namespace: opencode
+spec:
+  headers:
+    sslRedirect: true
+    sslHost: opencode-lsis-2.ebruno.fr
+    stsSeconds: 63072000
+    stsIncludeSubdomains: true
+    stsPreload: true
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: opencode-lsis-2-ingress
+  namespace: opencode
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`opencode-lsis-2.ebruno.fr`) && PathPrefix(`/oauth2/`)
+      priority: 20
+      services:
+        - name: oauth2-proxy
+          namespace: oauth2-proxy
+          port: 4180
+    - kind: Rule
+      match: Host(`opencode-lsis-2.ebruno.fr`) && !PathPrefix(`/oauth2/`)
+      priority: 10
+      middlewares:
+        - name: fwd-auth
+        - name: opencode-lsis-2-headers
+      services:
+        - name: opencode-lsis-2
+          namespace: opencode
+          port: 4096
+  tls:
+    certResolver: letsencrypt-ovh
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opencode-pcgpu
+  namespace: opencode
+spec:
+  ports:
+    - name: http
+      port: 4096
+      protocol: TCP
+      targetPort: 14096
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: opencode-pcgpu
+  namespace: opencode
+subsets:
+  # Le switch du campus droppe l'entrant 10.2.248.x -> 10.2.251.152:4096
+  # (mesure 2026-12-14 : regle ufw presente, port LISTEN, timeout quand meme ;
+  # 22 et 443 passent, 4096 non — classe VLAN-users du ledger). La cible est
+  # donc le RELAIS local : tunnel ssh sortant du GPU (-R 14096, unite
+  # user-systemd) + socat nodeIP:14096 -> 127.0.0.1:14096 sur compute-lsis-2.
+  # Laptop eteint/hors reseau = connexion refused immediate (502 propre),
+  # plus jamais de trou de 30 s cote Traefik.
+  - addresses:
+      - ip: 10.2.248.31
+    ports:
+      - name: http
+        port: 14096
+        protocol: TCP
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: opencode-pcgpu-headers
+  namespace: opencode
+spec:
+  headers:
+    sslRedirect: true
+    sslHost: opencode-pcgpu.ebruno.fr
+    stsSeconds: 63072000
+    stsIncludeSubdomains: true
+    stsPreload: true
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: opencode-pcgpu-ingress
+  namespace: opencode
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`opencode-pcgpu.ebruno.fr`) && PathPrefix(`/oauth2/`)
+      priority: 20
+      services:
+        - name: oauth2-proxy
+          namespace: oauth2-proxy
+          port: 4180
+    - kind: Rule
+      match: Host(`opencode-pcgpu.ebruno.fr`) && !PathPrefix(`/oauth2/`)
+      priority: 10
+      middlewares:
+        - name: fwd-auth
+        - name: opencode-pcgpu-headers
+      services:
+        - name: opencode-pcgpu
+          namespace: opencode
+          port: 4096
+  tls:
+    certResolver: letsencrypt-ovh

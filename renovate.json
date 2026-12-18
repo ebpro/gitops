@@ -11,10 +11,7 @@
   "platformAutomerge": false,
   "ignorePaths": [
     "kubernetes/link-shortener/**",
-    "kubernetes/argocd-image-updater/**",
-    ".woodpecker/**",
-    ".woodpecker-ci/**",
-    "bootstrap/helm-values/gitea.yaml"
+    "kubernetes/argocd-image-updater/**"
   ],
   "packageRules": [
     {

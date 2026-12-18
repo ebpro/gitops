@@ -1,3 +1,12 @@
+# motif B house (fwd-auth humain + voie api token) — parity Nexus→Reposilite,
+# décision 2026-12-02 ; app sans OIDC natif (prouvé sur le bundle 3.6.3 :
+# oauth/oidc/bearer = 0) ; repo-api = surface machine future, sans consommateur
+# aujourd'hui (DNS à créer par l'humain), prête pour une solution SSO/token externe.
+#
+# Patron copié sur nexus-ingress.yaml + nexus-api-ingress.yaml : les 3 routes
+# vivent dans un seul IngressRoute, le spec.tls (certResolver letsencrypt-ovh)
+# couvre les deux hosts. Middlewares portés par reposilite-middleware.yaml et
+# middleware-strip-spoofable-identity-reposilite.yaml (ns reposilite).
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
@@ -9,13 +18,38 @@ spec:
   entryPoints:
     - websecure
   routes:
+    # (a) oauth2-proxy tient lui-même son chemin /oauth2/ (login, callback,
+    # /robots.txt) : pas de forwardAuth ici, sinon boucle. priority 20 pour
+    # battre la route fourre-tout (b) sur ce préfixe.
     - kind: Rule
-      match: Host(`repo.ebruno.fr`)
+      match: Host(`repo.ebruno.fr`) && PathPrefix(`/oauth2/`)
+      priority: 20
+      services:
+        - name: oauth2-proxy
+          namespace: oauth2-proxy
+          port: 4180
+    # (b) voie humaine : tout ce qui n'est pas /oauth2/ passe par l'edge SSO.
+    # fwd-auth (forwardAuth → oauth2-proxy /checkauth, injecte Gap-Auth) +
+    # fwd-auth-headers (sslRedirect/HSTS), tous deux en ns reposilite.
+    - kind: Rule
+      match: Host(`repo.ebruno.fr`) && !PathPrefix(`/oauth2/`)
+      priority: 10
+      middlewares:
+        - name: fwd-auth
+        - name: fwd-auth-headers
       services:
         - name: reposilite
           port: 8080
+    # (c) voie machine : host dédié, aucun fwd-auth (les clients CI/token ne
+    # peuvent pas négocier un flux OIDC). Sans forwardAuth, rien n'écrase les
+    # headers d'identité → seul strip-spoofable-identity s'applique (patron
+    # nexus-api). Reposilite ne lit aucun header d'identité aujourd'hui : ce
+    # middleware est une assurance pour le jour où il les lirait.
     - kind: Rule
       match: Host(`repo-api.ebruno.fr`)
+      priority: 10
+      middlewares:
+        - name: strip-spoofable-identity
       services:
         - name: reposilite
           port: 8080

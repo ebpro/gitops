@@ -19,10 +19,21 @@ data:
   # GitHub org whose queued runs are polled + where runners register.
   GH_ORG: "ebpro"
   # Slurm partition + job shape for one ephemeral runner.
-  SLURM_PARTITION: "ouranos"
+  # 2026-11-19: ouranos -> cpu. Every GPU-bearing partition (ouranos, gpu,
+  # besteffort) enforces a cluster-local policy that rejects GPU-less jobs
+  # ("sbatch: error: You must have at least one GPU on this partition") — CI
+  # runs are CPU-only by design, so 162/162 submissions were denied and no
+  # hybrid job ever dispatched. `cpu` is the admin-provisioned GPU-less
+  # partition (node11 only, 128 CPUs, no gres TRES, MaxTime 7d); the
+  # ebrunner-gate argv pin moved with it (same commit; reinstall per A3).
+  SLURM_PARTITION: "cpu"
   SLURM_CPUS: "8"
   SLURM_MEM: "16G"
-  SLURM_TIME: "01:30:00"
+  # 2026-11-17: 01:30:00 -> 02:00:00 for hybrid notebook placement — render
+  # jobs may now land on a live HPC runner, and the reusable render job
+  # timeout is 120 min, which a 90-min wall time would steal mid-run.
+  # Cost accepted: each HPC runner holds a Slurm node up to 2h.
+  SLURM_TIME: "02:00:00"
   # Ephemeral-runner image imported by enroot on the compute nodes. MUST stay
   # digest-pinned: broker.py refuses to start on a tag (job-template.sh keys the
   # image cache by digest, never by tag).
@@ -32,4 +43,19 @@ data:
   JOB_TEMPLATE: "/etc/slurm-broker/job-template.sh"
   # Broker behavior.
   MAX_PARALLEL: "4"
+  # Hybrid overflow (2026-11-18): jobs whose label set is EXACTLY
+  # {self-hosted,linux,x64} (the ARC hybrid fleet is fleet-less + scale-to-zero)
+  # may spill onto an ephemeral HPC runner as an ARC spill, after a grace.
+  # Master switch (kill-switch: set "false" and re-annotate to disarm).
+  HYBRID_OVERFLOW_ENABLED: "true"
+  # Minimum run age (GitHub created_at — restart-proof, no memory state)
+  # before hybrid dispatch, so ARC scale-up (2-4 min cold start) can win first.
+  HYBRID_GRACE_SECONDS: "600"
+  # Sub-cap of the SHARED MAX_PARALLEL budget (never additive): max HPC
+  # runners held concurrently by the overflow.
+  HYBRID_MAX_PARALLEL: "2"
+  # Repos eligible for overflow (regex search on repo full name) — the
+  # fleet-less notebook render wave only. ebpro-org / large / best-practices
+  # never overflow (their jobs carry the hpc label and match pass 1).
+  HYBRID_OVERFLOW_REPOS: "notebook-[a-z0-9-]+"
   POLL_SECONDS: "15"
