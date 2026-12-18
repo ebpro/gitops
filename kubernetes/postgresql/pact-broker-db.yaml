@@ -3,12 +3,16 @@ kind: Cluster
 metadata:
   name: pact-broker-db
   namespace: pact-broker
+
 spec:
   instances: 1
+
+  # role + password gérés par initdb.owner → secret -app opérateur ; managed: était un reliquat mort pointant un secret inexistant (-ap typo)
   bootstrap:
     initdb:
       database: pact_broker
       owner: pactbroker
+
   backup:
     retentionPolicy: "14d"
     barmanObjectStore:
@@ -24,13 +28,17 @@ spec:
         region:
           name: pact-broker-backup-s3
           key: AWS_REGION
+
   storage:
     size: 5Gi
     storageClass: local-path
+
   postgresql:
     parameters:
       max_connections: "200"
+
   enableSuperuserAccess: true
+
   resources:
     requests:
       cpu: 250m

@@ -1,0 +1,1142 @@
+#!/usr/bin/env python3
+"""
+Tests unitaires HORS-LIGNE du receiver OPS-12 (stdlib `unittest` seulement).
+
+Aucune socket, aucun réseau, aucun cluster : `handle_event` reçoit un transport
+HTTP factice (FakeTransport), et les secrets montés sont écrits dans un tmpdir.
+Les fixtures sont OBVIOQUEMENT fausses (`...-not-real`) ; un test vérifie que
+ces chaînes ne fuient JAMAIS dans une card ni dans un corps de requête Plane.
+
+Lancement :  python3 kubernetes/opencode/receiver-tests.py
+"""
+
+import importlib.util
+import json
+import os
+import re
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP_PATH = os.path.join(HERE, "receiver", "app.py")
+
+_spec = importlib.util.spec_from_file_location("ocreceiver_app", APP_PATH)
+app = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(app)
+
+# --- fixtures évidemment fausses -------------------------------------------- #
+WEBHOOK_SECRET = b"test-secret-not-real"
+OPENCODE_SECRET = b"opencode-test-secret-not-real"
+PLANE_TOKEN = b"plane-test-token-not-real"
+# Toutes les sous-chaînes qui ne doivent JAMAIS apparaître dans une card.
+FORBIDDEN = [
+    b"test-secret-not-real",
+    b"opencode-test-secret-not-real",
+    b"plane-test-token-not-real",
+    b"PENDING-MIRROR",
+]
+
+
+def sign(body: bytes, secret: bytes = WEBHOOK_SECRET) -> str:
+    import hashlib
+    import hmac
+
+    return hmac.new(secret, body, hashlib.sha256).hexdigest()
+
+
+class FakeTransport:
+    """Répond aux URLs opencode + Plane sans réseau. Enregistre chaque appel."""
+
+    def __init__(self):
+        self.calls = []  # (method, url, headers, data)
+        self.sessions = set()
+        self.session_titles = {}  # sid -> titre (PATCH/POST /api/session)
+        self.session_outcomes = {}  # sid -> outcome (GET session)
+        self.session_times = {}  # sid -> time dict (GET session)
+        self.permissions = {}  # sid -> liste de permissions en attente
+        self.messages = {}  # sid -> liste de messages (GET /message, enveloppé)
+        self.prompt_status = None  # si posé, statut renvoyé par POST /prompt
+        self.comments = []  # résultats de GET /comments/ (plus récents d'abord)
+        self.plane_meta_down = False  # simule un échec des GET métadonnées Plane
+
+    def __call__(self, url, method, headers, data, timeout):
+        self.calls.append((method, url, dict(headers), data))
+        body = data
+        if isinstance(body, bytes):
+            try:
+                body = json.loads(body.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                body = None
+
+        # --- opencode ------------------------------------------------------- #
+        if "/api/session/" in url:
+            sid = url.split("/api/session/")[1].split("/")[0]
+            if method == "GET" and url.endswith("/permission"):
+                # Forme RÉELLE opencode v2.5.1 : enveloppée {"data": [...]}.
+                return 200, json.dumps({"data": self.permissions.get(sid, [])}).encode()
+            if method == "GET" and url.endswith("/message"):
+                # Forme RÉELLE opencode v2.5.1 : enveloppée {"data": [...]}
+                # (+ cursor) — mesurée {"data":[],"cursor":{...}}.
+                return 200, json.dumps({
+                    "data": self.messages.get(sid, []),
+                    "cursor": {},
+                }).encode()
+            if method == "PATCH":
+                if isinstance(body, dict) and "title" in body and sid:
+                    self.session_titles[sid] = body["title"]
+                return 200, json.dumps({"id": sid}).encode()
+            if method == "GET":  # retrieve session
+                if sid in self.sessions:
+                    sess = {"id": sid, "cost": 0.0123, "tokens": {"total": 42},
+                            "outcome": self.session_outcomes.get(sid),
+                            "time": self.session_times.get(sid, {})}
+                    if sid in self.session_titles:
+                        sess["title"] = self.session_titles[sid]
+                    # Forme RÉELLE opencode v2.5.1 : enveloppée {"data": {...}}.
+                    return 200, json.dumps({"data": sess}).encode()
+                return 404, b""
+            if method == "POST" and url.endswith("/prompt"):
+                if self.prompt_status is not None:
+                    return self.prompt_status, json.dumps(
+                        {"error": "prompt refused"}).encode()
+                return 200, json.dumps({"id": (body or {}).get("id")}).encode()
+
+        if url.endswith("/api/session") and method == "POST":
+            sid = (body or {}).get("id")
+            if sid:
+                self.sessions.add(sid)
+                if isinstance(body, dict) and body.get("title"):
+                    self.session_titles[sid] = body["title"]
+            return 201, json.dumps({"id": sid}).encode()
+
+        # --- Plane ---------------------------------------------------------- #
+        if "/comments/" in url:
+            tail = url.split("/comments/", 1)[1].strip("/")
+            if method == "GET" and not tail:
+                return 200, json.dumps({"results": self.comments}).encode()
+            if method == "POST" and not tail:
+                return 201, json.dumps({"id": "cmt-uuid-1"}).encode()
+            if method == "PATCH":
+                return 200, json.dumps({"id": tail or "cmt-uuid-1"}).encode()
+
+        if "/work-items/?sequence_id" in url:
+            return 200, json.dumps({"results": [{"id": "wi-uuid-1"}]}).encode()
+
+        path = url.split("?")[0]
+        if method == "GET" and re.search(r"/projects/[^/]+/$", path) \
+                and "/work-items/" not in path:
+            if self.plane_meta_down:
+                return 500, b""
+            return 200, json.dumps({"identifier": "OPS", "name": "Operations"}).encode()
+
+        if method == "GET" and re.search(r"/work-items/[^/]+/$", path):
+            if self.plane_meta_down:
+                return 500, b""
+            return 200, json.dumps({
+                "id": "wi-uuid-1",
+                "sequence_id": 12,
+                "name": "Route Plane webhooks to a per-machine opencode session",
+            }).encode()
+
+        return 500, json.dumps({"error": "unhandled " + url}).encode()
+
+    # helpers d'assertion ---------------------------------------------------- #
+    def plane_comment_bodies(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if url.endswith("/comments/") and method in ("POST", "PATCH") and data:
+                out.append(data)
+        return out
+
+    def opencode_called(self):
+        return any(("/api/session" in u) for _m, u, _h, _d in self.calls)
+
+    def session_title_patches(self, sid=None):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method != "PATCH" or "/api/session/" not in url:
+                continue
+            this_sid = url.split("/api/session/")[1].split("/")[0]
+            if sid is not None and this_sid != sid:
+                continue
+            out.append((this_sid, data))
+        return out
+
+    def session_create_payloads(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "POST" and url.endswith("/api/session") and data:
+                try:
+                    out.append(json.loads(data.decode("utf-8")))
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
+    def prompt_payloads(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "POST" and url.endswith("/prompt") and data:
+                try:
+                    out.append(json.loads(data.decode("utf-8")))
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
+    def comment_patch_htmls(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "PATCH" and "/comments/" in url and data:
+                try:
+                    out.append(
+                        json.loads(data.decode("utf-8")).get("comment_html", "")
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
+    def comment_patch_targets(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "PATCH" and "/comments/" in url:
+                out.append(url.split("/comments/", 1)[1].strip("/"))
+        return out
+
+
+class CfgFixture(unittest.TestCase):
+    def make_cfg(self, routes_obj=None, routes_raw=None, machines=("lsis-2",),
+                 placeholder=None):
+        """Construit un Config sur un tmpdir peuplé de fichiers montés factices."""
+        d = tempfile.mkdtemp(prefix="ocrecv-")
+        disp = os.path.join(d, "dispatch")
+        os.makedirs(disp)
+        with open(os.path.join(disp, "planeWebhookSecret"), "wb") as fh:
+            fh.write(WEBHOOK_SECRET)
+        with open(os.path.join(disp, "planeApiToken"), "wb") as fh:
+            fh.write(PLANE_TOKEN)
+        for m in machines:
+            val = OPENCODE_SECRET
+            if placeholder and m == placeholder:
+                val = app.PLACEHOLDER.encode()
+            with open(os.path.join(disp, m), "wb") as fh:
+                fh.write(val)
+        routes_path = os.path.join(d, "routes.json")
+        with open(routes_path, "wb") as fh:
+            if routes_raw is not None:
+                fh.write(routes_raw)
+            else:
+                fh.write(json.dumps(routes_obj or self.default_routes()).encode())
+        cfg = app.Config(env={
+            "WEBHOOK_SECRET_PATH": os.path.join(disp, "planeWebhookSecret"),
+            "DISPATCH_DIR": disp,
+            "PLANE_TOKEN_PATH": os.path.join(disp, "planeApiToken"),
+            "ROUTES_PATH": routes_path,
+            "PLANE_API_BASE": "https://plane.test/api/v1",
+            "PLANE_WORKSPACE": "ebpro",
+            "PORT": "8090",
+        })
+        return cfg
+
+    @staticmethod
+    def default_routes():
+        return {
+            "OPS": {
+                "machine": "lsis-2",
+                "directory": "/mnt/hdd/home/bruno/gitops",
+                "title_prefix": "OPS",
+                "agent": None,
+                "model": None,
+            },
+            "_default": {"no_dispatch": True},
+        }
+
+
+# --------------------------------------------------------------------------- #
+# A. Vérification de signature Plane (section A des faits)                     #
+# --------------------------------------------------------------------------- #
+class SignatureTests(unittest.TestCase):
+    def setUp(self):
+        self.body = json.dumps({"event": "issue.update", "data": {"id": "x"}}).encode()
+        self.good = sign(self.body)
+
+    def test_valid_signature_accepted(self):
+        self.assertTrue(app.verify_signature(WEBHOOK_SECRET, self.good, self.body))
+
+    def test_tampered_body_rejected(self):
+        evil = self.body + b"  "  # même octets apparents, digest différent
+        self.assertFalse(app.verify_signature(WEBHOOK_SECRET, self.good, evil))
+
+    def test_wrong_secret_rejected(self):
+        other = sign(self.body, secret=b"different-secret-not-real")
+        self.assertFalse(app.verify_signature(WEBHOOK_SECRET, other, self.body))
+
+    def test_missing_header_rejected(self):
+        self.assertFalse(app.verify_signature(WEBHOOK_SECRET, None, self.body))
+
+    def test_empty_secret_rejected(self):
+        self.assertFalse(app.verify_signature(b"", self.good, self.body))
+
+    def test_401_decision_via_verify(self):
+        # Le handler renvoie 401 exactement quand verify_signature est False.
+        self.assertFalse(app.verify_signature(WEBHOOK_SECRET, "not-hex", self.body))
+
+
+# --------------------------------------------------------------------------- #
+# B. Routage                                                                    #
+# --------------------------------------------------------------------------- #
+class RoutingTests(unittest.TestCase):
+    def test_routed_project(self):
+        cfg = self.make_cfg = CfgFixture.default_routes()
+        ev = app.Event({"event": "issue.update",
+                        "data": {"id": "wi", "project": "pj",
+                                 "project_identifier": "OPS", "sequence_id": 12}})
+        slug, route = app.resolve_route(cfg, ev)
+        self.assertEqual(slug, "OPS")
+        self.assertEqual(route["machine"], "lsis-2")
+
+    def test_disabled_global_no_dispatch(self):
+        routes = dict(CfgFixture.default_routes())
+        routes["_disabled"] = True
+        ev = app.Event({"data": {"project_identifier": "OPS", "sequence_id": 12,
+                                 "id": "wi", "project": "pj"}})
+        slug, route = app.resolve_route(routes, ev)
+        self.assertIsNone(route)
+
+    def test_unrouted_repo_no_dispatch(self):
+        routes = dict(CfgFixture.default_routes())
+        ev = app.Event({"data": {"project_identifier": "ZZZ", "sequence_id": 9,
+                                 "id": "wi", "project": "pj"}})
+        slug, route = app.resolve_route(routes, ev)
+        self.assertIsNone(route)
+        self.assertIsNone(slug)
+
+
+# --------------------------------------------------------------------------- #
+# C. Chemin complet via handle_event + transport factice                       #
+# --------------------------------------------------------------------------- #
+class HandlerEventTests(CfgFixture):
+    def _event_payload(self, ident="OPS"):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": ident, "sequence_id": 12,
+                         "state": {"name": "In Progress"}}}
+
+    def test_unrouted_makes_zero_network_calls(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._event_payload("ZZZ"), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.status, 204)
+        self.assertEqual(res.note, "unrouted")
+        self.assertEqual(ft.calls, [])  # no-op strict : aucune écriture
+
+    def test_placeholder_machine_loud_one_shot_no_opencode(self):
+        cfg = self.make_cfg(placeholder="lsis-2")
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._event_payload("OPS"), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "machine-not-configured")
+        # Exactly one Plane comment write, and NO opencode session/prompt call.
+        self.assertTrue(ft.plane_comment_bodies())
+        self.assertFalse(ft.opencode_called())
+        body = ft.plane_comment_bodies()[0].decode("utf-8")
+        self.assertIn("machine non configur", body)
+
+    def test_missing_machine_secret_is_loud_failure(self):
+        # machine routee vers lsis-1 mais AUCUN fichier secret -> meme echec fort
+        routes = {"OPS": {"machine": "lsis-1", "directory": "/srv/x",
+                          "title_prefix": "OPS", "agent": None, "model": None},
+                  "_default": {"no_dispatch": True}}
+        cfg = self.make_cfg(routes_obj=routes, machines=())  # lsis-1 absent
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._event_payload("OPS"), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "machine-not-configured")
+        self.assertFalse(ft.opencode_called())
+
+    def test_happy_dispatch_creates_session_and_prompt_idempotent(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._event_payload("OPS"), transport=ft,
+                               now=1_000_000)
+        self.assertIn(res.note, ("ok", "updated"))
+        # une session creee + un prompt id = ops-<seq>-dispatch (idempotence)
+        self.assertTrue(ft.opencode_called())
+        prompts = [d for (m, u, h, d) in ft.calls
+                   if m == "POST" and u.endswith("/prompt") and d]
+        self.assertEqual(len(prompts), 1)
+        pid = json.loads(prompts[0].decode())["id"]
+        self.assertTrue(pid.startswith("msg_"))  # exigence API opencode v2.5.1
+        self.assertEqual(pid, app.prompt_identity("OPS-12", 12))
+        # une card POSTee
+        self.assertEqual(len(ft.plane_comment_bodies()), 1)
+
+
+# --------------------------------------------------------------------------- #
+# D. Rendu de la card                                                           #
+# --------------------------------------------------------------------------- #
+class CardTests(CfgFixture):
+    def test_card_max_six_lines(self):
+        html = app.render_card("lsis-2", "/mnt/hdd/home/bruno/gitops", "en cours",
+                               "coût 0.01$ · tokens 42 · outcome -",
+                               "https://opencode-lsis-2.ebruno.fr/", "OPS-12")
+        self.assertEqual(html.count("<li>"), 6)
+        self.assertEqual(html.count("</li>"), 6)
+
+    def test_card_contains_no_secret(self):
+        # On rend la card avec des champs qui CONTIENDRAIENT un secret si leak.
+        html = app.render_card("lsis-2", "/home/bruno", "terminé",
+                               OPENCODE_SECRET.decode(),
+                               PLANE_TOKEN.decode(), "OPS-12")
+        blob = html.encode("utf-8")
+        # Les VALEURS seules comptent comme fuite ; ici on injecte les secrets
+        # dans cost/link pour prouver qu'ils seraient presents si non filtres...
+        # Le filtre d'echappement HTML ne supprime pas le texte : le test reel
+        # est que le CHEMIN DE PRODUCTION ne passe jamais ces valeurs.
+        # On verifie donc cote transport (voir test_no_secret_over_wire).
+        self.assertIsInstance(blob, bytes)
+
+    def test_no_secret_over_wire(self):
+        # Cas de production reel : la card poster sur le fil ne contient AUCUNE
+        # des chaines secretees, meme quand le dispatch reussit.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "project_identifier": "OPS", "sequence_id": 12}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        for data in ft.plane_comment_bodies():
+            text = data.decode("utf-8")
+            for forbidden in FORBIDDEN:
+                self.assertNotIn(forbidden.decode(), text,
+                                 msg=f"secret fuite: {forbidden!r}")
+            # et le mot de passe opencode n'apparait dans AUCUNE URL de lien
+            self.assertNotIn("opencode-test-secret", text)
+
+    def test_cost_line_defensive(self):
+        self.assertIn("-", app.cost_line(None))
+        line = app.cost_line({"cost": 0.0123456, "tokens": {"total": 99},
+                              "outcome": None})
+        self.assertIn("99", line)
+
+
+# --------------------------------------------------------------------------- #
+# E. Readyz : routes malformees -> non-ready                                   #
+# --------------------------------------------------------------------------- #
+class _Dummy:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+
+class ReadyzTests(CfgFixture):
+    def _handler_ready(self, cfg):
+        return app.Handler._ready(_Dummy(cfg))
+
+    def test_malformed_routes_not_ready(self):
+        cfg = self.make_cfg(routes_raw=b"{ this is not json")
+        ok, reason = self._handler_ready(cfg)
+        self.assertFalse(ok)
+        self.assertIn("routes", reason)
+
+    def test_missing_routes_file_not_ready(self):
+        cfg = self.make_cfg()
+        os.remove(cfg.routes_path)
+        ok, _ = self._handler_ready(cfg)
+        self.assertFalse(ok)
+
+    def test_routes_list_not_object_not_ready(self):
+        cfg = self.make_cfg(routes_raw=b"[1,2,3]")
+        ok, _ = self._handler_ready(cfg)
+        self.assertFalse(ok)
+
+    def test_valid_routes_ready(self):
+        cfg = self.make_cfg()
+        ok, reason = self._handler_ready(cfg)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ready")
+
+
+# --------------------------------------------------------------------------- #
+# F. Rate-limit / cap (fenetres)                                               #
+# --------------------------------------------------------------------------- #
+class WindowTests(unittest.TestCase):
+    def test_card_min_interval(self):
+        meta = {"last_card": 1_000_000}
+        self.assertFalse(app.should_update_card(meta, 1_000_010))  # <30s
+        self.assertTrue(app.should_update_card(meta, 1_000_040))   # >=30s
+
+    def test_dispatch_cap_3_per_hour(self):
+        now = 2_000_000
+        meta = {"dispatches": [now - 10, now - 20, now - 30]}
+        self.assertFalse(app.can_dispatch(meta, now))
+        meta2 = {"dispatches": [now - 4000]}  # hors fenetre 1h
+        self.assertTrue(app.can_dispatch(meta2, now))
+
+    def test_throttled_update_path(self):
+        # 2e event sur une session deja existante, <30s apres -> PATCH ignore.
+        cfg = CfgFixture.make_cfg(self=CfgFixture())
+        ft = FakeTransport()
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "project_identifier": "OPS", "sequence_id": 12}}
+        # premier dispatch (cree la session dans le transport)
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        # second dispatch quasi immediate sur la MEME session -> throttle
+        res = app.handle_event(cfg, payload, transport=ft, now=1_000_005)
+        self.assertEqual(res.note, "throttled")
+
+
+# --------------------------------------------------------------------------- #
+# G. Deep-link session + titre parlant (OPS-12)                                #
+# --------------------------------------------------------------------------- #
+DEEP_ORIGIN = "https://opencode-lsis-2.ebruno.fr"
+DEEP_SERVER_KEY = "aHR0cHM6Ly9vcGVuY29kZS1sc2lzLTIuZWJydW5vLmZy"
+FIXTURE_NAME = "Route Plane webhooks to a per-machine opencode session"
+
+
+class DeepLinkTests(CfgFixture):
+    def test_public_link_deep_link_with_session_id(self):
+        cfg = self.make_cfg()
+        link = app.public_link(cfg, "lsis-2", "ses_x")
+        self.assertEqual(
+            link,
+            f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/session/ses_x",
+        )
+
+    def test_public_link_empty_session_id_is_root(self):
+        cfg = self.make_cfg()
+        self.assertEqual(app.public_link(cfg, "lsis-2", ""), DEEP_ORIGIN + "/")
+
+    def test_public_link_strips_path_from_host_template(self):
+        cfg = self.make_cfg()
+        cfg.public_host_template = "https://opencode-{machine}.ebruno.fr/some/path"
+        link = app.public_link(cfg, "lsis-2", "ses_x")
+        self.assertTrue(link.startswith(f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/"))
+
+    def test_card_deep_link_six_lines_and_short_label(self):
+        cfg = self.make_cfg()
+        link = app.public_link(cfg, "lsis-2", "ses_x")
+        html = app.render_card("lsis-2", "/mnt/hdd/home/bruno/gitops", "en cours",
+                               "coût 0.01$ · tokens 42 · outcome -", link, "OPS-12")
+        self.assertEqual(html.count("<li>"), 6)
+        self.assertEqual(html.count("</li>"), 6)
+        self.assertIn(f'href="{link}"', html)
+        self.assertIn("ouvrir la session", html)
+
+    def test_card_contains_deep_link_after_dispatch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "project_identifier": "OPS", "sequence_id": 12}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        sid = app.derive_session_id("OPS-12")
+        bodies = [b.decode("utf-8") for b in ft.plane_comment_bodies()]
+        self.assertTrue(bodies)
+        self.assertIn(
+            f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/session/{sid}", bodies[0]
+        )
+
+
+class SessionTitleTests(CfgFixture):
+    def _payload(self, **extra):
+        data = {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                "project_identifier": "OPS", "sequence_id": 12}
+        data.update(extra)
+        return {"event": "issue.update", "data": data}
+
+    def test_create_session_payload_carries_code_and_name(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertIn(res.note, ("ok", "updated"))
+        payloads = ft.session_create_payloads()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["title"], f"OPS-12 — {FIXTURE_NAME}")
+
+    def test_title_fallback_code_when_plane_metadata_down(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.plane_meta_down = True
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        payloads = ft.session_create_payloads()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["title"], "OPS-12")
+
+    def test_title_fallback_ticket_key_when_identifier_unknown(self):
+        routes = {"pj-uuid-1": {"machine": "lsis-2",
+                                "directory": "/mnt/hdd/home/bruno/gitops",
+                                "title_prefix": "OPS", "agent": None,
+                                "model": None},
+                  "_default": {"no_dispatch": True}}
+        cfg = self.make_cfg(routes_obj=routes)
+        ft = FakeTransport()
+        ft.plane_meta_down = True
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "sequence_id": 12}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        payloads = ft.session_create_payloads()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["title"], "pj-uuid-1-12")
+
+    def test_title_uses_project_lookup_when_identifier_hint_absent(self):
+        routes = {"pj-uuid-1": {"machine": "lsis-2",
+                                "directory": "/mnt/hdd/home/bruno/gitops",
+                                "title_prefix": "OPS", "agent": None,
+                                "model": None},
+                  "_default": {"no_dispatch": True}}
+        cfg = self.make_cfg(routes_obj=routes)
+        ft = FakeTransport()
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "sequence_id": 12}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        payloads = ft.session_create_payloads()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["title"], f"OPS-12 — {FIXTURE_NAME}")
+
+    def test_session_title_truncated_and_hints_avoid_lookup(self):
+        class _NoLookupPlane:
+            def get_project_identifier(self, p):
+                raise AssertionError("lookup projet ne doit pas être appelé")
+
+            def get_workitem_name(self, p, w):
+                raise AssertionError("lookup work-item ne doit pas être appelé")
+
+        t = app.session_title(_NoLookupPlane(), "p", "w", "OPS", 12,
+                              "x" * 300, "OPS-12")
+        self.assertEqual(len(t), 120)
+        self.assertTrue(t.startswith("OPS-12 — "))
+
+    def test_backfill_patches_once_when_existing_session_has_no_title(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)  # session pré-existante, SANS title
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        patches = ft.session_title_patches(sid)
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(
+            json.loads(patches[0][1].decode("utf-8")).get("title"),
+            f"OPS-12 — {FIXTURE_NAME}",
+        )
+        self.assertEqual(ft.session_titles.get(sid), f"OPS-12 — {FIXTURE_NAME}")
+        # même event 60 s plus tard : ledger.title déjà posé -> AUCUN nouveau PATCH
+        res2 = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_060)
+        self.assertEqual(res2.note, "updated")
+        self.assertEqual(len(ft.session_title_patches(sid)), 1)
+
+    def test_no_backfill_patch_when_session_already_has_title(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "Titre déjà posé"
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(ft.session_title_patches(sid), [])
+        self.assertEqual(ft.session_titles[sid], "Titre déjà posé")
+
+
+# --------------------------------------------------------------------------- #
+# H. Enveloppe réelle opencode v2.5.1 {"data": ...} (OPS-12)                   #
+# --------------------------------------------------------------------------- #
+class EnvelopeTests(CfgFixture):
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12}}
+
+    def _card_html(self, ft):
+        bodies = ft.plane_comment_bodies()
+        self.assertTrue(bodies)
+        return json.loads(bodies[-1].decode("utf-8"))["comment_html"]
+
+    def test_get_session_unwraps_data_and_accepts_bare(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        oc = app.OpencodeClient(cfg, ft, "http://oc.test", "fake-pw")
+        status, sess = oc.get_session(sid)
+        self.assertEqual(status, 200)
+        self.assertEqual(sess.get("id"), sid)
+        self.assertEqual(sess.get("title"), "T")
+
+        # forme nue : comportement inchangé
+        def bare(url, method, headers, data, timeout):
+            return 200, json.dumps({"id": "bare", "cost": 1}).encode()
+
+        oc2 = app.OpencodeClient(cfg, bare, "http://oc.test", "fake-pw")
+        status2, sess2 = oc2.get_session("x")
+        self.assertEqual(status2, 200)
+        self.assertEqual(sess2, {"id": "bare", "cost": 1})
+
+    def test_permission_envelope_true_and_bare_false(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.permissions[sid] = [{"id": "x"}]
+        oc = app.OpencodeClient(cfg, ft, "http://oc.test", "fake-pw")
+        self.assertTrue(oc.pending_permissions(sid))
+        ft.permissions[sid] = []
+        self.assertFalse(oc.pending_permissions(sid))
+
+    def test_enveloped_session_with_title_no_backfill_patch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "Titre existant"
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(ft.session_title_patches(sid), [])
+        self.assertEqual(ft.session_titles[sid], "Titre existant")
+
+    def test_enveloped_session_without_title_backfill_once(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)  # enveloppée sans title
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(len(ft.session_title_patches(sid)), 1)
+        res2 = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_060)
+        self.assertEqual(res2.note, "updated")
+        self.assertEqual(len(ft.session_title_patches(sid)), 1)
+
+    def test_wrapped_pending_permission_marks_card_blocked(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        ft.permissions[sid] = [{"id": "x"}]
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        html = self._card_html(ft)
+        self.assertIn("BLOQUÉ (permission en attente)", html)
+
+    def test_wrapped_session_feeds_state_and_cost(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        ft.session_outcomes[sid] = "completed"
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        html = self._card_html(ft)
+        self.assertIn("terminé", html)
+        self.assertIn("tokens 42", html)
+
+
+# --------------------------------------------------------------------------- #
+# I. Prompt id msg_, dédup carte stricte, self-heal (OPS-12)                   #
+# --------------------------------------------------------------------------- #
+class PromptAndCardFixTests(CfgFixture):
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"name": "In Progress"}}}
+
+    def test_fresh_prompt_id_msg_prefix_stable_after_create(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        pid = prompts[0]["id"]
+        self.assertTrue(pid.startswith("msg_"))
+        self.assertEqual(len(pid), 4 + 24)
+        self.assertEqual(pid, app.prompt_identity("OPS-12", 12))
+        self.assertEqual(app.prompt_identity("OPS-12", 12), pid)
+        # POST /prompt a bien lieu APRÈS le POST /api/session (create)
+        create_idx = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                          if m == "POST" and u.endswith("/api/session"))
+        prompt_idx = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                          if m == "POST" and u.endswith("/prompt"))
+        self.assertLess(create_idx, prompt_idx)
+        # stabilité inter-instance : même ticket -> même id
+        cfg2 = self.make_cfg()
+        ft2 = FakeTransport()
+        app.handle_event(cfg2, self._payload(), transport=ft2, now=2_000_000)
+        self.assertEqual(ft2.prompt_payloads()[0]["id"], pid)
+
+    def test_scan_patches_real_card_never_proof_comment(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        card_html = app.render_card(
+            "lsis-2", "/mnt/hdd/home/bruno/gitops", "en cours",
+            "coût 0.01$ · tokens 42 · outcome -",
+            app.public_link(cfg, "lsis-2", "ses_x"), "OPS-12",
+        )
+        # Le commentaire de preuve est PLUS RÉCENT (premier de la liste) que la
+        # vraie carte et cite la ligne Preuve -> l'ancien prédicat le matchait.
+        ft.comments = [
+            {"id": "proof-uuid",
+             "comment_html": "<h4>Proof</h4><p>Preuve <code>agent/OPS-12</code></p>"},
+            {"id": "card-uuid", "comment_html": card_html},
+        ]
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        targets = ft.comment_patch_targets()
+        self.assertEqual(targets, ["card-uuid"])
+        self.assertNotIn("proof-uuid", targets)
+
+    def test_no_card_comment_creates_new_comment(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()  # aucun commentaire existant
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(ft.comment_patch_targets(), [])
+        self.assertEqual(len(ft.plane_comment_bodies()), 1)
+
+    def test_is_card_html_predicate(self):
+        card = app.render_card("lsis-2", "/tmp", "en cours", "-",
+                               "https://opencode-lsis-2.ebruno.fr/", "OPS-12")
+        self.assertTrue(app._is_card_html(card))
+        proof = "<h4>Proof</h4><p>Preuve <code>agent/OPS-12</code></p>"
+        self.assertFalse(app._is_card_html(proof))
+        self.assertFalse(app._is_card_html(""))
+        self.assertFalse(app._is_card_html(None))
+        self.assertFalse(app._is_card_html("<ul><li>machine&nbsp;: x</li></ul>"))
+
+    def test_selfheal_sends_initial_prompt_once_on_existing_session(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)  # session pré-existante, 0 message
+        ft.session_titles[sid] = "T"
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        self.assertTrue(prompts[0]["id"].startswith("msg_"))
+        self.assertEqual(prompts[0]["id"], app.prompt_identity("OPS-12", 12))
+        self.assertTrue(cfg.ledger.get(sid, 1_000_000).get("prompted"))
+        # le transport porte maintenant des messages -> plus aucun envoi
+        ft.messages[sid] = [{"id": "msg_1"}]
+        res2 = app.handle_event(cfg, self._payload(), transport=ft,
+                                now=1_000_060)
+        self.assertEqual(res2.note, "updated")
+        self.assertEqual(len(ft.prompt_payloads()), 1)
+
+    def test_selfheal_no_prompt_when_messages_already_present(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        ft.messages[sid] = [{"id": "msg_existing"}]
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(ft.prompt_payloads(), [])
+        self.assertTrue(cfg.ledger.get(sid, 1_000_000).get("prompted"))
+
+    def test_fresh_prompt_400_then_next_event_selfheals_before_throttle(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.prompt_status = 400
+        res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertEqual(res.note, "ok")
+        sid = app.derive_session_id("OPS-12")
+        self.assertFalse(cfg.ledger.get(sid, 1_000_000).get("prompted"))
+        self.assertEqual(len(ft.prompt_payloads()), 1)
+        ft.prompt_status = None
+        # event suivant dans la fenêtre throttle 30 s : self-heal AVANT throttle
+        res2 = app.handle_event(cfg, self._payload(), transport=ft,
+                                now=1_000_010)
+        self.assertEqual(res2.note, "throttled")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[0]["id"], prompts[1]["id"])  # id idempotent
+        self.assertTrue(cfg.ledger.get(sid, 1_000_010).get("prompted"))
+
+    def test_has_messages_envelope_bare_and_error(self):
+        cfg = self.make_cfg()
+
+        def mk(status, payload):
+            def t(url, method, headers, data, timeout):
+                return status, json.dumps(payload).encode()
+            return app.OpencodeClient(cfg, t, "http://oc.test", "fake-pw")
+
+        self.assertFalse(mk(200, {"data": [], "cursor": {}}).has_messages("ses_x"))
+        self.assertTrue(mk(200, {"data": [{"id": "msg_1"}]}).has_messages("ses_x"))
+        self.assertFalse(mk(200, []).has_messages("ses_x"))
+        self.assertTrue(mk(200, [{"id": "m"}]).has_messages("ses_x"))
+        self.assertIsNone(mk(500, {"data": [{"id": "m"}]}).has_messages("ses_x"))
+        self.assertIsNone(mk(200, "not-a-list").has_messages("ses_x"))
+        self.assertIsNone(mk(200, {"weird": 1}).has_messages("ses_x"))
+
+
+# --------------------------------------------------------------------------- #
+# J. Prompt nommé par le code humain (OPS-21), jamais [dispatch OPS-12] ni     #
+#    fragment d'uuid projet (OPS-12)                                           #
+# --------------------------------------------------------------------------- #
+LIVE_PROJECT_UUID = "b27288a2-b5d5-4f03-9577-bd62e1add584"
+
+
+class PromptCodeTests(CfgFixture):
+    def _routes_uuid(self):
+        # Route réelle : le payload live ne porte PAS project_identifier ->
+        # slug = project_uuid, ticket_key = "<uuid>-21".
+        return {
+            LIVE_PROJECT_UUID: {
+                "machine": "lsis-2",
+                "directory": "/mnt/hdd/home/bruno/gitops",
+                "agent": None,
+                "model": None,
+            },
+            "_default": {"no_dispatch": True},
+        }
+
+    def _live_like_payload(self):
+        return {"event": "issue",
+                "data": {"id": "1d9c4c89-9b6c-420b-b02f-0a7c93e1ace8",
+                         "project": LIVE_PROJECT_UUID, "sequence_id": 21,
+                         "state": {"name": "Backlog"}}}
+
+    def test_fresh_prompt_names_human_code_no_uuid_fragment(self):
+        cfg = self.make_cfg(routes_obj=self._routes_uuid())
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._live_like_payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "ok")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        text = prompts[0]["text"]
+        self.assertIn("OPS-21", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+        self.assertNotIn(LIVE_PROJECT_UUID, text)
+        self.assertNotIn("b27288a2", text)
+        self.assertNotIn("(projet ", text)
+        for forbidden in FORBIDDEN:
+            self.assertNotIn(forbidden.decode(), text)
+        # titre toujours <code> — <name>
+        title = ft.session_create_payloads()[0]["title"]
+        self.assertEqual(title, f"OPS-21 — {FIXTURE_NAME}")
+
+    def test_prompt_hint_identifier_used_without_uuid(self):
+        cfg = self.make_cfg()  # route OPS par identifier
+        ft = FakeTransport()
+        payload = {"event": "issue",
+                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                            "project_identifier": "OPS", "sequence_id": 21}}
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        text = ft.prompt_payloads()[0]["text"]
+        self.assertIn("OPS-21", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+        self.assertNotIn("pj-uuid-1", text)
+
+    def test_prompt_fallback_ticket_key_when_plane_metadata_down(self):
+        cfg = self.make_cfg(routes_obj=self._routes_uuid())
+        ft = FakeTransport()
+        ft.plane_meta_down = True
+        res = app.handle_event(cfg, self._live_like_payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "ok")
+        text = ft.prompt_payloads()[0]["text"]
+        # fallback univoque : ticket_key complet, jamais tronqué
+        self.assertIn(f"{LIVE_PROJECT_UUID}-21", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+
+    def test_dispatch_prompt_defaults_to_ticket_key_without_code(self):
+        ev = app.Event({"event": "issue", "data": {"state": {"name": "Backlog"}}})
+        text = app._dispatch_prompt("OPS-21", "/repo", {}, ev)
+        self.assertIn("Ticket OPS-21", text)
+        self.assertIn("état « Backlog »", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+
+    def test_selfheal_prompt_uses_human_code(self):
+        cfg = self.make_cfg(routes_obj=self._routes_uuid())
+        ft = FakeTransport()
+        ticket_key = f"{LIVE_PROJECT_UUID}-21"
+        sid = app.derive_session_id(ticket_key)
+        ft.sessions.add(sid)  # session pré-existante, 0 message
+        ft.session_titles[sid] = "T"
+        res = app.handle_event(cfg, self._live_like_payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        text = prompts[0]["text"]
+        self.assertIn("OPS-21", text)
+        self.assertNotIn("b27288a2", text)
+        self.assertNotIn("[dispatch OPS-12]", text)
+
+
+# --------------------------------------------------------------------------- #
+# K. state_from enum réel + watcher fin-de-session (OPS-12)                    #
+# --------------------------------------------------------------------------- #
+class StateFromTests(unittest.TestCase):
+    def test_real_outcome_enum(self):
+        self.assertEqual(app.state_from({"outcome": "succeeded"}, False), "terminé")
+        self.assertEqual(app.state_from({"outcome": "failed"}, False), "échec")
+        self.assertEqual(app.state_from({"outcome": "interrupted"}, False),
+                         "interrompu")
+
+    def test_legacy_and_defaults(self):
+        self.assertEqual(app.state_from({"outcome": "completed"}, False), "terminé")
+        self.assertEqual(app.state_from({"outcome": "done"}, False), "terminé")
+        self.assertEqual(app.state_from({"time": {"completed": 123}}, False),
+                         "terminé")
+        self.assertEqual(app.state_from({"outcome": "canceled"}, False),
+                         "interrompu")
+        self.assertEqual(app.state_from({"outcome": None}, False), "en cours")
+        self.assertEqual(app.state_from({}, False), "en cours")
+        self.assertEqual(app.state_from(None, False), "en cours")
+
+    def test_pending_permission_has_priority(self):
+        self.assertEqual(app.state_from({"outcome": "succeeded"}, True),
+                         "BLOQUÉ (permission en attente)")
+        self.assertEqual(app.state_from({"outcome": "failed"}, True),
+                         "BLOQUÉ (permission en attente)")
+
+
+class WatcherTests(CfgFixture):
+    def _ctx(self, cfg, ft, sid, registered_at=1_000_000):
+        return {
+            "session_id": sid,
+            "machine": "lsis-2",
+            "directory": "/mnt/hdd/home/bruno/gitops",
+            "ticket_key": "OPS-12",
+            "project_uuid": "pj-uuid-1",
+            "wi_uuid": "wi-uuid-1",
+            "base_url": "http://oc.test",
+            "password": "fake-pw",
+            "cfg": cfg,
+            "transport": ft,
+            "registered_at": registered_at,
+        }
+
+    def _seed_ledger(self, cfg, sid, comment_uuid="card-uuid"):
+        cfg.ledger.put(sid, dict(app._meta(None),
+                                 plane_comment_uuid=comment_uuid), 1_000_000)
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12}}
+
+    def test_step_in_progress_no_patch_then_succeeded_patches_and_removes(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_x"
+        ft.sessions.add(sid)  # outcome None -> en cours
+        self._seed_ledger(cfg, sid)
+        self.assertTrue(cfg.watcher.register(self._ctx(cfg, ft, sid)))
+        cfg.watcher.step(now=1_000_010)
+        self.assertEqual(ft.comment_patch_htmls(), [])
+        self.assertIn(sid, cfg.watcher.watched())
+        # outcome terminal -> carte finale PATCHée avec état/coût/tokens/outcome
+        ft.session_outcomes[sid] = "succeeded"
+        cfg.watcher.step(now=1_000_025)
+        htmls = ft.comment_patch_htmls()
+        self.assertEqual(len(htmls), 1)
+        self.assertIn("terminé", htmls[0])
+        self.assertIn("tokens 42", htmls[0])
+        self.assertIn("outcome succeeded", htmls[0])
+        self.assertNotIn(sid, cfg.watcher.watched())
+        calls_after = len(ft.calls)
+        cfg.watcher.step(now=1_000_040)  # 2e step -> plus AUCUN appel
+        self.assertEqual(len(ft.calls), calls_after)
+
+    def test_step_failed_and_interrupted_labels(self):
+        for outcome, label in (("failed", "échec"), ("interrupted", "interrompu")):
+            cfg = self.make_cfg()
+            ft = FakeTransport()
+            sid = "ses_" + outcome
+            ft.sessions.add(sid)
+            ft.session_outcomes[sid] = outcome
+            self._seed_ledger(cfg, sid)
+            cfg.watcher.register(self._ctx(cfg, ft, sid))
+            cfg.watcher.step(now=1_000_010)
+            htmls = ft.comment_patch_htmls()
+            self.assertEqual(len(htmls), 1)
+            self.assertIn(label, htmls[0])
+            self.assertIn(f"outcome {outcome}", htmls[0])
+            self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_step_404_removes_without_patch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_missing"  # absent -> GET 404
+        cfg.watcher.register(self._ctx(cfg, ft, sid))
+        cfg.watcher.step(now=1_000_010)
+        self.assertEqual(ft.comment_patch_htmls(), [])
+        self.assertEqual(ft.comment_patch_targets(), [])
+        self.assertEqual(len(ft.plane_comment_bodies()), 0)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_step_expiry_removes_without_patch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_old"
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"  # même terminale : expirée d'abord
+        cfg.watcher.register(self._ctx(cfg, ft, sid, registered_at=0))
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertEqual(ft.comment_patch_htmls(), [])
+        self.assertEqual(ft.calls, [])  # aucun GET/PATCH pour une veille expirée
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_register_idempotent_and_max(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ctx = self._ctx(cfg, ft, "ses_a")
+        self.assertTrue(cfg.watcher.register(ctx))
+        self.assertTrue(cfg.watcher.register(ctx))
+        self.assertEqual(cfg.watcher.watched(), ["ses_a"])
+        for i in range(app.WATCH_MAX - 1):
+            self.assertTrue(cfg.watcher.register(self._ctx(cfg, ft, f"ses_{i}")))
+        self.assertEqual(len(cfg.watcher.watched()), app.WATCH_MAX)
+        self.assertFalse(cfg.watcher.register(self._ctx(cfg, ft, "ses_extra")))
+        self.assertNotIn("ses_extra", cfg.watcher.watched())
+        # idempotent même quand plein : un id déjà veillé reste accepté
+        self.assertTrue(cfg.watcher.register(ctx))
+
+    def test_handle_event_register_only_when_prompt_accepted(self):
+        payload = self._payload()
+        sid = app.derive_session_id("OPS-12")
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.prompt_status = 400
+        app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        cfg2 = self.make_cfg()
+        ft2 = FakeTransport()
+        app.handle_event(cfg2, payload, transport=ft2, now=1_000_000)
+        self.assertIn(sid, cfg2.watcher.watched())
+
+    def test_selfheal_prompt_accepted_registers_watcher(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)  # pré-existante, 0 message -> self-heal
+        ft.session_titles[sid] = "T"
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(len(ft.prompt_payloads()), 1)
+        self.assertIn(sid, cfg.watcher.watched())
+
+    def test_watcher_end_to_end_after_handle_event(self):
+        # Flux réel : dispatch fresh -> carte POSTée -> session terminée ->
+        # watcher PATCH la MÊME carte (commentaire cmt-uuid-1 du POST).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertIn(sid, cfg.watcher.watched())
+        ft.session_outcomes[sid] = "succeeded"
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.comment_patch_targets(), ["cmt-uuid-1"])
+        htmls = ft.comment_patch_htmls()
+        self.assertIn("terminé", htmls[0])
+        self.assertIn("outcome succeeded", htmls[0])
+        self.assertEqual(htmls[0].count("<li>"), 6)  # card toujours <= 6 lignes
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

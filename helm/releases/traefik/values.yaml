@@ -69,3 +69,8 @@ logs:
 metrics:
   prometheus:
     enabled: true
+    # Expose the metrics endpoint to the Prometheus Operator via the chart's
+    # ServiceMonitor (official chart structure, traefik 37.1.1). Without this
+    # the metrics are enabled on the pod but never scraped.
+    serviceMonitor:
+      enabled: true

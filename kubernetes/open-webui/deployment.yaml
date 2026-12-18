@@ -1,0 +1,145 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open-webui
+  namespace: open-webui
+  labels:
+    app.kubernetes.io/name: open-webui
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: open-webui
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: open-webui
+    spec:
+      terminationGracePeriodSeconds: 60
+      # Re-enabled on the arm64 worker 2026-12-10 (operator-validated).
+      # Image ghcr.io/open-webui/open-webui:v0.14.0 = multi-arch OCI index
+      # (amd64+arm64, manifest vérifié le 2026-12-10 pour le bump v0.11.3→
+      # v0.14.0 ; 0.13/0.14 portent des migrations DB — ScheduledBackup
+      # open-webui-db-backup jouait encore 12 h avant le bump). The PVC is local-path
+      # WaitForFirstConsumer: on claim recreation it re-provisions on THIS
+      # node (the old PV was node-bound to compute-lsis-2; helper pods of
+      # the provisioner are assigned via spec.nodeName, taint-immune).
+      # NOTE: LiteLLM backend (llm-gateway) réactivé 2026-12-10 — le backend
+      # mobile A100/ouranos s'enregistre via kubernetes/llm-gateway/slurm/.
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+      containers:
+        - name: open-webui
+          image: ghcr.io/open-webui/open-webui:v0.14.0
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: open-webui-secrets
+                  key: databaseUrl
+            - name: WEBUI_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: open-webui-secrets
+                  key: webuiSecretKey
+            - name: WEBUI_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: open-webui-secrets
+                  key: adminPassword
+            - name: OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: open-webui-secrets
+                  key: oauthClientSecret
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: open-webui-secrets
+                  key: openaiApiKey
+            - name: WEBUI_ADMIN_EMAIL
+              value: bruno@ebruno.fr
+            - name: WEBUI_ADMIN_NAME
+              value: Bruno
+            - name: WEBUI_URL
+              value: https://openwebui.ebruno.fr
+            - name: ENABLE_SIGNUP
+              value: "false"
+            # SSO-only (operator-validated 2026-12-10): hides the local
+            # email/password login form; Keycloak OIDC is the only sign-in
+            # path in the UI. Var verified live in v0.14.0 config.py:1725.
+            - name: ENABLE_LOGIN_FORM
+              value: "false"
+            - name: ENABLE_OAUTH_SIGNUP
+              value: "true"
+            - name: OAUTH_MERGE_ACCOUNTS_BY_EMAIL
+              value: "true"
+            - name: OAUTH_CLIENT_ID
+              value: open-webui
+            - name: OAUTH_PROVIDER_NAME
+              value: Keycloak
+            - name: OPENID_PROVIDER_URL
+              value: https://keycloak.ebruno.fr/realms/platform/.well-known/openid-configuration
+            - name: OPENID_REDIRECT_URI
+              value: https://openwebui.ebruno.fr/oauth/oidc/callback
+            - name: OAUTH_SCOPES
+              value: openid email profile roles
+            - name: OAUTH_USERNAME_CLAIM
+              value: email
+            - name: ENABLE_OAUTH_ROLE_MANAGEMENT
+              value: "true"
+            - name: OAUTH_ADMIN_ROLES
+              value: platform-admin
+            - name: DEFAULT_USER_ROLE
+              value: pending
+            - name: OPENAI_API_BASE_URL
+              value: http://litellm.llm-gateway.svc:4000/v1
+            - name: ENABLE_OLLAMA_API
+              value: "False"
+            - name: UVICORN_WORKERS
+              value: "1"
+          volumeMounts:
+            - name: data
+              mountPath: /app/backend/data
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            failureThreshold: 6
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: open-webui-data

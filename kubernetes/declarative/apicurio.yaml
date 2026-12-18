@@ -43,40 +43,115 @@ spec:
     spec:
       containers:
         - name: apicurio
-          image: apicurio/apicurio-registry-sql:2.2.5.Final
+          # 3.x : le tag -sql n'existe plus (404 mesuré) — SQL est le storage
+          # default de l'image principale (apicurio.storage.kind=sql embarqué).
+          image: apicurio/apicurio-registry:3.3.6
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
               name: http
+          # startupProbe : le premier boot 3.3.6 (JVM froid + init DDL v109)
+          # depasse le budget liveness par defaut (initialDelay=0 x
+          # failureThreshold=3) — mesure 2026-12-10 : kubelet tuait le
+          # container en SIGTERM (exit 143) avant que Quarkus n'ait aucun
+          # output ("failed liveness probe, will be restarted" x2, event).
+          # 36 x 5s = 180s de grace ; elle gate liveness+readiness.
+          startupProbe:
+            httpGet:
+              path: /
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 36
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /
               port: 8080
+            timeoutSeconds: 5
           readinessProbe:
             httpGet:
               path: /
               port: 8080
           env:
-            - name: RUN_MIGRATIONS
-              value: "true"
-            - name: QUARKUS_DATASOURCE_JDBC_URL
+            # --- Upgrade 2.2.5.Final -> 3.3.6 (2026-12-10) : câblage re-mappé ---
+            # Noms vérifiés contre le application.properties embarqué dans 3.3.6
+            # (app/src/main/resources, tag GitHub) :
+            #   apicurio.storage.sql.kind   (default h2 -> postgresql, L257)
+            #   apicurio.datasource.url/username/password (L261-263) -> alimentent
+            #     quarkus.datasource.postgresql.jdbc.url/username/password (L278-281,
+            #     db-kind=postgresql y est hardcodé) — d'où le préfixe APICURIO_
+            #     et non QUARKUS_DATASOURCE_* (datasource nommée, pas default).
+            # Schéma DB : 2.2.5 (db_version=9, colonnes snake_case) et 3.3.6
+            # (db_version=109, camelCase + renommages tables) sont INCOMPATIBLES
+            # in-place (gap 10->100 sans fichiers d'upgrade + UPDATE sur des
+            # colonnes introuvables, prouvé sur le schéma live). DB vérifiée
+            # 100 % vide (15 tables à 0 ligne) -> wipe des tables 2.2.5 (op-data
+            #-sanctionnée, zéro consommateur) puis re-init frais par
+            # apicurio.sql.init=true (DEFAULT 3.3.6, L258 : DDL baseline v109).
+            - name: APICURIO_STORAGE_SQL_KIND
+              value: postgresql
+            - name: APICURIO_DATASOURCE_URL
               value: jdbc:postgresql://apicurio-postgresql.apicurio.svc.cluster.local:5432/apicurio
-            - name: QUARKUS_DATASOURCE_USERNAME
+            - name: APICURIO_DATASOURCE_USERNAME
               valueFrom:
                 secretKeyRef:
                   name: apicurio-postgresql-auth
                   key: username
-            - name: QUARKUS_DATASOURCE_PASSWORD
+            - name: APICURIO_DATASOURCE_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: apicurio-postgresql-auth
                   key: password
+            # --- Auth OIDC native Keycloak (même chaîne que la bascule 2026-12-09) ---
+            # tenant-enabled=true est le gate unique API + UI (AuthConfig 3.3.6
+            # L35-37 : oidcAuthEnabled). Le navigateur reçoit authType=oidc +
+            # authOptions (url/clientId/scope) depuis la config serveur.
+            - name: QUARKUS_OIDC_TENANT_ENABLED
+              value: "true"
+            # URL du realm — forme identique à celle que 2.2.5 construisait
+            # elle-même : ${registry.keycloak.url}/realms/${registry.keycloak.realm}.
+            - name: QUARKUS_OIDC_AUTH_SERVER_URL
+              value: https://keycloak.ebruno.fr/realms/platform
+            # Client confidentiel des agents CI (service account, client_credentials).
+            # Le secret vient de l'ESO apicurio-oidc (Vault secret/keycloak,
+            # property clientSecretApicurio) — Ready avant ce rollout.
+            - name: QUARKUS_OIDC_CLIENT_ID
+              value: registry-api
+            - name: QUARKUS_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: apicurio-oidc
+                  key: clientSecret
+            # RBAC : sr-readonly/sr-developer/sr-admin sont déjà les DEFAULTS
+            # embarqués dans 3.3.6 (apicurio.auth.roles.* L125-127) et identiques
+            # au realm KC — portage sans mapping supplémentaire. Oracle live
+            # 2.2.5 (même TokenRoleProvider/securityIdentity.hasRole en 3.3.6) :
+            # token SA realm_access.roles=[sr-developer] -> anon 401 / bearer 200.
+            - name: APICURIO_AUTH_ROLE_BASED_AUTHORIZATION
+              value: "true"
+            - name: APICURIO_AUTH_ANONYMOUS_READ_ACCESS_ENABLED
+              value: "false"
+            # Client public du flux UI (authorization code + PKCE). Override
+            # OBLIGATOIRE : le default 3.3.6 est `apicurio-registry-ui`, client
+            # inexistant dans le realm (le nôtre est `apicurio-registry`,
+            # wildcard redirectUris https://apicurio.ebruno.fr/*).
+            - name: APICURIO_UI_AUTH_OIDC_CLIENT_ID
+              value: apicurio-registry
+            # redirect-uri UI volontairement ABSENT : le fallback client
+            # (MainPageWithAuth.tsx L40-44) utilise window.location.href —
+            # toujours sous le wildcard KC, et évite le piège du root-302 qui
+            # perdrait le ?code=. use-nonce volontairement absent : default false
+            # depuis 3.3.2 = fix natif de la boucle de login keycloak-js 10.x.
+            # Derriere Traefik (TLS termine) : faire confiance aux X-Forwarded-*.
+            - name: QUARKUS_HTTP_PROXY_PROXY_ADDRESS_FORWARDING
+              value: "true"
           resources:
             requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
+              cpu: 250m
               memory: 512Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
           volumeMounts:
             - name: uploads
               mountPath: /tmp/registry/uploads
