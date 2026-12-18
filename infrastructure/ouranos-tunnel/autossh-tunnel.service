@@ -1,0 +1,25 @@
+# OPS-24 — dynamic SLURM node resolution for the ouranos vLLM tunnel.
+#
+# Replaces the previous ExecStart that hardcoded the node
+# (-L 8001:node09.lis-lab.fr:8000): hardcoded = breaks on every job
+# migration (node07 was stale for ~7 days until the 2026-12-17 hotfix;
+# job 57268 ends Dec 24 16:46 and will move again).
+#
+# Node resolution + rebuild-on-migration now live in
+# ouranos-tunnel-run.sh ("autossh loop with re-resolution", OPS-24 Fix
+# scope). Same unit name => drop-in replacement; install.sh backs the
+# old file up before overwriting.
+[Unit]
+Description=Autossh tunnel to the SLURM-scheduled ouranos vLLM job (dynamic node)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bruno
+Environment=AUTOSSH_GATETIME=0
+ExecStart=/usr/local/libexec/ouranos-tunnel/ouranos-tunnel-run.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
