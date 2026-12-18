@@ -109,8 +109,10 @@ def vault_read(vault_path, key):
 
 
 def gopass_read(path):
-    """Value goes straight into our pipe for hashing; never printed, never in argv."""
-    r = run(["gopass", "show", "-o", path])
+    """Value goes straight into our pipe for hashing; never printed, never in argv.
+    ``gopass cat`` returns the raw value; ``gopass show -o`` (--password) parses it
+    and returns only the first line of a multiline secret — never use it for proofs."""
+    r = run(["gopass", "cat", path])
     if r.returncode != 0:
         return None
     v = r.stdout
