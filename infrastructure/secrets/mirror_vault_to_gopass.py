@@ -4,7 +4,7 @@ Vault -> gopass client-secret mirror (apicurio + microcks-ci + renovate github-a
 
 READS  : Vault leaf paths via `kubectl exec vault-0` (root token through a pipe,
          never argv, never printed) and existing gopass entries (piped to hash only).
-WRITES : only the two destination gopass entries (`gopass insert -f <path>` by stdin).
+WRITES : only the configured destination gopass entries (`gopass insert -f <path>` by stdin).
 OUTPUT : paths, sha256[:12] fingerprints, lengths, booleans. NEVER a value.
 
 Usage (on the k3s admin host, gopass store unlocked):
