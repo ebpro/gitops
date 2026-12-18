@@ -66,7 +66,7 @@ deployment:
     # `command` overrides the image ENTRYPOINT (/app/entrypoint.sh -> java) so only the
     # file is written. /bin/sh is present in the image (PATH includes /bin).
     - name: write-shared-config
-      image: "dzikoysk/reposilite:3.6.3"
+      image: "dzikoysk/reposilite:3.6.9"
       imagePullPolicy: IfNotPresent
       command: ["/bin/sh", "-c"]
       args:
