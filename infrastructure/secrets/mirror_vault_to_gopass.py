@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Vault -> gopass client-secret mirror (apicurio + microcks-ci).
+Vault -> gopass client-secret mirror (apicurio + microcks-ci + renovate github-app key).
 
 READS  : Vault leaf paths via `kubectl exec vault-0` (root token through a pipe,
          never argv, never printed) and existing gopass entries (piped to hash only).
@@ -25,10 +25,12 @@ SUB_TIMEOUT = 60      # wall-clock guard per subprocess
 SOURCES = {  # logical client -> (vault leaf path, key). Closed, hardcoded constants.
     "apicurio": ("secret/keycloak", "clientSecretApicurio"),
     "microcks-ci": ("secret/oidc/microcks-ci", "clientSecret"),
+    "renovate": ("secret/github-apps/renovate", "privateKey"),
 }
 DEST_MAP = {  # gopass destinations, per-app dirs (human decision 2026-12-10 option B)
     "apicurio": "apicurio/oidc",
     "microcks-ci": "microcks/oidc-ci",
+    "renovate": "renovate/github-app",
 }
 FALLBACK_PREFIX = "gitops/oidc"
 CONVENTION_HINT = re.compile(r"oidc|client|apicurio|microcks|argocd|openwebui|gitea|keycloak", re.I)
