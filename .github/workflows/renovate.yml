@@ -15,16 +15,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  mint-token:
+    name: Mint installation token
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      token: ${{ steps.app-token.outputs.token }}
+    steps:
+      - name: Mint GitHub App installation token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.RENOVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+          owner: ebpro
+          repositories: gitops
+
   renovate:
     name: Renovate
     runs-on: ubuntu-latest
+    needs: mint-token
     if: github.ref == 'refs/heads/main'
     container:
       image: renovate/renovate:latest
       options: --user 0
     env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      RENOVATE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ needs.mint-token.outputs.token }}
+      RENOVATE_TOKEN: ${{ needs.mint-token.outputs.token }}
     steps:
       - name: Run Renovate
         run: renovate --platform github ebpro/gitops

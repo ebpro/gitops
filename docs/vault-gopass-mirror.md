@@ -28,6 +28,7 @@ Jamais de `--yes` sans relecture du dry-run. Le script n'imprime AUCUNE valeur :
 - **`kubectl exec -i` est requis** : le token root (`vault-init`/`root_token`) passe par stdin ; sans `-i`, stdin n'est pas transmis, `read T` reçoit EOF, `VAULT_TOKEN=""` → requête anonyme → 403 cryptique. Garde-fou en place : token vide → `FATAL: empty token read from stdin` + exit 3.
 - **Destinations par app (DEST_MAP)** : `apicurio → apicurio/oidc`, `microcks-ci → microcks/oidc-ci` (décision humaine 2026-12-10, option B). Le préfixe dérivé automatiquement (parent de la première entrée triée matchant argocd/gitea → `argocd/`) est un FALLBACK seul — ne pas s'en servir pour un nouveau client : ajouter une entrée DEST_MAP explicite alignée sur la convention du store (`<app>/<kind>`).
 - **SOURCES fermé** : les clients à miroirer sont un dict hardcoded (auditabilité). `gopass insert -f <path>` se fait par stdin, jamais en argv.
+- **Piège `gopass show -o` (mesuré 2026-12-18)** : `-o` = `--password` ; gopass parse l'entrée et ne rend que la PREMIÈRE ligne d'un secret multiligne (PEM : 31 octets au lieu de 1674 → verdict DRIFT faux). Les lectures de preuve doivent utiliser `gopass cat <path>` (valeur brute).
 
 ## Étendre à un nouveau client
 
