@@ -1,6 +1,6 @@
 # slurm-runner-broker — GitHub queued-run poller + Slurm sbatch dispatcher (Phase 1).
 # stdlib-only broker.py; needs openssh-client (ssh/sbatch transport) and curl (ops debugging).
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-client curl \
