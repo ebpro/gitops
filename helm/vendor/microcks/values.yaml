@@ -106,7 +106,7 @@ postman:
   image:
     registry: quay.io
     repository: microcks/microcks-postman-runtime
-    tag: 0.7.1
+    tag: 0.8.0
     digest:
   replicas: 1
   resources:
@@ -183,7 +183,7 @@ keycloak:
   postgresImage:
     registry:
     repository: library/postgres
-    tag: 16.3-alpine
+    tag: 16.16-alpine
 
   postgresResources:
     requests:
@@ -220,7 +220,7 @@ mongodb:
   image:
     registry:
     repository: library/mongo
-    tag: 4.4.29
+    tag: 4.4.30
     digest:
   persistent: true
   volumeSize: 2Gi

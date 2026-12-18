@@ -17,7 +17,7 @@ spec:
         app.kubernetes.io/name: link-shortener
       annotations:
         instrumentation.opentelemetry.io/inject-java: link-shortener-otel
-        observability.link-shortener/restart: main-7ad2190-20260829
+        observability.link-shortener/restart: main-843b6400-20260901
     spec:
       containers:
         - name: link-shortener
@@ -53,10 +53,13 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            - name: management
+              containerPort: 9000
+              protocol: TCP
           readinessProbe:
             httpGet:
               path: /q/health/ready
-              port: 8080
+              port: 9000
             initialDelaySeconds: 15
             periodSeconds: 15
             timeoutSeconds: 5
@@ -64,7 +67,7 @@ spec:
           livenessProbe:
             httpGet:
               path: /q/health/live
-              port: 8080
+              port: 9000
             initialDelaySeconds: 15
             periodSeconds: 15
             timeoutSeconds: 5
@@ -72,7 +75,7 @@ spec:
           startupProbe:
             httpGet:
               path: /q/health
-              port: 8080
+              port: 9000
             initialDelaySeconds: 60
             periodSeconds: 10
             timeoutSeconds: 5

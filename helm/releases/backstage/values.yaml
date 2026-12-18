@@ -7,10 +7,13 @@ backstage:
   image:
     registry: harbor.ebruno.fr
     repository: library/backstage
-    tag: "c8fb97f1f79c3a35f564db1426e048f0f668b888"
+    tag: "3469bd974cb98fbefb8a2b10cda184decb0ef47a"
     pullPolicy: Always
     pullSecrets:
       - backstage-harbor-pull
+
+  nodeSelector:
+    kubernetes.io/arch: amd64
 
   podAnnotations:
     instrumentation.opentelemetry.io/inject-nodejs: "true"
@@ -25,6 +28,57 @@ backstage:
 
   strategy:
     type: Recreate
+
+  # Anti-recurrence (node-reboot incident 2026-12-09→10, OIDC login dead 35h):
+  # the Backstage OIDC provider module calls Issuer.discover(metadataUrl) ONCE
+  # at initialize() and caches the promise with no retry. On a node reboot,
+  # Keycloak comes up ~4 min after the node; if the Backstage backend starts in
+  # that window, Traefik answers 503 (no healthy backend), discovery fails, the
+  # rejected promise stays cached, and /api/auth/oidc/start 500s until the pod
+  # is restarted (manual `delete pod` on 2026-12-10 restored login).
+  # This init container gates the backend until the .well-known document
+  # answers 2xx. The URL is tpl-referenced from the OIDC metadataUrl below
+  # (single source of truth, no duplication).
+  initContainers:
+    - name: wait-for-keycloak-oidc
+      # Same image as the main container (chart helper — no tag duplication).
+      # Pull secret: pod-level imagePullSecrets (backstage.image.pullSecrets)
+      # already covers init containers — a container-level pullSecrets field
+      # is invalid, pruned by the API server, and caused permanent OutOfSync.
+      image: '{{ include "backstage.image" . }}'
+      imagePullPolicy: Always
+      command:
+        - node
+        - -e
+        - |
+          const url = process.env.KC_WELL_KNOWN_URL;
+          const deadline = Date.now() + 600000;
+          (async () => {
+            for (let attempt = 1; Date.now() < deadline; attempt++) {
+              try {
+                const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+                if (res.ok) {
+                  console.log('keycloak OIDC discovery: HTTP ' + res.status + ' OK, starting backend');
+                  process.exit(0);
+                }
+                console.log('keycloak OIDC discovery: HTTP ' + res.status + ', retrying in 5s');
+              } catch (err) {
+                console.log('keycloak OIDC discovery: ' + err.message + ', retrying in 5s');
+              }
+              await new Promise((r) => setTimeout(r, 5000));
+            }
+            console.error('keycloak OIDC discovery unreachable after 600s, exiting 1 (CrashLoopBackOff will retry)');
+            process.exit(1);
+          })();
+      env:
+        - name: KC_WELL_KNOWN_URL
+          value: '{{ .Values.backstage.appConfig.auth.providers.oidc.production.metadataUrl }}'
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 128Mi
 
   startupProbe:
     httpGet:
@@ -95,9 +149,64 @@ backstage:
   # config changes roll the pod). The standard OIDC provider is configured
   # here; the custom image ships the stock @backstage OIDC provider only.
   appConfig:
+    # Phase 1 personalization: organization branding. Verify on deploy —
+    # if the org name does not render in the sidebar, this key is inert on
+    # this image (harmless); branding is otherwise carried by app.title.
+    organization:
+      name: ebruno
+      displayName: EBRUNO
     app:
       title: Platform Developer Portal
       baseUrl: https://backstage.ebruno.fr
+      # Runtime feature discovery gate (frontend-modules build). The app shell
+      # sidebar renders NotificationsSidebarItem (packages/app/src/modules/
+      # appModuleNav.tsx @ v1.53.1, L33+L137) which calls useApi(notificationsApiRef)
+      # at render time; that apiRef ('plugin.notifications.service') is
+      # implemented ONLY by the @backstage/plugin-notifications frontend
+      # feature, and features are loaded ONLY via runtime discovery
+      # (frontend-defaults/src/discovery.ts: no `app.packages` key -> zero
+      # discovered features). Without this key the app crashes after SSO login
+      # with "NotImplementedError: No implementation available for
+      # apiRef{plugin.notifications.service}" (measured 2026-12-11). The image
+      # DOES carry the discovery data: verified 2026-12-11 against the live
+      # bundle — writer `window["__@backstage/discovered__"]={modules:[...]}`
+      # (39 entries / 20 unique packages) in static/vendor.c9d4868c10c4.js,
+      # reader + include/exclude filter in static/main.de6e3b310954.js.
+      # Narrow `include` (not `all`): include is an allowlist matched against
+      # the discovered module `name` = npm package name; `all` would re-load
+      # pages/appVisualizer/home-page plugins that patches/app-home.patch in
+      # gitea:bruno/backstage deliberately removed. Config-only equivalent of
+      # the source-level fix 39f2e0c (notifications/search/scaffolder added to
+      # App.tsx features — lost from the previous image's source, restored in
+      # 3469bd9; the include is kept as a config-level guarantee).
+      packages:
+        include:
+          - '@backstage/plugin-notifications'
+          - '@backstage/plugin-search'
+          - '@backstage/plugin-scaffolder'
+      # Phase 1 personalization: reserved theme palette. INERT on the new
+      # frontend-modules image (theming is an App.tsx/createUnifiedTheme
+      # concern; unknown appConfig keys are stripped) — kept to document
+      # intent; actual theming is a Phase 2 image item.
+      theme:
+        variables:
+          background: "#0f1115"
+          foreground: "#e6e6e6"
+          primary: "#3b82f6"
+      # Home serves the root: PageBlueprint reads `config.path ?? params.path`
+      # (upstream v1.53.1 frontend-plugin-api PageBlueprint.tsx ~l.101), so
+      # `path: /` overrides the hard-coded '/home' of plugins/home/src/alpha.tsx
+      # — no image route patch required. The NEW-system grid is NOT
+      # app-configurable: CustomHomepageGrid only reads a React `config` prop
+      # (App.tsx passes none). Widget set + order live in customHomePageModule —
+      # see patches/app-home.patch in gitea:bruno/backstage (SearchBar ->
+      # StarredEntities -> RecentlyVisited -> Toolkit). A legacy
+      # `defaultConfig:` block is silently inert here (removed 2026-12-10:
+      # dead since Phase 1, proven against v1.53.1 source).
+      extensions:
+        - page:home:
+            config:
+              path: /
       # The image ships a stale frontend build under packages/app/dist/public/
       # (pre-OIDC, guest-only SignInPage). In "protected mode" (dist/public
       # present) unauthenticated users are served from that tree, hiding the
@@ -136,7 +245,7 @@ backstage:
         connect-src: ["'self'", "https:"]
         frame-ancestors: ["'self'"]
         img-src: ["'self'", "data:"]
-        script-src: ["'self'", "'unsafe-inline'"]
+        script-src: ["'self'", "'unsafe-inline'", "'unsafe-eval'"]
         style-src: ["'self'", "'unsafe-inline'"]
       logger:
         logLevel: info
@@ -166,6 +275,9 @@ backstage:
       locations:
         - type: url
           target: https://raw.githubusercontent.com/ebpro/gitops/main/kubernetes/backstage-catalog/entities.yaml
+      providers:
+        backstageOpenapi:
+          plugins: []
 
     auth:
       environment: production
@@ -193,13 +305,18 @@ backstage:
         defaultRemote: origin
 
     sonarqube:
-      baseUrl: https://sonarqube.ebruno.fr
+      # sonarqube.ebruno.fr (SSO host) 302s /api/* to Keycloak login,
+      # killing machine tokens; the -api host is the native API path
+      # (probed: 403 "Insufficient privileges" = alive).
+      baseUrl: https://sonarqube-api.ebruno.fr
 
+    # Grafana Dashboards plugin: embeds these dashboards inside Backstage
     grafana:
       dashboards:
         - name: Backstage Dashboard
           url: https://grafana.ebruno.fr
 
+    # ArgoCD plugin: links the ci-cd component to the live ArgoCD instance
     argocd:
       ui:
         baseUrl: https://argocd.ebruno.fr

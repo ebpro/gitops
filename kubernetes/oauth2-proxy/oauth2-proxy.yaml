@@ -49,13 +49,23 @@ spec:
             - --pass-access-token
             - --skip-provider-button
             - --whitelist-domain=sonarqube.ebruno.fr
-            - --whitelist-domain=nexus.ebruno.fr
             - --whitelist-domain=pactbroker.ebruno.fr
+            - --whitelist-domain=opencode.ebruno.fr
+            - --whitelist-domain=repo.ebruno.fr
+            - --whitelist-domain=apicurio.ebruno.fr
+            - --whitelist-domain=opencode-lsis-1.ebruno.fr
+            - --whitelist-domain=opencode-lsis-2.ebruno.fr
+            - --whitelist-domain=opencode-pcgpu.ebruno.fr
             - --reverse-proxy=true
             - --skip-auth-route=/ready
             - --skip-auth-route=/healthz
             - --skip-auth-route=/healthcheck
           env:
+            # Rotation proxy 2026-12-03 (job oidc-rotation-proxy 6d3e04a Complete, sha12 Vault==KC b95efd5acc5c).
+            # oauth2-proxy lit CLIENT_SECRET uniquement au boot -> ce trigger = fermeture de la fenetre
+            # de rotation (rollout par changement de template git-path). A RETIRER dans une passe de nettoyage.
+            - name: SECRET_ROTATION_TRIGGER
+              value: "2026-12-03-proxy-b95efd"
             - name: OAUTH2_PROXY_CLIENT_ID
               value: proxy
             - name: OAUTH2_PROXY_CLIENT_SECRET

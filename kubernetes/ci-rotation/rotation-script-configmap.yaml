@@ -1,0 +1,183 @@
+# PR-3: script du CronJob ci-rotation (semantique PATCH = extension seule,
+# verrouillee par la sonde G-B 2026-11-30; voir rotation-cronjob.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-rotation-script
+  namespace: ci-rotation
+  labels:
+    app.kubernetes.io/name: ci-rotation
+    app.kubernetes.io/component: rotation-script
+data:
+  rotate_reposilite.py: |-
+    #!/usr/bin/env python3
+    """ci-rotation / Reposilite expiry extender (PR-3).
+
+    Semantics locked by the G-B sandbox probe (2026-11-30, execution-based):
+      * PUT /api/tokens/{name} replaces everything: regenerates the secret AND erases
+        omitted routes/permissions. NEVER used by this job.
+      * PATCH /api/tokens/{name} updates provided fields only, keeps the secret,
+        keeps omitted routes. The single primitive used here.
+      * Vault KV v2 CAS mismatch answers 400 on this server -> treated as "lost race".
+    Policy: if expiresAt(token) - now <= THRESHOLD_DAYS -> PATCH expiresAt = now +
+    EXTEND_DAYS and verify by re-GET. An absent expiry (never) is reported, never
+    imposed: this job only EXTENDS existing expiries (zero rotation by design).
+    Lock: Vault CAS on secret/rotation/state (+ concurrencyPolicy: Forbid).
+    Alerting: structured "ALERT ci-rotation ..." lines + non-zero exit code.
+    """
+    import base64
+    import json
+    import os
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+
+    VAULT = os.getenv("VAULT_ADDR", "http://vault-active.vault.svc.cluster.local:8200")
+    REPOS = os.getenv("REPOSILITE_URL", "http://reposilite.reposilite.svc.cluster.local:8080")
+    # Full KV v2 data path (NOT the logical secret/... path): the read/write helpers
+    # prefix only /v1/. First manual run 2026-11-30 got 403 via a double prefix bug.
+    STATE = os.getenv("VAULT_STATE_PATH", "secret/data/rotation/state")
+    TOKENS = [t.strip() for t in os.getenv("REPOSILITE_TOKENS", "ci-reader,ci-deployer,root").split(",") if t.strip()]
+    THRESHOLD_DAYS = int(os.getenv("EXPIRY_THRESHOLD_DAYS", "7"))
+    EXTEND_DAYS = int(os.getenv("EXPIRY_EXTEND_DAYS", "90"))
+    LOCK_TTL = int(os.getenv("LOCK_TTL_SECONDS", "1800"))
+    APPROLE_DIR = os.getenv("APPROLE_DIR", "/var/run/secrets/vault-approle")
+
+
+    def log(level, msg):
+        print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " " + level + " ci-rotation: " + msg, flush=True)
+
+
+    def http(url, method="GET", headers=None, body=None, timeout=15):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw.strip() else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, {"raw": raw.decode("utf-8", "replace")[:200]}
+        except Exception as e:
+            return 0, {"error": type(e).__name__ + ": " + str(e)[:160]}
+
+
+    def iso(seconds):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+    def vault_login():
+        role_id = open(APPROLE_DIR + "/role-id").read().strip()
+        secret_id = open(APPROLE_DIR + "/secret-id").read().strip()
+        st, resp = http(VAULT + "/v1/auth/approle/login", "POST", body={"role_id": role_id, "secret_id": secret_id})
+        if st != 200 or "auth" not in resp:
+            log("ERROR", "ALERT ci-rotation vault approle login failed http=" + str(st))
+            return None
+        return resp["auth"]["client_token"]
+
+
+    def state_read(tok):
+        st, resp = http(VAULT + "/v1/" + STATE, "GET", {"X-Vault-Token": tok})
+        if st != 200:
+            return None, None, st
+        return resp["data"]["data"], resp["data"]["metadata"]["version"], st
+
+
+    def state_write(tok, data, cas):
+        st, _resp = http(VAULT + "/v1/" + STATE, "POST", {"X-Vault-Token": tok},
+                         {"data": data, "options": {"cas": cas}})
+        return st in (200, 204), st
+
+
+    def repos_basic(mgmt_token):
+        return {"Authorization": "Basic " + base64.b64encode(("root:" + mgmt_token).encode()).decode()}
+
+
+    def process_token(hdrs, name):
+        st, doc = http(REPOS + "/api/tokens/" + name, "GET", hdrs)
+        if st != 200:
+            return {"action": "error", "detail": "GET http=" + str(st)}
+        exp = doc.get("expiresAt")
+        now = int(time.time())
+        if exp is None:
+            return {"action": "never"}
+        days_left = (float(exp) - now) / 86400.0
+        if days_left > THRESHOLD_DAYS:
+            return {"action": "noop", "days_left": round(days_left, 1)}
+        target = now + EXTEND_DAYS * 86400
+        st, _r = http(REPOS + "/api/tokens/" + name, "PATCH", hdrs, {"expiresAt": iso(target)})
+        if st != 200:
+            return {"action": "error", "detail": "PATCH http=" + str(st), "days_left": round(days_left, 1)}
+        st, after = http(REPOS + "/api/tokens/" + name, "GET", hdrs)
+        got = after.get("expiresAt") if st == 200 else None
+        if got is None or abs(float(got) - target) > 120:
+            return {"action": "error", "detail": "verify failed got=" + str(got), "days_left": round(days_left, 1)}
+        log("INFO", "extended " + name + " from " + str(round(days_left, 1)) + "d to " + str(EXTEND_DAYS) + "d")
+        return {"action": "extended", "days_left": round(days_left, 1), "new_expiresAt": iso(float(got))}
+
+
+    def main():
+        run_id = iso(int(time.time())) + "-" + str(os.getpid())
+        tok = vault_login()
+        if not tok:
+            return 1
+        st, mtok_resp = http(VAULT + "/v1/secret/data/reposilite", "GET", {"X-Vault-Token": tok})
+        if st != 200:
+            log("ERROR", "ALERT ci-rotation cannot read secret/reposilite http=" + str(st))
+            return 1
+        hdrs = repos_basic(mtok_resp["data"]["data"]["token"])
+
+        data, ver, st = state_read(tok)
+        if data is None:
+            log("ERROR", "ALERT ci-rotation state unreadable http=" + str(st))
+            return 1
+        now = int(time.time())
+        if data.get("phase") == "running" and now - int(data.get("lock_at") or 0) < LOCK_TTL:
+            log("INFO", "skip: lock held since " + str(data.get("lock_at")) + " by " + str(data.get("lock_id")))
+            return 0
+        data.update(phase="running", lock_id=run_id, lock_at=now, last_run_at=iso(now))
+        okc, stc = state_write(tok, data, ver)
+        if not okc:
+            if stc == 400:
+                log("INFO", "skip: lost lock race (CAS mismatch)")
+                return 0
+            log("ERROR", "ALERT ci-rotation lock write failed http=" + str(stc))
+            return 1
+
+        rc = 0
+        results = {}
+        try:
+            for name in TOKENS:
+                results[name] = process_token(hdrs, name)
+                if results[name]["action"] == "error":
+                    log("ERROR", "ALERT ci-rotation token=" + name + " " + results[name].get("detail", "error"))
+                    rc = 1
+        finally:
+            data2, ver2, _s = state_read(tok)
+            if data2 is not None and data2.get("lock_id") == run_id:
+                now2 = int(time.time())
+                data2.update(phase="idle", lock_id="", lock_at=0, results=results,
+                             last_result="alert" if rc else "ok",
+                             alerts=[{"at": iso(now2), "targets": [n for n, r in results.items() if r["action"] == "error"]}])
+                if not rc:
+                    data2["last_success_at"] = iso(now2)
+                okw, stw = state_write(tok, data2, ver2)
+                if not okw:
+                    log("ERROR", "ALERT ci-rotation state release failed http=" + str(stw))
+                    rc = rc or 1
+            else:
+                log("ERROR", "ALERT ci-rotation state lost ownership on release")
+                rc = rc or 1
+        log("INFO", "run done rc=" + str(rc) + " " + json.dumps(results, sort_keys=True))
+        return rc
+
+
+    sys.exit(main())

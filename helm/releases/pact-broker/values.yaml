@@ -16,7 +16,29 @@ broker:
     databaseSslmode: disable
     hidePactflowMessages: true
     logLevel: info
+    # FLIP C (design prouvé 2026-12-03, runbook docs/pact-broker-flip-runbook.md §3).
+    # Le chart 6.1.0 rend BASIC_AUTH_* en env du Deployment (auth en mémoire,
+    # zéro user en base) ; allowPublicRead couvre tout GET ET le POST
+    # for-verification (règle du gem — cf runbook §0.2), donc la vérification
+    # provider CI et l'UI publique derrière fwd-auth restent vertes.
+    basicAuth:
+      enabled: true
+      allowPublicRead: true              # GET publics + POST for-verification (règle du gem, §0.2)
+      publicHeartbeat: true
+      enablePublicBadgeAccess: false
+      writeUser:
+        existingSecret: pact-broker-write-user
+        existingSecretUsernameKey: username
+        existingSecretPasswordKey: password
+        # username / password : LITTÉRALEMENT vides, ou absents. Dès qu'une valeur y apparaît, le chart prend la
+        # branche `value:` et réintroduit le clair dans git.
+
   replicaCount: 1
+
+  # Restart deployment automatically when referenced secrets/configmaps change
+  annotations:
+    reloader.stakater.com/auto: "true"
+
   resources:
     limits:
       cpu: 500m
@@ -24,16 +46,19 @@ broker:
     requests:
       cpu: 100m
       memory: 512Mi
+
 database:
   adapter: postgres
   auth:
-    existingSecret: pact-broker-db
-    existingSecretPasswordKey: user-password
+    existingSecret: pact-broker-db-app
+    existingSecretPasswordKey: password
     username: pactbroker
   databaseName: pact_broker
   host: pact-broker-db-rw.pact-broker.svc.cluster.local
   port: "5432"
+
 ingress:
   enabled: false
+
 service:
   type: ClusterIP

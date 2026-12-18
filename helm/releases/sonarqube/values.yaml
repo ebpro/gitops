@@ -6,7 +6,7 @@ extraInitContainers:
     command:
       - sh
       - -c
-    image: busybox:1.37
+    image: busybox:1.38
     name: download-webapp
     volumeMounts:
       - mountPath: /web
@@ -18,11 +18,14 @@ extraVolumes:
   - emptyDir:
       sizeLimit: 50Mi
     name: webapp
+image:
+  repository: sonarqube
+  tag: 26.5.0.122743-community
 jdbcOverwrite:
   enabled: true
   jdbcSecretName: sonarqube-postgresql
-  jdbcSecretPasswordKey: postgresql-password
-  jdbcUrl: jdbc:postgresql://sonarqube-postgresql.sonarqube.svc.cluster.local:5432/sonardb
+  jdbcSecretPasswordKey: password
+  jdbcUrl: jdbc:postgresql://sonarqube-db-rw.sonarqube.svc.cluster.local:5432/app
   jdbcUsername: app
 # OTEL instrumentation annotation - OTel operator auto-injects Java agent
 podAnnotations:

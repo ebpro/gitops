@@ -47,8 +47,7 @@ server:
           params:
             format:
               - prometheus
-
-  extraInitContainers:
+  extraContainers:
     - name: vault-unseal
       image: hashicorp/vault:1.21.4
       imagePullPolicy: IfNotPresent
@@ -63,23 +62,36 @@ server:
         - /bin/sh
         - -c
         - |
-          for i in $(seq 1 90); do
-            VAULT_STATUS=$(vault status -format=json 2>/dev/null || echo '{}')
-            SEALED=$(echo "$VAULT_STATUS" | python3 -c "import sys,json;print(json.load(sys.stdin).get('sealed','unknown'))" 2>/dev/null || echo "unknown")
-            if [ "$SEALED" = "false" ]; then
-              echo "Vault already unsealed"
-              exit 0
+          echo "Waiting for Vault API..."
+
+          while true; do
+            vault status -format=json >/tmp/status.json 2>/dev/null
+            RC=$?
+
+            if [ "$RC" = "0" ] || [ "$RC" = "2" ]; then
+              break
             fi
-            echo "Waiting for Vault to be ready (attempt $i/90)..."
-            sleep 2
+
+            echo "Vault API not reachable yet"
+            sleep 5
           done
-          echo "Unsealing Vault..."
-          sleep 3
-          for i in $(seq 1 5); do
-            vault operator unseal "$VAULT_UNSEAL_TOKEN" && break
-            sleep 2
+
+          while true; do
+            vault status -format=json >/tmp/status.json 2>/dev/null
+            SEALED=$(grep -o '"sealed":[^,]*' /tmp/status.json | cut -d: -f2 | tr -d ' ')
+
+            if [ "$SEALED" = "true" ]; then
+              echo "Vault sealed, unsealing..."
+              vault operator unseal "$VAULT_UNSEAL_TOKEN"
+            elif [ "$SEALED" = "false" ]; then
+              echo "Vault already unsealed"
+            else
+              echo "Unable to determine Vault seal state"
+              cat /tmp/status.json
+            fi
+
+            sleep 60
           done
-          echo "Vault unsealed successfully"
       env:
         - name: VAULT_ADDR
           value: http://127.0.0.1:8200

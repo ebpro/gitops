@@ -83,6 +83,27 @@ data:
             "attributes": {}
           },
           {
+            "name": "sr-admin",
+            "description": "Apicurio Registry administrator",
+            "composite": false,
+            "clientRole": false,
+            "attributes": {}
+          },
+          {
+            "name": "sr-developer",
+            "description": "Apicurio Registry developer",
+            "composite": false,
+            "clientRole": false,
+            "attributes": {}
+          },
+          {
+            "name": "sr-readonly",
+            "description": "Apicurio Registry read-only user",
+            "composite": false,
+            "clientRole": false,
+            "attributes": {}
+          },
+          {
             "name": "default-roles-platform",
             "description": "${role_default-roles}",
             "composite": true,
@@ -368,7 +389,6 @@ data:
           "argocd": [],
           "harbor": [],
           "account-console": [],
-          "synapse": [],
           "broker": [
             {
               "name": "read-token",
@@ -545,6 +565,13 @@ data:
               "user"
             ]
           }
+        },
+        {
+          "name": "agents",
+          "path": "/agents",
+          "subGroups": [],
+          "attributes": {},
+          "realmRoles": []
         }
       ],
       "defaultRole": {
@@ -669,6 +696,24 @@ data:
           "notBefore": 0,
           "groups": [
             "/platform-engineers"
+          ]
+        },
+        {
+          "username": "agent-lead",
+          "firstName": "Agent",
+          "lastName": "Lead",
+          "email": "agent-lead@ebruno.fr",
+          "emailVerified": true,
+          "enabled": true,
+          "totp": false,
+          "disableableCredentialTypes": [],
+          "requiredActions": [],
+          "realmRoles": [
+            "default-roles-platform"
+          ],
+          "notBefore": 0,
+          "groups": [
+            "/agents"
           ]
         }
       ],
@@ -845,7 +890,8 @@ data:
           "alwaysDisplayInConsole": false,
           "clientAuthenticatorType": "client-secret",
           "redirectUris": [
-            "https://argocd.ebruno.fr/*"
+            "https://argocd.ebruno.fr/*",
+            "http://localhost:8085/auth/callback"
           ],
           "webOrigins": [
             "*"
@@ -881,7 +927,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "p1Dej1lAXISNK0iqkLtNPsVU3LoKRMQfLmGRkwp7hXwZn1yyTVM6zXf0cuTOmBSkdASGGN5Gw5TIARVCGkTWjp"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-argocd-live-realm-wins"
         },
         {
           "clientId": "backstage",
@@ -1014,7 +1060,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "Y0u2Al0rlSEv0JfkDR9TNgmRXywaO7Woaxh0ctnErCs4Dl5M7rWFDZF3omTw5WN80jQ9SEaalbFYhJnugKAwSb"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-gitea-live-realm-wins"
         },
         {
           "clientId": "grafana",
@@ -1059,7 +1105,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "CX3LfbU2fgCnfgnhTezAhrXxyTsIcv5hGbjdTmf4AKyVSVAUNHPqgiWvWH0dgQpRj2XY9VMjOqVDL7D2FytjTr"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-grafana-live-realm-wins"
         },
         {
           "clientId": "harbor",
@@ -1150,7 +1196,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "hqcZP9wOat7gsILAdeU7g6tkUMaBQ9OSjItIr7uLc5s2L4VkiqJoPIYTE9rvHSX0it4qpLmmfPkK8LBQAZci8p"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-woodpecker-live-realm-wins"
         },
         {
           "clientId": "microcks",
@@ -1195,7 +1241,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "oM4utJpLQ3LfEYfXaOngPOSmbflNv77UzhVVbj7bNROPoXu00Nx25yPbfFAjrgSo6eftwV2SQQh3ruRtLHhRUr"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-microcks-live-realm-wins"
         },
         {
           "clientId": "microcks-app",
@@ -1245,7 +1291,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "bR2pnrJfkcFRinTQ0cCdX3iBaUw1SMcJrSABhWYeMQ17mhE98y2iQ2rizSpXqDutTir52NLSy66JdXccT1pecy"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-microcks-app-live-realm-wins"
         },
         {
           "clientId": "microcks-ci",
@@ -1292,7 +1338,98 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "tZsTeHhDFfJUsaUDsBDt85IVL2u8eVLYAMHBVAcV5GyoZPTv2LbY7NamsShjrT70Uh3oanKCDTx3fonl5Y7zXM"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-03-source-of-truth-Vault-secret-oidc-microcks-ci-live-realm-wins"
+        },
+        {
+          "clientId": "registry-api",
+          "surrogateAuthRequired": false,
+          "enabled": true,
+          "alwaysDisplayInConsole": false,
+          "clientAuthenticatorType": "client-secret",
+          "redirectUris": [],
+          "webOrigins": [
+            "none"
+          ],
+          "notBefore": 0,
+          "bearerOnly": false,
+          "consentRequired": false,
+          "standardFlowEnabled": false,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": true,
+          "publicClient": false,
+          "frontchannelLogout": false,
+          "protocol": "openid-connect",
+          "attributes": {
+            "realm_client": "false",
+            "backchannel.logout.session.required": "true",
+            "backchannel.logout.revoke.offline.tokens": "false",
+            "post.logout.redirect.uris": "",
+            "oauth2.device.authorization.grant.enabled": "false"
+          },
+          "authenticationFlowBindingOverrides": {},
+          "fullScopeAllowed": true,
+          "nodeReRegistrationTimeout": -1,
+          "defaultClientScopes": [
+            "web-origins",
+            "service_account",
+            "acr",
+            "roles",
+            "profile"
+          ],
+          "optionalClientScopes": [
+            "address",
+            "phone",
+            "offline_access",
+            "organization",
+            "microprofile-jwt"
+          ]
+        },
+        {
+          "clientId": "apicurio-registry",
+          "rootUrl": "https://apicurio.ebruno.fr",
+          "surrogateAuthRequired": false,
+          "enabled": true,
+          "alwaysDisplayInConsole": false,
+          "clientAuthenticatorType": "client-secret",
+          "redirectUris": [
+            "https://apicurio.ebruno.fr/*"
+          ],
+          "webOrigins": [
+            "https://apicurio.ebruno.fr",
+            "https://*"
+          ],
+          "notBefore": 0,
+          "bearerOnly": false,
+          "consentRequired": false,
+          "standardFlowEnabled": true,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "publicClient": true,
+          "frontchannelLogout": false,
+          "protocol": "openid-connect",
+          "attributes": {
+            "realm_client": "false"
+          },
+          "authenticationFlowBindingOverrides": {},
+          "fullScopeAllowed": true,
+          "nodeReRegistrationTimeout": -1,
+          "defaultClientScopes": [
+            "web-origins",
+            "acr",
+            "roles",
+            "profile",
+            "basic",
+            "email"
+          ],
+          "optionalClientScopes": [
+            "address",
+            "phone",
+            "offline_access",
+            "organization",
+            "microprofile-jwt"
+          ]
         },
         {
           "clientId": "microcks-app-js",
@@ -1338,6 +1475,29 @@ data:
             "offline_access",
             "organization",
             "microprofile-jwt"
+          ]
+        },
+        {
+          "clientId": "open-webui",
+          "enabled": true,
+          "publicClient": false,
+          "standardFlowEnabled": true,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "redirectUris": [
+            "https://openwebui.ebruno.fr/oauth/oidc/callback"
+          ],
+          "webOrigins": [
+            "https://openwebui.ebruno.fr"
+          ],
+          "frontchannelLogout": true,
+          "defaultClientScopes": [
+            "web-origins",
+            "acr",
+            "roles",
+            "profile",
+            "groups",
+            "email"
           ]
         },
         {
@@ -1388,7 +1548,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "zTYEoaOAw6MaGAMcAQkfcbxygllzaMXmmPjt2CbMI0oVJxaNZP2u9HghXdRUauwv56ec1HVgAbkdSbeoSTyaQ1"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-plane-live-realm-wins"
         },
         {
           "clientId": "proxy",
@@ -1399,9 +1559,14 @@ data:
           "redirectUris": [
             "https://oauth2proxy.ebruno.fr/*",
             "https://sonarqube.ebruno.fr/oauth2/callback",
-            "https://nexus.ebruno.fr/oauth2/callback",
             "https://pactbroker.ebruno.fr/oauth2/callback",
-            "https://plane.ebruno.fr/oauth2/callback"
+            "https://plane.ebruno.fr/oauth2/callback",
+            "https://opencode.ebruno.fr/oauth2/callback",
+            "https://opencode-lsis-1.ebruno.fr/oauth2/callback",
+            "https://opencode-lsis-2.ebruno.fr/oauth2/callback",
+            "https://opencode-pcgpu.ebruno.fr/oauth2/callback",
+            "https://repo.ebruno.fr/oauth2/callback",
+            "https://apicurio.ebruno.fr/oauth2/callback"
           ],
           "webOrigins": [
             "*"
@@ -1437,7 +1602,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "AhH5tr3y0XDlNp9ZeU9vRHeR0l6ljTU2VVb2LJFYadDogtQyqSmeTD0BKg1Mk1XppvcJOZc3InhnqMPTIoCCop"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-proxy-live-realm-wins"
         },
         {
           "clientId": "realm-management",
@@ -1549,128 +1714,6 @@ data:
           ]
         },
         {
-          "clientId": "synapse",
-          "surrogateAuthRequired": false,
-          "enabled": true,
-          "alwaysDisplayInConsole": false,
-          "clientAuthenticatorType": "client-secret",
-          "redirectUris": [
-            "https://matrix.ebruno.fr/*"
-          ],
-          "webOrigins": [
-            "*"
-          ],
-          "notBefore": 0,
-          "bearerOnly": false,
-          "consentRequired": false,
-          "standardFlowEnabled": true,
-          "implicitFlowEnabled": false,
-          "directAccessGrantsEnabled": true,
-          "serviceAccountsEnabled": false,
-          "publicClient": false,
-          "frontchannelLogout": false,
-          "protocol": "openid-connect",
-          "attributes": {
-            "realm_client": "false",
-            "client.secret.creation.time": "1784968620",
-            "backchannel.logout.session.required": "true",
-            "backchannel.logout.revoke.offline.tokens": "false"
-          },
-          "authenticationFlowBindingOverrides": {},
-          "fullScopeAllowed": true,
-          "nodeReRegistrationTimeout": -1,
-          "protocolMappers": [
-            {
-              "name": "synapse-email",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-attribute-mapper",
-              "consentRequired": false,
-              "config": {
-                "introspection.token.claim": "true",
-                "userinfo.token.claim": "true",
-                "user.attribute": "email",
-                "id.token.claim": "true",
-                "access.token.claim": "true",
-                "claim.name": "email",
-                "jsonType.label": "String"
-              }
-            },
-            {
-              "name": "synapse-preferred-username",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-attribute-mapper",
-              "consentRequired": false,
-              "config": {
-                "introspection.token.claim": "true",
-                "userinfo.token.claim": "true",
-                "user.attribute": "username",
-                "id.token.claim": "true",
-                "access.token.claim": "true",
-                "claim.name": "preferred_username",
-                "jsonType.label": "String"
-              }
-            },
-            {
-              "name": "synapse-given-name",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-attribute-mapper",
-              "consentRequired": false,
-              "config": {
-                "introspection.token.claim": "true",
-                "userinfo.token.claim": "true",
-                "user.attribute": "firstName",
-                "id.token.claim": "true",
-                "access.token.claim": "true",
-                "claim.name": "given_name",
-                "jsonType.label": "String"
-              }
-            },
-            {
-              "name": "synapse-family-name",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-usermodel-attribute-mapper",
-              "consentRequired": false,
-              "config": {
-                "introspection.token.claim": "true",
-                "userinfo.token.claim": "true",
-                "user.attribute": "lastName",
-                "id.token.claim": "true",
-                "access.token.claim": "true",
-                "claim.name": "family_name",
-                "jsonType.label": "String"
-              }
-            },
-            {
-              "name": "synapse-full-name",
-              "protocol": "openid-connect",
-              "protocolMapper": "oidc-full-name-mapper",
-              "consentRequired": false,
-              "config": {
-                "id.token.claim": "true",
-                "introspection.token.claim": "true",
-                "access.token.claim": "true",
-                "userinfo.token.claim": "true"
-              }
-            }
-          ],
-          "defaultClientScopes": [
-            "web-origins",
-            "acr",
-            "roles",
-            "profile",
-            "basic",
-            "email"
-          ],
-          "optionalClientScopes": [
-            "address",
-            "phone",
-            "offline_access",
-            "organization",
-            "microprofile-jwt"
-          ],
-          "secret": "J7plVgIQ0IGEFWDGbmGfBJluFp4gGTqDSGt4KUJcV5piAQLfzJnSTORCUhWC0ynnOJcCEQUfrCe1h0QlYOdJcQ"
-        },
-        {
           "clientId": "vault",
           "surrogateAuthRequired": false,
           "enabled": true,
@@ -1713,7 +1756,7 @@ data:
             "organization",
             "microprofile-jwt"
           ],
-          "secret": "ljQHijUru8BrOd5T6Ru6SAe3pDI267ecmjn097tMj8tMP8ljatG1xxarJSAjk5YM85VgrkhoqW7hIm3qHWslx5"
+          "secret": "ROTATED-2026-11-30-DONE-2026-12-02-source-of-truth-Vault-secret-oidc-vault-live-realm-wins"
         }
       ],
       "clientScopes": [
@@ -1893,7 +1936,7 @@ data:
               "protocolMapper": "oidc-group-membership-mapper",
               "consentRequired": false,
               "config": {
-                "full.path": "true",
+                "full.group.path": "true",
                 "userinfo.token.claim": "true",
                 "multivalued": "true",
                 "id.token.claim": "true",
@@ -2440,7 +2483,7 @@ data:
             "tokenUrl": "https://gitea.ebruno.fr/login/oauth/access_token",
             "issuerUrl": "https://gitea.ebruno.fr",
             "syncMode": "IMPORT",
-            "clientSecret": "374fdd7411df5ad0c56c505d409b39b8a7bb802a92889979",
+            "clientSecret": "ROTATED-2026-11-30-PENDING-ROTATION-source-of-truth-Gitea-oauth2_application-gitea-oidc-client-wins",
             "trustEmail": "true",
             "guiOrder": "0",
             "useJwksUrl": "true"

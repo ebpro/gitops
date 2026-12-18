@@ -27,10 +27,10 @@ garage:
 persistence:
   enabled: true
   meta:
-    storageClass: local-path
+    storageClass: local-path-hdd
     size: 5Gi
   data:
-    storageClass: local-path
+    storageClass: local-path-hdd
     size: 20Gi
 
 deployment:

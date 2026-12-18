@@ -1,0 +1,106 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: litellm
+  namespace: llm-gateway
+  labels:
+    app.kubernetes.io/name: litellm
+    app.kubernetes.io/component: llm-gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: litellm
+  template:
+    metadata:
+      annotations:
+        checksum/config: "fda9bb937aba5cf8"
+        # Stakater Reloader: roll the pod automatically on any synced
+        # change of the litellm-config ConfigMap (LiteLLM does not
+        # hot-reload its YAML config). OPS-23.
+        reloader.stakater.com/auto: "true"
+      labels:
+        app.kubernetes.io/name: litellm
+        app.kubernetes.io/component: llm-gateway
+    spec:
+      hostNetwork: true
+      # Resolve lab hostnames (compute-lsis-1.lis-lab.fr) dynamically via the LAN DNS
+      # server, so no static IP hostAlias is pinned. (dnsPolicy Default wrongly gave the
+      # pod 8.8.8.8, which can't see the lab zone; 10.2.248.1 resolves both lab + public.)
+      dnsPolicy: None
+      dnsConfig:
+        nameservers:
+          - 10.2.248.1
+        searches:
+          - lis-lab.fr
+        options:
+          - name: timeout
+            value: "2"
+          - name: attempts
+            value: "2"
+      nodeSelector:
+        kubernetes.io/hostname: compute-lsis-2
+      containers:
+        - name: litellm
+          image: ghcr.io/berriai/litellm:main-v1.66.0-stable
+          args:
+            - --config
+            - /app/config.yaml
+            - --host
+            - 0.0.0.0
+            - --port
+            - "4000"
+          ports:
+            - name: http
+              containerPort: 4000
+              protocol: TCP
+          env:
+            - name: LITELLM_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-secrets
+                  key: LITELLM_MASTER_KEY
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-secrets
+                  key: VLLM_API_KEY
+            - name: LIS_LAB_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-secrets
+                  key: LIS_LAB_API_KEY
+          readinessProbe:
+            httpGet:
+              path: /health/readiness
+              port: 4000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health/liveliness
+              port: 4000
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: config
+              mountPath: /app/config.yaml
+              subPath: config.yaml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: litellm-config

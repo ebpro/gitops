@@ -79,14 +79,28 @@ items:
 
       - name: platform/pod
         rules:
+          # The old rate-based expression (rate(kube_pod_container_status_restarts_total[15m]) > 0.1)
+          # was structurally unreachable: a crash-looping container tops out around
+          # 12 restarts/hour (5m backoff cap) ~= 0.004/s over a 15m window. Cumulative
+          # restart counts catch that churn; the built-in KubePodCrashLooping
+          # (state-based, CrashLoopBackOff waiting reason) stays as supplementary coverage.
           - alert: PodCrashLooping
-            expr: rate(kube_pod_container_status_restarts_total[15m]) > 0.1
+            expr: increase(kube_pod_container_status_restarts_total[1h]) > 5
             for: 5m
             labels:
               severity: warning
             annotations:
-              summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} crash looping"
-              description: "Container {{ $labels.container }} in pod {{ $labels.pod }} is crash looping"
+              summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} restarting ({{ $value | humanize }} restarts in 1h)"
+              description: "Container {{ $labels.container }} in pod {{ $labels.pod }} restarted more than 5 times in the last hour"
+
+          - alert: PodCrashLoopingCritical
+            expr: increase(kube_pod_container_status_restarts_total[1h]) > 20
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} crash looping ({{ $value | humanize }} restarts in 1h)"
+              description: "Container {{ $labels.container }} in pod {{ $labels.pod }} restarted more than 20 times in the last hour"
 
           - alert: PodNotReady
             expr: kube_pod_status_phase{phase=~"Pending|Failed"} == 1
@@ -128,34 +142,83 @@ items:
 
       - name: platform/ingress
         rules:
+          # The old rules referenced the `tray_traefik_entrypoint_*` prefix — a metric
+          # that does not exist in Traefik 3.x (and the entrypoint family carries no
+          # `router` label to begin with) → structurally dead: the 2026-11-28
+          # Backstage 503 flap could never have alerted. Traefik per-router RED lives
+          # on the SERVICE metric family, the only one carrying `router`:
+          # traefik_service_requests_total{router,code} and
+          # traefik_service_request_duration_seconds{router,le}. Scrape enabled via
+          # the chart ServiceMonitor (helm/releases/traefik/values.yaml,
+          # metrics.prometheus.serviceMonitor).
+          - alert: HighIngressErrors5xx
+            expr: sum(rate(traefik_service_requests_total{code=~"5.."}[5m])) by (router) / sum(rate(traefik_service_requests_total[5m])) by (router) > 0.02
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "High 5xx error rate on ingress router {{ $labels.router }}"
+              description: "{{ $value | humanizePercentage }} of requests on router {{ $labels.router }} returned 5xx (threshold 2% sustained 15m)"
+              dashboard_url: "https://grafana.ebruno.fr/d/n5bu_kv45"
+
+          - alert: HighIngressErrors5xxCritical
+            expr: sum(rate(traefik_service_requests_total{code=~"5.."}[5m])) by (router) / sum(rate(traefik_service_requests_total[5m])) by (router) > 0.05
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "CRITICAL 5xx error rate on ingress router {{ $labels.router }}"
+              description: "{{ $value | humanizePercentage }} of requests on router {{ $labels.router }} returned 5xx (threshold 5% sustained 5m)"
+              dashboard_url: "https://grafana.ebruno.fr/d/n5bu_kv45"
+
+          # HighIngressLatency relies on the histogram family
+          # traefik_service_request_duration_seconds. Verify 24h after the
+          # ServiceMonitor goes live: if that family does not exist in the
+          # scraped Traefik version, the fallback baseline is the mean of the
+          # same family —
+          #   traefik_service_request_duration_seconds_sum / traefik_service_request_duration_seconds_count > 2
+          # Do not invent a third metric.
           - alert: HighIngressLatency
-            expr: histogram_quantile(0.99, sum(rate(tray_traefik_entrypoint_request_duration_seconds_bucket[5m])) by (le, router)) > 5
+            expr: histogram_quantile(0.99, sum(rate(traefik_service_request_duration_seconds_bucket[5m])) by (le, router)) > 5
             for: 10m
             labels:
               severity: warning
             annotations:
               summary: "High latency on ingress router {{ $labels.router }}"
-              description: "P99 latency is {{ $value }}s for {{ $labels.router }}"
+              description: "P99 latency is {{ $value }}s for {{ $labels.router }} (threshold 5s)"
+              dashboard_url: "https://grafana.ebruno.fr/d/n5bu_kv45"
 
-          - alert: HighIngressErrors
-            expr: sum(rate(tray_traefik_entrypoint_requests_total{code=~"5.."}[5m])) by (router) / sum(rate(tray_traefik_entrypoint_requests_total[5m])) by (router) > 0.05
+          - alert: IngressNoUpstream503
+            expr: sum(increase(traefik_service_requests_total{code="503"}[10m])) by (router) > 3
+            labels:
+              severity: critical
+            annotations:
+              summary: "Router {{ $labels.router }} is answering 503 (no upstream)"
+              description: "{{ $value }} 503 responses in 10m on router {{ $labels.router }} — upstream likely down or unresolvable. The rule that would have named the 503 Backstage leg of 2026-11-28."
+              dashboard_url: "https://grafana.ebruno.fr/d/n5bu_kv45"
+
+      - name: observability/loki
+        rules:
+          # Loki 3 removed the boltdb-shipper chunk-store metrics the old rule
+          # used (loki_storage_chunk_store_chunks_*) → it was dead. PVC-based
+          # signals instead:
+          - alert: LokiStorageFilling
+            expr: predict_linear(kubelet_volume_stats_available_bytes{namespace="loki"}[6h], 86400) < 0
+            for: 30m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Loki PVC projected to run out of space within 24h"
+              description: "Available bytes on the Loki volume are trending toward zero over a 6h window"
+
+          - alert: LokiStorageCritical
+            expr: kubelet_volume_stats_available_bytes{namespace="loki"} / kubelet_volume_stats_capacity_bytes{namespace="loki"} < 0.10
             for: 5m
             labels:
               severity: critical
             annotations:
-              summary: "5xx rate too high on ingress router {{ $labels.router }}"
-              description: "Error rate is {{ $value | humanizePercentage }} for {{ $labels.router }}"
-
-      - name: observability/loki
-        rules:
-          - alert: LokiStorageFilling
-            expr: (1 - loki_storage_chunk_store_chunks_removed_total / loki_storage_chunk_store_chunks_created_total) > 0.85
-            for: 10m
-            labels:
-              severity: warning
-            annotations:
-              summary: "Loki storage is filling up"
-              description: "Loki chunks are not being garbage collected fast enough"
+              summary: "Loki PVC below 10% free"
+              description: "Less than 10% of the Loki volume capacity is available"
 
       - name: observability/tempo
         rules:
@@ -179,25 +242,80 @@ items:
               summary: "Alloy collector is down"
               description: "No Alloy instances are reporting in"
 
+          # Twin rule: the attempt below can be permanently silent if the metric
+          # is renamed in a Grafana Alloy release, so the guard makes that
+          # silence audible — a rule that dies silently by rename must be
+          # impossible.
+          # 2026-12-01: the previous expr watched a fabricated metric name that
+          # never existed in the TSDB (regex probe on the writes_failed fragment
+          # → 0 series). Repointed at the real counter exposed by the remote-storage
+          # client embedded in Alloy's prometheus.remote_write component:
+          # prometheus_remote_storage_samples_failed_total. Sibling per-payload-type
+          # counters exist (..._exemplars_failed_total, ..._histograms_failed_total,
+          # ..._metadata_failed_total) — do NOT add them into the samples counter;
+          # if they must ever be watched, give them their own rules.
+          # Alloy series carry job="prometheus.scrape.alloy"; the same family also
+          # exists on job=tempo at 0 — the job filter is what keeps these rules off
+          # Tempo by accident.
           - alert: AlloyWriteErrors
-            expr: rate(alloy_loki_writes_total{status="5xx"}[5m]) > 0
-            for: 2m
+            expr: sum by (instance) (increase(prometheus_remote_storage_samples_failed_total{job="prometheus.scrape.alloy"}[10m])) > 0
+            for: 5m
             labels:
               severity: warning
             annotations:
-              summary: "Alloy is experiencing write errors"
-              description: "Alloy is failing to write to downstream"
+              summary: "Alloy remote_write samples failing to send (instance {{ $labels.instance }})"
+              description: "Instance {{ $labels.instance }}: {{ $value }} remote_write samples failed to send in the last 10m. The counter is active in ~3h cycles (measured 2026-12-01, query_range 12h) — this alert is EXPECTED to fire until the cause is resolved (known cause: duplicated remote_write streams from the two DaemonSet pods; node-locality fix in the next commit)."
+
+          - alert: AlloyWriteErrorsMetricAbsent
+            expr: absent_over_time(prometheus_remote_storage_samples_failed_total{job="prometheus.scrape.alloy"}[15m])
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Alloy remote write metric absent"
+              description: "prometheus_remote_storage_samples_failed_total has had no samples for 15m — renamed, disabled, or not scraped: AlloyWriteErrors is then blind"
 
       - name: platform/postgres
         rules:
-          - alert: CNPGClusterNotReady
-            expr: cnpg_cluster_status{status_class="ERROR"} > 0
+          # 2026-12-09 — TODO CNPG soldé (mesures, pas de noms devinés) : le
+          # PodMonitor opérateur est activé (helm/releases/cloudnative-pg/values.yaml,
+          # monitoring.podMonitorEnabled, chart 0.29.0 vérifié dans le tgz officiel
+          # GitHub release cloudnative-pg-v0.29.0) et le scrape est vivant
+          # (up=1, job cnpg-system/cloudnative-pg, pod suivi uniquement — le
+          # selectorLabels name+instance exclut le deploy orphelin cnpg-cloudnative-pg).
+          # Constat : l'opérateur 1.30.0 expose 203 familles de metrics, ZÉRO famille
+          # cnpg_* — le nom candidat cnpg_controller_cluster_total de l'audit lead
+          # n'existe PAS (re-vérifié contre le scrape réel, comme l'exigeait le
+          # TODO), et le statut des Cluster CR n'est exporté par AUCUNE metric
+          # opérateur. La garde CNPGMetricsNotScraped (absent_over_time sur un nom
+          # inexistant — fire par design depuis le 2026-11-30) est remplacée par
+          # les trois règles réelles ci-dessous. Côté instances : 47 familles
+          # cnpg_pg_* (job kube-prometheus/cnpg-instances, 4274 séries mesurées)
+          # alimentent CNPGHighReplicationLag (vivant, inchangé) et CNPGInstanceNotReady.
+          - alert: CNPGOperatorDown
+            expr: up{job="cnpg-system/cloudnative-pg"} == 0
             for: 5m
             labels:
               severity: critical
             annotations:
-              summary: "CNPG cluster {{ $labels.cluster }} is in ERROR state"
-              description: "PostgreSQL cluster {{ $labels.cluster }} in namespace {{ $labels.namespace }} is reporting ERROR"
+              summary: "CNPG operator not scraped (instance {{ $labels.instance }})"
+              description: "The cloudnative-pg operator scrape target has been down for 5m: no reconciliation and no automatic failover for any PostgreSQL cluster. If the operator pod is Running, check the metrics port and the PodMonitor cloudnative-pg; if the pod is gone, check the deployment."
+          - alert: CNPGReconcileErrors
+            expr: sum(rate(controller_runtime_reconcile_errors_total{job="cnpg-system/cloudnative-pg"}[10m])) > 0
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "CNPG operator reconcile errors sustained"
+              description: "controller_runtime_reconcile_errors_total is rising for 15m straight — the operator fails to converge one or more resources. Baseline measured 2026-12-09: 0 errors per hour."
+          - alert: CNPGInstanceNotReady
+            expr: up{job="kube-prometheus/cnpg-instances"} == 0
+            for: 10m
+            labels:
+              severity: critical
+            annotations:
+              summary: "CNPG instance unreachable (pod {{ $labels.pod }})"
+              description: "A cluster instance exporter scrape target (ns {{ $labels.namespace }}, pod {{ $labels.pod }}) has been down for 10m — PostgreSQL is down or the pod is unhealthy. Cluster CR status is not exported as operator metrics (measured 2026-12-09), so this per-instance up signal is the real readiness proxy; the 10m window rides out planned failovers."
 
           - alert: CNPGHighReplicationLag
             expr: cnpg_pg_replication_lag > 30
@@ -240,4 +358,4 @@ items:
             expr: 1 - (node_filesystem_avail_bytes{mountpoint!="/var/lib/kubelet/pods.*"} / node_filesystem_size_bytes{mountpoint!="/var/lib/kubelet/pods.*"})
 
           - record: job:http_requests:rate5m
-            expr: sum without(status_code) (rate(tray_traefik_entrypoint_requests_total[5m]))
+            expr: sum without(code) (rate(traefik_service_requests_total[5m]))

@@ -1,0 +1,23 @@
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: sonarqube-api
+  namespace: sonarqube
+  labels:
+    app.kubernetes.io/part-of: sonarqube
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`sonarqube-api.ebruno.fr`) && PathPrefix(`/api/`)
+      # This route has no forwardAuth, so unlike the SSO route for the same app
+      # nothing injects a trusted identity header here; without the strip below
+      # a caller could impose one. Traefik deletes a header whose value is "".
+      middlewares:
+        - name: strip-spoofable-identity
+      services:
+        - name: sonarqube-sonarqube
+          port: http
+  tls:
+    certResolver: letsencrypt-ovh

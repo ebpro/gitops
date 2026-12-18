@@ -1,0 +1,68 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-config
+  namespace: llm-gateway
+  labels:
+    app.kubernetes.io/name: litellm
+data:
+  config.yaml: |
+    # ---- OPS-27 human decision 2026-12-18: re-add deepseek backend ----
+    # Stable aliases as defaults: 'ouranos' (qwen4 vLLM) and 'lismodel1'
+    # (deepseek via chat.lis-lab.fr); real model names also exposed for
+    # existing consumers. Zero fallbacks (OPS-25 minimal-config spirit kept).
+    # The lismodel1 alias points at the concrete model id
+    # deepseek-v4.1-flash, NOT the backend preset (preset was the
+    # instability class behind the old fallback config).
+    # Still retired: qwen3.8-flash-next (backend decommissioned,
+    # nothing listens on compute-lsis-1:8002; measured HTTP 500).
+    # Measured 2026-12-18 (pre-draft probes, redaction-safe):
+    #   chat.lis-lab.fr /api/v1/models -> 200 [lismodel1, deepseek-v4.1-flash]
+    #   chat completions on BOTH ids -> 200 content 'ok' finish_reason stop
+    #   qwen4-35b-a3b via :4000 -> 200 real inference
+    model_list:
+      # ---- ouranos Qwen4-35B-A3B (vLLM, A100 80G) via compute-lsis-2 localhost:8001 tunnel ----
+      # 2026-12-17 backend rotation: replaces qwen3.8-27b (vLLM now serves qwen4-35b-a3b + alias 'default' only)
+      - model_name: ouranos          # stable alias (default route to ouranos)
+        litellm_params:
+          model: openai/qwen4-35b-a3b
+          api_base: http://localhost:8001/v1
+          api_key: os.environ/VLLM_API_KEY
+          max_parallel_requests: 8
+          timeout: 600
+      - model_name: qwen4-35b-a3b    # real model name (existing consumers)
+        litellm_params:
+          model: openai/qwen4-35b-a3b
+          api_base: http://localhost:8001/v1
+          api_key: os.environ/VLLM_API_KEY
+          max_parallel_requests: 8
+          timeout: 600
+
+      # ---- lismodel1 / deepseek-v4.1-flash via chat.lis-lab.fr (Open WebUI) ----
+      - model_name: lismodel1        # stable alias -> concrete model id
+        litellm_params:
+          model: openai/deepseek-v4.1-flash
+          api_base: https://chat.lis-lab.fr/api/v1
+          api_key: os.environ/LIS_LAB_API_KEY
+          max_parallel_requests: 2
+          timeout: 600
+      - model_name: deepseek-v4.1-flash  # real model name
+        litellm_params:
+          model: openai/deepseek-v4.1-flash
+          api_base: https://chat.lis-lab.fr/api/v1
+          api_key: os.environ/LIS_LAB_API_KEY
+          max_parallel_requests: 2
+          timeout: 600
+
+    router_settings:
+      num_retries: 2
+      request_timeout: 600
+      cooldown_time: 300
+      allowed_fails: 3
+
+    general_settings:
+      master_key: os.environ/LITELLM_MASTER_KEY
+
+    litellm_settings:
+      success_callback: ["prometheus"]
+      failure_callback: ["prometheus"]
