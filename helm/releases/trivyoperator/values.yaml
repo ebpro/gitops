@@ -8,10 +8,24 @@ excludeNamespaces: "arc-runners"
 image:
   tag: "0.33.0"
 
+# Top-level podAnnotations land on the operator Deployment pod template
+# (chart templates/deployment.yaml). Forces a rollout so the long-lived
+# operator pod picks up the scan-concurrency env from trivy-operator-config
+# (envFrom does not restart pods on its own).
+podAnnotations:
+  restartedAt: "2026-10-14T02:45:00Z"
+
 operator:
   namespace: trivy-system
   scanJobTimeout: 10m
-  scanJobsConcurrentLimit: 4
+  # trivy-server suspends ALL requests hourly during its vuln-DB update and
+  # waits for in-flight scans to drain; with 4 concurrent scan jobs the drain
+  # stalled ~68min (2026-10-14 00:14→01:14Z) and every overlapping scan
+  # FATALed "database not open" (bbolt handle closed under the running scan).
+  # Concurrency 1 bounds the suspend window to a single scan; retry delay 5m
+  # keeps failed jobs from retrying straight back into the update window.
+  scanJobsConcurrentLimit: 1
+  scanJobsRetryDelay: 5m
   vulnerabilityScannerEnabled: true
   sbomGenerationEnabled: true
   configAuditScannerEnabled: true
@@ -53,3 +67,9 @@ compliance:
     - k8s-pss-baseline-0.1
     - k8s-cis-1.23
     - k8s-pss-restricted-0.1
+
+tolerations:
+  - key: kubernetes.io/arch
+    operator: Equal
+    value: arm64
+    effect: NoSchedule

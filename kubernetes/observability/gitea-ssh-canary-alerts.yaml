@@ -1,0 +1,44 @@
+# Canari NodePort SSH Gitea — règles d'alerte PrometheusRule.
+#
+# Série de métriques : probe_success {job="gitea-ssh-canary"} produite par le
+# blackbox-exporter de blackbox-exporter.yaml (module tcp_connect) via la Probe
+# gitea-ssh-canary-probes.yaml (cible gitea.ebruno.fr:30022).
+#
+# Sévérité warning (et non critical) : le port sert les merges Git et les
+# agents CI, pas un chemin utilisateur HTTPS — décision de contrat 2026-12-08.
+#
+# Patron maison : jumeau de SSOCanaryExporterSilent (absent → ici absent_over_time),
+# anti-silence — la sonde elle-même peut disparaître (label, sélecteur, renommage)
+# même quand aucune alerte « Down » ne peut plus se déclencher.
+apiVersion: v1
+kind: List
+items:
+- apiVersion: monitoring.coreos.com/v1
+  kind: PrometheusRule
+  metadata:
+    name: gitea-ssh-canary
+    namespace: kube-prometheus
+    labels:
+      prometheus: kube-prometheus
+      release: kube-prometheus
+      role: alert-rules
+  spec:
+    groups:
+      - name: platform/gitea-ssh-canary
+        rules:
+          - alert: GiteaSshCanaryDown
+            expr: probe_success{job="gitea-ssh-canary"} == 0
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "NodePort SSH Gitea 30022 injoignable (10m+)"
+              description: "La sonde TCP gitea.ebruno.fr:30022 n'obtient plus de connexion établie (target={{ $labels.instance }}). Le NodePort sert les merges Git par SSH et les agents CI : vérifier le Service gitea-ssh (ns gitea, type NodePort — attention à la loi headless→NodePort : un clusterIP: None résiduel bloque la mutation), puis Traefik/k3s ServiceLB et les nœuds (le NodePort répond sur tous les nœuds). dashboard_url: https://grafana.ebruno.fr"
+
+          - alert: GiteaSshCanaryAbsent
+            expr: absent_over_time(probe_success{job="gitea-ssh-canary"}[30m])
+            labels:
+              severity: warning
+            annotations:
+              summary: "Canari SSH Gitea silencieux — série probe_success absente 30m"
+              description: "aucune série probe_success pour le job gitea-ssh-canary pendant 30m : la Probe est morte/retirée, le label release=kube-prometheus manque (probeSelector), ou blackbox-exporter (Service blackbox.kube-prometheus:9115) ne répond plus. Série absente ≠ sonde en échec : GiteaSshCanaryDown ne peut plus rien dire — anti-silence, même classe que SSOCanaryExporterSilent. dashboard_url: https://grafana.ebruno.fr"

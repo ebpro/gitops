@@ -10,7 +10,7 @@ The platform is structured to separate configurations into distinct application 
 * **Observability:** Kube-Prometheus-Stack, Grafana Alloy, Loki, Tempo
 * **CI/CD & Runners:** Actions Runner Controller (ARC)
 * **Developer Toolchain:** Gitea, Plane, Harbor (Registry), Nexus (Artifacts), SonarQube, Pact-Broker, Microcks
-* **Security & State:** Vault, External Secrets, Velero (Backups), Garage (S3), NFS Provisioner
+* **Security & State:** Vault, External Secrets, Barman + Garage (Backups), Garage (S3), NFS Provisioner
 
 ## Repository Structure
 

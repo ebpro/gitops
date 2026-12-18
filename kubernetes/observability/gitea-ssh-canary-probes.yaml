@@ -1,0 +1,43 @@
+# Canari NodePort SSH Gitea — Probe prometheus-operator (CRD monitoring.coreos.com/v1).
+#
+# Contexte : le Service SSH de Gitea est passé NodePort sur 30022 (2026-12-07,
+# chart gitea 12.6.0, `service.ssh.type: NodePort`). Ce port sert les merges
+# Git par SSH et les agents CI → une sonde TCP active, en plus de la voie HTTP.
+#
+# Cible NOMMÉE, pas d'IP codée en dur (loi des canaris SSO) : le DNS LAN résout
+# gitea.ebruno.fr sur l'IP du nœud et le NodePort répond sur TOUS les nœuds.
+#
+# Module : `tcp_connect` (blackbox-config, blackbox-exporter.yaml) — simple
+# prise de connexion TCP, tls: false (bannière SSH, pas de TLS au niveau transport).
+#
+# Labels : `release: kube-prometheus` est requis (probeSelector du Prometheus du
+# stack — double-preuve chart source + live, oracle 2026-11-30). Le label de
+# série `job` est porté par spec.jobName ; les labels de séries passent par
+# `staticConfig.labels` (seule voie prouvée — copie de metadata.labels NON garantie).
+#
+# NB CRD : `targets.staticConfig` est un OBJET {labels, static:[]} —
+# `targets.static` direct et `staticConfig:` en liste sont silencieusement élidés.
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: gitea-ssh-nodeport
+  namespace: kube-prometheus
+  labels:
+    release: kube-prometheus
+    gitea_ssh_canary: nodeport
+spec:
+  jobName: gitea-ssh-canary
+  module: tcp_connect
+  interval: 60s
+  scrapeTimeout: 10s
+  prober:
+    url: blackbox.kube-prometheus:9115
+    scheme: HTTP
+    path: /probe
+  targets:
+    staticConfig:
+      labels:
+        gitea_ssh_canary: nodeport
+        service: gitea-ssh
+      static:
+        - "gitea.ebruno.fr:30022"

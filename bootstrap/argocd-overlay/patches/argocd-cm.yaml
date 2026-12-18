@@ -10,6 +10,18 @@ data:
   statusbadge.enabled: "false"
   cluster.inClusterEnabled: "true"
   timeout.reconciliation: 180s
+  # Le default amont (install.yaml) exclut Endpoints ET EndpointSlice de TOUTES
+  # les apps — effet de bord mesuré 2026-12-14 : les Endpoints statiques
+  # git-poussés (routes par machine OPS-15) étaient silencieusement absents du
+  # desired state, apps « Synced » sans eux, Traefik « no available server ».
+  # Narrowing volontaire : garder EndpointSlice (bruit réel du plan de
+  # contrôle), rendre Endpoints (objet écrit à la main = pattern GitOps
+  # canonical, aucun contrôleur k8s moderne ne le re-dérive en boucle).
+  resource.exclusions: |-
+    - apiGroups:
+        - discovery.k8s.io
+      kinds:
+        - EndpointSlice
   timeout.hard.reconciliation: 0s
   url: https://argocd.ebruno.fr
   oidc.config: |

@@ -2,32 +2,86 @@ crds:
   enabled: false
 
 alertmanager:
+  # The kube-prometheus-stack chart renders the Alertmanager configuration
+  # from `.Values.alertmanager.config` (into Secret
+  # alertmanager-kube-prometheus-kube-prome-alertmanager, consumed by
+  # prometheus-operator). A `config:` block placed under `alertmanagerSpec`
+  # is NOT a field of the Alertmanager CRD and is silently dropped — which
+  # left the chart-default `"null"` receiver as the live default route since
+  # the chart's render. Keep it at this key.
+  # inhibit_rules are copied verbatim from the chart defaults so
+  # inhibition/silence behavior is unchanged.
+  config:
+    global:
+      resolve_timeout: 5m
+    inhibit_rules:
+      - source_matchers:
+          - severity = critical
+        target_matchers:
+          - severity =~ warning|info
+        equal:
+          - namespace
+          - alertname
+      - source_matchers:
+          - severity = warning
+        target_matchers:
+          - severity = info
+        equal:
+          - namespace
+          - alertname
+      - source_matchers:
+          - alertname = InfoInhibitor
+        target_matchers:
+          - severity = info
+        equal:
+          - namespace
+      - target_matchers:
+          - alertname = InfoInhibitor
+    route:
+      receiver: famille-matrix
+      group_by: ['alertname', 'namespace', 'cluster']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      routes:
+        - matchers:
+            - alertname = "KubeStatefulSetUpdateNotRolledOut"
+            - namespace = "synapse"
+          receiver: "null"
+        # Miroir famille : toute alerte notifiée (critical|warning) est COPIÉE
+        # vers la room famille puis continue:true la laisse retomber vers les
+        # routes existantes — la copie ne vole rien à personne. Placée APRÈS la
+        # null-route synapse : cette alerte squashée n'atteint jamais la famille.
+        # Watchdog (fire EN PERMANENCE ; sa null-route est en QUEUE de liste,
+        # donc il traverserait ce point) est exclu explicitement, et le filtre
+        # severity écarte aussi InfoInhibitor + severity=info (squashés par la
+        # null-route de fin de liste, donc eux aussi traversant ce point) : la
+        # famille ne reçoit que les alertes VRAIES — exactement celles qui
+        # partent déjà vers ebpro.
+        - receiver: famille-matrix
+          matchers:
+            - severity =~ "critical|warning"
+            - alertname != "Watchdog"
+          continue: true
+        - receiver: "null"
+          matchers:
+            - severity = "info"
+        - receiver: "null"
+          matchers:
+            - alertname = "Watchdog"
+    receivers:
+      # Miroir famille — backed by the -famille Deployment/Service + ESO in
+      # kubernetes/alertmanager/alertmanager-config/alertmanager-webhook-famille.yaml
+      # (bot NOT yet in the room: a human must invite it once on pi4; the
+      # container self-joins at boot; until then sends fail and are logged —
+      # AM re-notify rounds cover the window, nothing is permanently lost).
+      - name: famille-matrix
+        webhook_configs:
+          - url: http://alertmanager-matrix-webhook-famille.kube-prometheus.svc.cluster.local:8080
+            send_resolved: true
+            max_alerts: 100
+      - name: "null"
   alertmanagerSpec:
-    config:
-      global:
-        resolve_timeout: 5m
-      route:
-        receiver: default
-        group_by: ['alertname', 'namespace', 'cluster']
-        group_wait: 30s
-        group_interval: 5m
-        repeat_interval: 4h
-        routes:
-          - receiver: default
-            matchers:
-              - severity =~ "critical|warning"
-            group_wait: 10s
-            repeat_interval: 1h
-          - receiver: null
-            matchers:
-              - severity = "info"
-      receivers:
-        - name: default
-          webhook_configs:
-            - url: http://0.0.0.0:9096/webhook
-              send_resolved: true
-              max_alerts: 100
-        - name: null
     storage:
       volumeClaimTemplate:
         spec:
@@ -57,10 +111,25 @@ kubeEtcd:
 kubeApiServer:
   enabled: false
 
+# k3s runs kube-proxy without exposing its /metrics endpoint, so the stack's
+# kube-proxy scrape never exists and the default `kubernetes-system-kube-proxy`
+# rule group (single rule: KubeProxyDown = absent(up{job="kube-proxy"})) fires
+# permanently. Disable the whole group — same k3s rationale as the disabled
+# control-plane components above. (Enabling kube-proxy metrics would need a
+# host-level kube-proxy-config change on every node: out of scope.)
+defaultRules:
+  rules:
+    kubeProxy: false
+
 kubeStateMetrics:
   enabled: true
 
 kube-state-metrics:
+  tolerations:
+    - key: kubernetes.io/arch
+      operator: Equal
+      value: arm64
+      effect: NoSchedule
   extraArgs:
     - --telemetry-port=8081
 
@@ -77,11 +146,20 @@ nodeExporter:
   enabled: true
   releaseLabel: true
 
+prometheusOperator:
+  tolerations:
+    - key: kubernetes.io/arch
+      operator: Equal
+      value: arm64
+      effect: NoSchedule
+
 prometheus:
   enabled: true
   prometheusSpec:
+    # 30d / 40GB: hard cap well under the 50Gi PVC (storageSpec below).
+    # 7d/15GB was the chart default and lost any week-over-week comparison.
     retention: 30d
-    retentionSize: 45GB
+    retentionSize: 40GB
     enableCompression: true
     walCompression: true
     enableRemoteWriteReceiver: true
@@ -112,9 +190,12 @@ grafana:
     existingSecret: grafana-admin-password
   initChownData:
     enabled: false
-  extraEnv:
-    - name: GF_AUTH_BASIC_ENABLED
-      value: "true"
+  # grafana chart 10.4.0 ne connaît PAS extraEnv (0 occurrence dans KPS 80.6.0 —
+  # oracle tgz 2026-12-02) ; la clé vivante est `env:` en MAP NOM: valeur.
+  # GF_AUTH_BASIC_ENABLED y était mort depuis 4743041 : NON migré volontairement
+  # (le ranimer changerait la surface de login — décision docs-pass séparée).
+  env:
+    GRAFANA_RESTART_TRIGGER: "2026-12-02-13"
   extraSecretMounts:
     - name: grafana-oidc-secrets
       mountPath: /etc/grafana/secrets
@@ -156,9 +237,16 @@ grafana:
       domain: grafana.ebruno.fr
       root_url: https://grafana.ebruno.fr
     auth:
-      disable_login_form: false
+      # SSO-only (operator-validated 2026-12-10): hides the local login form,
+      # leaving the Keycloak OAuth button as the only UI sign-in path.
+      disable_login_form: true
     auth.basic:
-      enabled: true
+      # Basic auth FULLY disabled (operator choice 2026-12-10): no local
+      # password on the API either. Service-account tokens (Backstage
+      # grafanaApiKey) are unaffected. Break-glass if Keycloak is down:
+      # re-enable via git (flip + valueURL ?v= bump); the admin password
+      # stays in Vault (secret/data/grafana.adminPassword).
+      enabled: false
     log:
       mode: console
       level: warn

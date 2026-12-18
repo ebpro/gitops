@@ -21,7 +21,9 @@ spec:
   tls:
   - hosts:
     - "{{ .Values.microcks.url }}"
+    {{- if or .Values.microcks.ingressSecretRef .Values.microcks.generateCert }}
     secretName: {{ .Values.microcks.ingressSecretRef | default (print .Values.appName "-microcks-ingress-secret") }}
+    {{- end }}
   rules:
   - host: "{{ .Values.microcks.url }}"
     http:

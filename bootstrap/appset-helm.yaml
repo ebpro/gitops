@@ -16,7 +16,7 @@ spec:
         repoURL: https://grafana.github.io/helm-charts
         version: 1.11.0
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/alloy/values.yaml?v=5
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/alloy/values.yaml?v=11
       - app: arc-controller
         chart: gha-runner-scale-set-controller
         namespace: actions-runner-controller
@@ -48,7 +48,7 @@ spec:
         repoURL: https://cloudnative-pg.github.io/charts
         version: 0.29.0
         syncWave: '10'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/cloudnative-pg/values.yaml?v=1
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/cloudnative-pg/values.yaml?v=3
       - app: external-secrets
         chart: external-secrets
         namespace: external-secrets
@@ -56,7 +56,7 @@ spec:
         repoURL: https://charts.external-secrets.io
         version: 2.7.0
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/external-secrets/values.yaml?v=1
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/external-secrets/values.yaml?v=2
       - app: gitea
         chart: gitea
         namespace: gitea
@@ -64,7 +64,7 @@ spec:
         repoURL: https://dl.gitea.com/charts/
         version: 12.6.0
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/gitea/values.yaml?v=6
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/gitea/values.yaml?v=11
       - app: harbor
         chart: harbor
         namespace: harbor
@@ -80,7 +80,7 @@ spec:
         repoURL: https://prometheus-community.github.io/helm-charts
         version: 80.6.0
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/kube-prometheus/values.yaml?v=10
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/kube-prometheus/values.yaml?v=23
       - app: kyverno
         chart: kyverno
         namespace: kyverno
@@ -96,7 +96,7 @@ spec:
         repoURL: https://grafana.github.io/helm-charts
         version: 6.55.0
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/loki/values.yaml?v=1
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/loki/values.yaml?v=2
       - app: nfs-client
         chart: nfs-subdir-external-provisioner
         namespace: nfs-client
@@ -104,7 +104,7 @@ spec:
         repoURL: https://kubernetes-sigs.github.io/nfs-subdir-external-provisioner
         version: 4.0.18
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/nfs-client/values.yaml?v=1
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/nfs-client/values.yaml?v=4
       - app: pact-broker
         chart: pact-broker
         namespace: pact-broker
@@ -112,7 +112,7 @@ spec:
         repoURL: https://pact-foundation.github.io/pact-broker-chart
         version: 6.1.0
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/pact-broker/values.yaml?v=5
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/pact-broker/values.yaml?v=6
       - app: sonarqube
         chart: sonarqube
         namespace: sonarqube
@@ -128,7 +128,7 @@ spec:
         repoURL: https://grafana.github.io/helm-charts
         version: 1.24.4
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/tempo/values.yaml?v=3
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/tempo/values.yaml?v=4
       - app: trivyoperator
         chart: trivy-operator
         namespace: trivy-system
@@ -136,7 +136,7 @@ spec:
         repoURL: https://aquasecurity.github.io/helm-charts
         version: 0.35.0
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/trivyoperator/values.yaml?v=4
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/trivyoperator/values.yaml?v=7
       - app: traefik
         chart: traefik
         namespace: kube-system
@@ -144,7 +144,7 @@ spec:
         repoURL: https://traefik.github.io/charts
         version: 37.1.1
         syncWave: '20'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/traefik/values.yaml?v=1
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/traefik/values.yaml?v=2
       - app: vpa
         chart: vertical-pod-autoscaler
         namespace: vpa
@@ -160,7 +160,7 @@ spec:
         repoURL: https://codecentric.github.io/helm-charts
         version: 18.0.0
         syncWave: '25'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/keycloak/values.yaml?v=4
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/keycloak/values.yaml?v=6
       - app: backstage
         chart: backstage
         namespace: backstage
@@ -168,7 +168,7 @@ spec:
         repoURL: https://backstage.github.io/charts
         version: 2.10.0
         syncWave: '25'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/backstage/values.yaml?v=16
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/backstage/values.yaml?v=24
       - app: woodpecker
         chart: woodpecker
         namespace: ci
@@ -176,11 +176,13 @@ spec:
         repoURL: https://woodpecker-ci.org/
         version: 3.6.5
         syncWave: '25'
-        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/bootstrap/helm-values/woodpecker-values.yaml?v=56
+        valueURL: https://raw.githubusercontent.com/ebpro/gitops/main/bootstrap/helm-values/woodpecker-values.yaml?v=58
 
   template:
     metadata:
       name: '{{app}}'
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
       annotations:
         argocd.argoproj.io/sync-wave: '{{syncWave}}'
     spec:

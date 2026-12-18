@@ -4,7 +4,7 @@
 # SSO env (Gitea OAuth: IS_GITEA_ENABLED/GITEA_HOST/GITEA_CLIENT_*) is
 # injected at pod admission by Kyverno ClusterPolicy plane-sso-env-patch
 # (kubernetes/ingress/plane-sso-kyverno-patch.yaml, synced by ArgoCD app "ingress").
-planeVersion: v1.4.1
+planeVersion: v1.5.1
 
 dockerRegistry:
   enabled: false
@@ -27,27 +27,91 @@ env:
   # chart key consumed by plane-live-secrets (redis.local_setup=false path)
   remote_redis_url: redis://plane-redis.plane.svc.cluster.local:6379/0
   docstore_bucket: uploads
+  # Fail the render rather than fall back to the chart's PUBLIC example
+  # SECRET_KEY / MinIO password (chart >= 1.9.0 knob; OPS-9 commit A).
+  requireExplicitSecrets: true
+  # OPS-12 — AUCUNE clé WEBHOOK_ALLOWED_HOSTS ici, et ce n'est pas un oubli :
+  # ce bloc `env:` n'a aucun pass-through générique dans le chart plane-ce
+  # 1.9.2. Le ConfigMap plane-app-vars y est rendu comme une liste FERMÉE de 10
+  # clés codées en dur (templates/config-secrets/app-env.yaml L48-77 :
+  # SENTRY_DSN, SENTRY_ENVIRONMENT, DEBUG, DOCKERIZED, GUNICORN_WORKERS,
+  # MINIO_ENDPOINT_SSL, API_KEY_RATE_LIMIT, ENABLE_DRF_SPECTACULAR, WEB_URL,
+  # CORS_ALLOWED_ORIGINS) et `grep -rin webhook` sur tout le chart = 0
+  # occurrence : le chart ne connaît pas cette variable. La clé qui vivait ici
+  # étaient donc silencieusement INERTE — absente du ConfigMap live comme du rendu
+  # `helm template` local (même classe que `grafana.extraEnv`, AGENTS.md). Les
+  # trois clés au-dessus sont, elles, réellement consommées : le chart les lit
+  # par leur propre knob (`remote_redis_url`, `docstore_bucket`,
+  # `requireExplicitSecrets`).
+  # La variable passe désormais par la voie qui atteint réellement les
+  # conteneurs : une entrée `data:` de l'ExternalSecret plane-app-secrets
+  # (kubernetes/plane/plane-app-secrets-external-secret.yaml ; valeur lue dans
+  # Vault secret/plane). Les workloads api / worker / beat-worker / live /
+  # migrator
+  # font `envFrom` plane-app-vars PUIS `secretRef`
+  # `.Values.external_secrets.app_env_existingSecret` = ce Secret
+  # (templates/workloads/worker.deployment.yaml L38-49) : elle couvre donc le
+  # worker Celery qui émet le webhook, l'api qui valide l'URL à l'enregistrement,
+  # et le beatworker — le garde SSRF s'applique là où la requête part, pas
+  # seulement dans l'api.
+  # POURQUOI cette variable est nécessaire (comportement Plane v1.5.1, inchangé
+  # par le changement de canal) : il REJETTE par défaut toute URL de webhook
+  # résolvant une IP privée/loopback (plane/utils/url_security.py L174-181 :
+  # require_safe = not trusted ; apps/api/plane/tests/unit/bg_tasks/
+  # test_ssrf_advisories.py énumère 127.0.0.1 / 10.0.0.1 / 172.16.0.1 /
+  # 192.168.0.1 comme refusés quand la liste est vide). Sans elle,
+  # l'enregistrement du webhook échoue et SURTOUT l'envoi est AVALÉ EN SILENCE :
+  # bgtasks/webhook_task.py L318-321 catch l'exception, loggue « Failed to send
+  # webhook » et RETURNNE — aucun signal côté ticket. C'est LE piège de phase 0 :
+  # sans lui, tout paraît réglé, rien ne part. La liste autorisée couvre les DNS
+  # de cluster du Service opencode-receiver (ns opencode, ClusterIP, aucune route
+  # publique ; le nom brut sans namespace ne résoudrait pas depuis le ns plane).
+  # Format attendu de la valeur (apps/api/plane/settings/common.py) : CSV, en
+  # minuscules, point final retiré. Sa valeur exacte ne vit que dans Vault — ce
+  # fichier ne la répète pas.
 
 external_secrets:
   app_env_existingSecret: plane-app-secrets
+  # Doc-store credentials now come from Vault via ExternalSecret
+  # (kubernetes/postgresql/plane-doc-store-external-secret.yaml).
+  # The chart-rendered secret shipped MINIO default admin/password.
+  doc_store_existingSecret: plane-doc-store-secrets-eso
+
+# TLS terminates at Traefik (websecure/ACME *.ebruno.fr): render WEB_URL as
+# https and emit no tls block (chart >= 1.9 knob; fixes issue makeplane#275
+# class on our topology).
+ssl:
+  externalTermination: true
 
 worker:
-  replicas: 1
+  replicas: 0
   memoryLimit: 4Gi
   cpuLimit: 1000m
   cpuRequest: 250m
   memoryRequest: 1024Mi
 
 api:
-  replicas: 1
+  replicas: 0
   memoryLimit: 4Gi
   cpuLimit: 1000m
   cpuRequest: 250m
   memoryRequest: 1024Mi
 
 beatworker:
-  replicas: 1
+  replicas: 0
   memoryLimit: 4Gi
   cpuLimit: 1000m
   cpuRequest: 250m
   memoryRequest: 1024Mi
+
+web:
+  replicas: 0
+
+space:
+  replicas: 0
+
+admin:
+  replicas: 0
+
+live:
+  replicas: 0
