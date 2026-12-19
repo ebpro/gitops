@@ -102,12 +102,35 @@ def tree_all_terminal(client, session_id) -> bool:
     on continue de veiller, jamais de reap ni de carte finale. Seule la
     valve WATCH_MAX_SECONDS (expiry) peut retirer une veille bloquée.
 
+    SENTINEL RACINE : le serveur RETIENT prouvablement les sessions
+    terminales (le GET du parent vient de renvoyer 200 + outcome) ; une
+    liste SANS la racine est scopée/paginée/mal formée -> découverte de la
+    descendance non fiable -> False (sur-bloquer est la direction
+    sanctionnée, expiry est la valve). Forme live supposée (contrat SDK :
+    GET /session énumère TOUTES les sessions y compris terminales, chaque
+    Session porte parentID) — NON sondée sur le v2.5.1 déployé ; le
+    sentinel + les logs sont le mécanisme de détection en production.
+
     Un enfant SANS clé "outcome" dans la liste rend la forme ambiguë :
     GET /api/session/<id> fait alors autorité pour cet enfant. Même contrat
-    que state_from : outcome non-None => terminal."""
+    que state_from : outcome non-None => terminal. ENFANT 404 = DISPARU,
+    pas inconnu : une session élagagée/supprimée ne peut plus tourner ;
+    avant OPS-42 le 404 bloquait la veille jusqu'à la valve expiry, qui
+    retire SANS carte finale ni cleanup worktree (régression de cleanup).
+    404 est le seul statut signifiant « absence connue » -> traité
+    terminal, mais la descendance listée sous cet enfant est toujours
+    parcourue."""
     status, sessions = client.list_sessions()
     if status != 200 or not isinstance(sessions, list):
         return False  # inconnu != terminal
+    # Sentinel racine : la session veillée DOIT figurer dans la liste.
+    root_present = any(isinstance(i, dict) and i.get("id") == session_id
+                       for i in sessions)
+    if not root_present:
+        LOG.warning("liste de sessions sans la session racine %s -> forme "
+                    "inattendue, fail-safe (on veille encore)",
+                    _short(session_id))
+        return False
     children = {}
     for item in sessions:
         if isinstance(item, dict) and item.get("parentID"):
@@ -127,6 +150,15 @@ def tree_all_terminal(client, session_id) -> bool:
         if "outcome" not in item:
             # Forme de liste ambiguë pour cet enfant : le GET fait autorité.
             gstatus, sess = client.get_session(cid)
+            if gstatus == 404:
+                # Session enfant DISPARUE (élagagée/supprimée) : absence
+                # connue, elle ne peut plus tourner -> traitée terminal.
+                # Mais ses propres enfants listés doivent encore être
+                # parcourus.
+                LOG.info("enfant %s 404 -> disparu, traité terminal",
+                         _short(cid))
+                queue.extend(children.get(cid, []))
+                continue
             if gstatus != 200 or not isinstance(sess, dict) \
                     or "outcome" not in sess:
                 return False  # inconnu != terminal
@@ -144,7 +176,7 @@ class SessionWatcher:
     tokens, outcome) — le webhook Plane n'arrive plus après la fin, cf défaut
     mesuré sur OPS-21 (carte figée « en cours · coût 0.0$ · outcome - »).
 
-    OPS-42 : la carte finale et le cleanup worktree n'intiennent qu'une fois
+    OPS-42 : la carte finale et le cleanup worktree ne partent qu'une fois
     TOUT l'arbre terminal (la session veillée ET sa descendance via parentID,
     cf tree_all_terminal) ; arbre actif ou inconnu -> on veille jusqu'à
     l'expiry WATCH_MAX_SECONDS.
