@@ -466,7 +466,12 @@ Désormais chaque dispatch **fresh** crée un worktree git dédié :
 5. **Replay** : la fraîcheur ne se déclenche que sur un **404 EXPLICITE** du
    `GET /api/session/<id>` (OPS-41 F2) — tout autre état serveur (5xx, timeout,
    corps illisible) → ack `202 session-state-unknown`, l'ANCIEN worktree n'est
-   jamais supprimé, nouvel essai au prochain évènement. Sur 404 explicite,
+   jamais supprimé, nouvel essai au prochain évènement. OPS-45 : au-delà de
+   **5 évènements inconnus CONSÉCUTIFS** pour la même session (tous modes
+   confondus), l'ack devient `202 session-state-unknown-persistent` avec un
+   `LOG.error` — le fail-closed est inchangé (toujours ack 202, jamais de
+   DELETE/recréation), seule l'observabilité escalade ; la série repart à zéro
+   dès que l'état est connu de nouveau. Sur 404 explicite,
    l'ancien worktree (lu du ledger) est supprimé best-effort AVANT le POST de
    création — sinon le `-2` du serveur laisse l'ancien orphelin. Deux webhooks
    concurrents du même ticket sont sérialisés par un verrou de dispatch par
@@ -560,7 +565,7 @@ trou (`app.py` L82-203).
 ### Tests et génération
 
 ```bash
-# 76 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+# 84 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
 python3 kubernetes/opencode/receiver-tests.py
 
 # APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :
@@ -609,6 +614,8 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `watcher plein (64) -> session <ses> non veillée` | registre saturé |
 | `veille <ses> expirée (> 21600s) -> retirée` | plafond 6 h |
 | `session <ses> introuvable/illisible (HTTP 404) -> veille arrêtée` | session supprimée côté serveur |
+| `get_session <ses> -> <raison> : état inconnu, série n/5 -> ack` | ack `202 session-state-unknown` (OPS-45 : compteur de série consécutif par session, tous modes confondus) |
+| `get_session <ses> -> <raison> : état inconnu N fois de suite (>= 5) -> ack persistant` | ≥ 5 inconnus consécutifs (OPS-45) → ack `202 session-state-unknown-persistent`, re-déclenché à CHAQUE évènement au-delà de N ; la série se remet à 0 dès l'état connu |
 
 **401 en boucle** = `planeWebhookSecret` désaligné entre ses trois états : le
 webhook Plane (source de vérité), l'entrée gopass, la feuille Vault

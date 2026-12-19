@@ -1771,5 +1771,125 @@ class Ops41RegressionTests(CfgFixture):
         self.assertNotIn(sid, cfg.watcher.watched())
 
 
+# --------------------------------------------------------------------------- #
+# M. OPS-45 : escalade observabilité — série d'états inconnus consécutifs        #
+# --------------------------------------------------------------------------- #
+class Ops45StreakEscalationTests(CfgFixture):
+    """T1-T3 : OPS-45. Une série d'états inconnus CONSÉCUTIFS par session
+    (tous modes confondus) escalade au 5e évènement : LOG.error + note d'ack
+    distincte `session-state-unknown-persistent`, déclenchée sur CHAQUE
+    évènement >= N. Le fail-closed OPS-41 reste absolu (A4) : ack 202, aucun
+    DELETE/recréation de worktree ni de session. Déterministes : epochs
+    fictifs (+60 s), FakeTransport, aucun sleep."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12}}
+
+    @staticmethod
+    def _wrapper(ft, mode):
+        """GET /api/session piloté : mode INCONNU (500, exception transport,
+        200 non-dict) ou `pass` = délégation au FakeTransport (404 par
+        défaut pour un sid inconnu)."""
+        def wrapped(url, method, headers, data, timeout):
+            if method == "GET" and "/api/session/" in url \
+                    and not url.endswith("/permission") \
+                    and not url.endswith("/message"):
+                if mode == "http-500":
+                    return 500, json.dumps({"error": "boom"}).encode()
+                if mode == "transport-error":
+                    raise OSError("connection refused (fake)")
+                if mode == "http-200-non-dict":
+                    return 200, json.dumps("not-a-dict").encode()
+            return ft(url, method, headers, data, timeout)
+        return wrapped
+
+    # -- T1 (A1+A4) : 5 inconnus consécutifs -> escalade, zéro destructif ------ #
+    def test_t1_five_consecutive_unknowns_escalate(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        wrapper = self._wrapper(ft, "http-500")
+        with self.assertLogs("opencode-receiver", level="WARNING") as cm:
+            for i in range(6):
+                res = app.handle_event(cfg, self._payload(),
+                                       transport=wrapper,
+                                       now=1_000_000 + 60 * i)
+                expected = ("session-state-unknown" if i < 4
+                            else "session-state-unknown-persistent")
+                self.assertEqual((res.status, res.note), (202, expected),
+                                 f"événement {i + 1}")
+        # A4 : l'escalade n'a déclenché AUCUNE opération destructive.
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        # Journalisation : 4 WARNING (série 1..4) puis ERROR sur CHAQUE
+        # évènement >= 5 (pas une seule fois — le 6e re-déclenche).
+        inconnu = [line for line in cm.output if "état inconnu" in line]
+        self.assertEqual(len(inconnu), 6)
+        self.assertTrue(all(line.startswith("WARNING:")
+                            for line in inconnu[:4]), inconnu[:4])
+        self.assertTrue(all(line.startswith("ERROR:")
+                            for line in inconnu[4:]), inconnu[4:])
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 6)
+
+    # -- T2 (A2) : modes d'inconnu MIXTÉS -> une seule série partagée ---------- #
+    def test_t2_mixed_unknown_modes_share_one_streak(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        modes = ["http-500", "transport-error", "http-200-non-dict",
+                 "http-500", "transport-error"]
+        notes = []
+        for i, mode in enumerate(modes):
+            res = app.handle_event(cfg, self._payload(),
+                                   transport=self._wrapper(ft, mode),
+                                   now=1_000_000 + 60 * i)
+            self.assertEqual(res.status, 202, f"mode {mode}")
+            notes.append(res.note)
+        self.assertEqual(notes[:4], ["session-state-unknown"] * 4)
+        self.assertEqual(notes[4], "session-state-unknown-persistent")
+        # UNE SEULE série, quel que soit le mode d'inconnu.
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_240).get("unknown_streak"), 5)
+        self.assertEqual(ft.worktree_deletes, [])
+
+    # -- T3 (A3) : état CONNU -> la série repart à zéro ------------------------ #
+    def test_t3_known_state_resets_streak(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        # 4 inconnus -> série 4.
+        for i in range(4):
+            res = app.handle_event(cfg, self._payload(),
+                                   transport=self._wrapper(ft, "http-500"),
+                                   now=1_000_000 + 60 * i)
+            self.assertEqual((res.status, res.note),
+                             (202, "session-state-unknown"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_180).get("unknown_streak"), 4)
+        # État CONNU (404 -> fresh) mais cap 3/h déjà atteint -> retour
+        # ANTICIPÉ 429 : la remise à zéro de la série doit avoir été persistée
+        # AVANT le retour (c'est le chemin que le mutant « reset neuté » casse).
+        meta = dict(cfg.ledger.get(sid, 1_000_240))
+        meta["dispatches"] = [1_000_230, 1_000_235, 1_000_240]
+        cfg.ledger.put(sid, meta, 1_000_240)
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_240)
+        self.assertEqual((res.status, res.note), (429, "dispatch-cap"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_240).get("unknown_streak"), 0)
+        # Prochain inconnu : la série repart de 1, PAS de 5 (pas d'escalade).
+        res = app.handle_event(cfg, self._payload(),
+                               transport=self._wrapper(ft, "http-500"),
+                               now=1_000_300)
+        self.assertEqual((res.status, res.note),
+                         (202, "session-state-unknown"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
