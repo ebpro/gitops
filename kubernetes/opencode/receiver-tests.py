@@ -10,12 +10,14 @@ ces chaînes ne fuient JAMAIS dans une card ni dans un corps de requête Plane.
 Lancement :  python3 kubernetes/opencode/receiver-tests.py
 """
 
+import contextlib
 import importlib.util
 import json
 import os
 import re
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,8 +74,15 @@ class FakeTransport:
         self.worktrees = {}  # leaf -> directory (état serveur simulé)
         self.worktree_status = None  # si posé, statut renvoyé par POST worktree
         self.worktree_deletes = []  # directories DELETE (dans l'ordre)
+        # OPS-39 FIX 1 : latence SIMULÉE par appel (secondes) ; 0 par défaut
+        # (aucun autre test ne ralentit). Rend le test de concurrence SENSIBLE
+        # AU VERROU : sans cfg.ticket_lock, les deux threads se marchent
+        # dessus (worktree -2 + session doublon) — mesuré 10/10 côté mutant.
+        self.call_delay = 0.0
 
     def __call__(self, url, method, headers, data, timeout):
+        if self.call_delay:
+            time.sleep(self.call_delay)
         self.calls.append((method, url, dict(headers), data))
         body = data
         if isinstance(body, bytes):
@@ -323,15 +332,16 @@ class CfgFixture(unittest.TestCase):
 
     @staticmethod
     def default_routes():
+        # OPS-39 DoD #3 : routage uuid-seul — la clef EST le uuid projet.
         return {
-            "OPS": {
+            "b27288a2-b5d5-4f03-9577-bd62e1add584": {
                 "machine": "lsis-2",
                 "directory": "/mnt/hdd/home/bruno/gitops",
                 "title_prefix": "OPS",
-                "agent": None,
+                "agent": "orchestration/lead",
                 "model": None,
             },
-            "_default": {"no_dispatch": True},
+            "_default": None,
         }
 
 
@@ -372,10 +382,12 @@ class RoutingTests(unittest.TestCase):
     def test_routed_project(self):
         cfg = self.make_cfg = CfgFixture.default_routes()
         ev = app.Event({"event": "issue.update",
-                        "data": {"id": "wi", "project": "pj",
-                                 "project_identifier": "OPS", "sequence_id": 12}})
+                        "data": {"id": "wi",
+                                 "project": "b27288a2-b5d5-4f03-9577-bd62e1add584",
+                                 "project_identifier": "OPS", "sequence_id": 12,
+                                 "state": {"group": "unstarted", "name": "Ready"}}})
         slug, route = app.resolve_route(cfg, ev)
-        self.assertEqual(slug, "OPS")
+        self.assertEqual(slug, "b27288a2-b5d5-4f03-9577-bd62e1add584")
         self.assertEqual(route["machine"], "lsis-2")
 
     def test_disabled_global_no_dispatch(self):
@@ -399,17 +411,19 @@ class RoutingTests(unittest.TestCase):
 # C. Chemin complet via handle_event + transport factice                       #
 # --------------------------------------------------------------------------- #
 class HandlerEventTests(CfgFixture):
-    def _event_payload(self, ident="OPS"):
+    def _event_payload(self, ident="OPS",
+                       project="b27288a2-b5d5-4f03-9577-bd62e1add584"):
         return {"event": "issue.update",
-                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                "data": {"id": "wi-uuid-1", "project": project,
                          "project_identifier": ident, "sequence_id": 12,
-                         "state": {"name": "In Progress"}}}
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     def test_unrouted_makes_zero_network_calls(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        res = app.handle_event(cfg, self._event_payload("ZZZ"), transport=ft,
-                               now=1_000_000)
+        res = app.handle_event(cfg, self._event_payload(
+            "ZZZ", project="ffffffff-ffff-ffff-ffff-ffffffffffff"),
+            transport=ft, now=1_000_000)
         self.assertEqual(res.status, 204)
         self.assertEqual(res.note, "unrouted")
         self.assertEqual(ft.calls, [])  # no-op strict : aucune écriture
@@ -428,9 +442,10 @@ class HandlerEventTests(CfgFixture):
 
     def test_missing_machine_secret_is_loud_failure(self):
         # machine routee vers lsis-1 mais AUCUN fichier secret -> meme echec fort
-        routes = {"OPS": {"machine": "lsis-1", "directory": "/srv/x",
-                          "title_prefix": "OPS", "agent": None, "model": None},
-                  "_default": {"no_dispatch": True}}
+        routes = {LIVE_PROJECT_UUID: {"machine": "lsis-1", "directory": "/srv/x",
+                                      "title_prefix": "OPS", "agent": None,
+                                      "model": None},
+                  "_default": None}
         cfg = self.make_cfg(routes_obj=routes, machines=())  # lsis-1 absent
         ft = FakeTransport()
         res = app.handle_event(cfg, self._event_payload("OPS"), transport=ft,
@@ -451,9 +466,11 @@ class HandlerEventTests(CfgFixture):
         self.assertEqual(len(prompts), 1)
         pid = json.loads(prompts[0].decode())["id"]
         self.assertTrue(pid.startswith("msg_"))  # exigence API opencode v2.5.1
-        self.assertEqual(pid, app.prompt_identity("OPS-12", 12))
-        # une card POSTee
-        self.assertEqual(len(ft.plane_comment_bodies()), 1)
+        self.assertEqual(pid, app.prompt_identity(f"{LIVE_PROJECT_UUID}-12", 12))
+        # une card POSTee (le claim la précède ; on ne compte que les cards)
+        cards = [b for b in ft.plane_comment_bodies()
+                 if json.loads(b.decode("utf-8"))["comment_html"].startswith("<ul>")]
+        self.assertEqual(len(cards), 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -561,8 +578,9 @@ class WindowTests(unittest.TestCase):
         cfg = CfgFixture.make_cfg(self=CfgFixture())
         ft = FakeTransport()
         payload = {"event": "issue.update",
-                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                            "project_identifier": "OPS", "sequence_id": 12}}
+                   "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                            "project_identifier": "OPS", "sequence_id": 12,
+                            "state": {"group": "unstarted", "name": "Ready"}}}
         # premier dispatch (cree la session dans le transport)
         app.handle_event(cfg, payload, transport=ft, now=1_000_000)
         # second dispatch quasi immediate sur la MEME session -> throttle
@@ -611,21 +629,24 @@ class DeepLinkTests(CfgFixture):
         cfg = self.make_cfg()
         ft = FakeTransport()
         payload = {"event": "issue.update",
-                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                            "project_identifier": "OPS", "sequence_id": 12}}
+                   "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                            "project_identifier": "OPS", "sequence_id": 12,
+                            "state": {"group": "unstarted", "name": "Ready"}}}
         app.handle_event(cfg, payload, transport=ft, now=1_000_000)
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         bodies = [b.decode("utf-8") for b in ft.plane_comment_bodies()]
         self.assertTrue(bodies)
+        # bodies[0] = claim, bodies[-1] = carte (le deep-link y vit)
         self.assertIn(
-            f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/session/{sid}", bodies[0]
+            f"{DEEP_ORIGIN}/server/{DEEP_SERVER_KEY}/session/{sid}", bodies[-1]
         )
 
 
 class SessionTitleTests(CfgFixture):
     def _payload(self, **extra):
-        data = {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                "project_identifier": "OPS", "sequence_id": 12}
+        data = {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                "project_identifier": "OPS", "sequence_id": 12,
+                "state": {"group": "unstarted", "name": "Ready"}}
         data.update(extra)
         return {"event": "issue.update", "data": data}
 
@@ -658,7 +679,8 @@ class SessionTitleTests(CfgFixture):
         ft.plane_meta_down = True
         payload = {"event": "issue.update",
                    "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                            "sequence_id": 12}}
+                            "sequence_id": 12,
+                            "state": {"group": "unstarted", "name": "Ready"}}}
         app.handle_event(cfg, payload, transport=ft, now=1_000_000)
         payloads = ft.session_create_payloads()
         self.assertEqual(len(payloads), 1)
@@ -674,7 +696,8 @@ class SessionTitleTests(CfgFixture):
         ft = FakeTransport()
         payload = {"event": "issue.update",
                    "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                            "sequence_id": 12}}
+                            "sequence_id": 12,
+                            "state": {"group": "unstarted", "name": "Ready"}}}
         app.handle_event(cfg, payload, transport=ft, now=1_000_000)
         payloads = ft.session_create_payloads()
         self.assertEqual(len(payloads), 1)
@@ -696,7 +719,7 @@ class SessionTitleTests(CfgFixture):
     def test_backfill_patches_once_when_existing_session_has_no_title(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)  # session pré-existante, SANS title
         res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         self.assertEqual(res.note, "updated")
@@ -715,7 +738,7 @@ class SessionTitleTests(CfgFixture):
     def test_no_backfill_patch_when_session_already_has_title(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)
         ft.session_titles[sid] = "Titre déjà posé"
         res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
@@ -730,8 +753,9 @@ class SessionTitleTests(CfgFixture):
 class EnvelopeTests(CfgFixture):
     def _payload(self):
         return {"event": "issue.update",
-                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                         "project_identifier": "OPS", "sequence_id": 12}}
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     def _card_html(self, ft):
         bodies = ft.plane_comment_bodies()
@@ -772,7 +796,7 @@ class EnvelopeTests(CfgFixture):
     def test_enveloped_session_with_title_no_backfill_patch(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)
         ft.session_titles[sid] = "Titre existant"
         res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
@@ -783,7 +807,7 @@ class EnvelopeTests(CfgFixture):
     def test_enveloped_session_without_title_backfill_once(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)  # enveloppée sans title
         res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         self.assertEqual(res.note, "updated")
@@ -795,7 +819,7 @@ class EnvelopeTests(CfgFixture):
     def test_wrapped_pending_permission_marks_card_blocked(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)
         ft.session_titles[sid] = "T"
         ft.permissions[sid] = [{"id": "x"}]
@@ -806,7 +830,7 @@ class EnvelopeTests(CfgFixture):
     def test_wrapped_session_feeds_state_and_cost(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)
         ft.session_titles[sid] = "T"
         ft.session_outcomes[sid] = "completed"
@@ -822,9 +846,9 @@ class EnvelopeTests(CfgFixture):
 class PromptAndCardFixTests(CfgFixture):
     def _payload(self):
         return {"event": "issue.update",
-                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
                          "project_identifier": "OPS", "sequence_id": 12,
-                         "state": {"name": "In Progress"}}}
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     def test_fresh_prompt_id_msg_prefix_stable_after_create(self):
         cfg = self.make_cfg()
@@ -835,8 +859,8 @@ class PromptAndCardFixTests(CfgFixture):
         pid = prompts[0]["id"]
         self.assertTrue(pid.startswith("msg_"))
         self.assertEqual(len(pid), 4 + 24)
-        self.assertEqual(pid, app.prompt_identity("OPS-12", 12))
-        self.assertEqual(app.prompt_identity("OPS-12", 12), pid)
+        self.assertEqual(pid, app.prompt_identity(f"{LIVE_PROJECT_UUID}-12", 12))
+        self.assertEqual(app.prompt_identity(f"{LIVE_PROJECT_UUID}-12", 12), pid)
         # POST /prompt a bien lieu APRÈS le POST /api/session (create)
         create_idx = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
                           if m == "POST" and u.endswith("/api/session"))
@@ -874,7 +898,10 @@ class PromptAndCardFixTests(CfgFixture):
         ft = FakeTransport()  # aucun commentaire existant
         app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         self.assertEqual(ft.comment_patch_targets(), [])
-        self.assertEqual(len(ft.plane_comment_bodies()), 1)
+        # claim + carte POSTés : on ne compte que les cards (marker <ul>)
+        cards = [b for b in ft.plane_comment_bodies()
+                 if json.loads(b.decode("utf-8"))["comment_html"].startswith("<ul>")]
+        self.assertEqual(len(cards), 1)
 
     def test_is_card_html_predicate(self):
         card = app.render_card("lsis-2", "/tmp", "en cours", "-",
@@ -889,7 +916,7 @@ class PromptAndCardFixTests(CfgFixture):
     def test_selfheal_sends_initial_prompt_once_on_existing_session(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)  # session pré-existante, 0 message
         ft.session_titles[sid] = "T"
         res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
@@ -897,7 +924,8 @@ class PromptAndCardFixTests(CfgFixture):
         prompts = ft.prompt_payloads()
         self.assertEqual(len(prompts), 1)
         self.assertTrue(prompts[0]["id"].startswith("msg_"))
-        self.assertEqual(prompts[0]["id"], app.prompt_identity("OPS-12", 12))
+        self.assertEqual(prompts[0]["id"],
+                         app.prompt_identity(f"{LIVE_PROJECT_UUID}-12", 12))
         self.assertTrue(cfg.ledger.get(sid, 1_000_000).get("prompted"))
         # le transport porte maintenant des messages -> plus aucun envoi
         ft.messages[sid] = [{"id": "msg_1"}]
@@ -909,7 +937,7 @@ class PromptAndCardFixTests(CfgFixture):
     def test_selfheal_no_prompt_when_messages_already_present(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)
         ft.session_titles[sid] = "T"
         ft.messages[sid] = [{"id": "msg_existing"}]
@@ -924,7 +952,7 @@ class PromptAndCardFixTests(CfgFixture):
         ft.prompt_status = 400
         res = app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         self.assertEqual(res.note, "ok")
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         self.assertFalse(cfg.ledger.get(sid, 1_000_000).get("prompted"))
         self.assertEqual(len(ft.prompt_payloads()), 1)
         ft.prompt_status = None
@@ -969,7 +997,7 @@ class PromptCodeTests(CfgFixture):
             LIVE_PROJECT_UUID: {
                 "machine": "lsis-2",
                 "directory": "/mnt/hdd/home/bruno/gitops",
-                "agent": None,
+                "agent": "orchestration/lead",
                 "model": None,
             },
             "_default": {"no_dispatch": True},
@@ -979,7 +1007,7 @@ class PromptCodeTests(CfgFixture):
         return {"event": "issue",
                 "data": {"id": "1d9c4c89-9b6c-420b-b02f-0a7c93e1ace8",
                          "project": LIVE_PROJECT_UUID, "sequence_id": 21,
-                         "state": {"name": "Backlog"}}}
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     def test_fresh_prompt_names_human_code_no_uuid_fragment(self):
         cfg = self.make_cfg(routes_obj=self._routes_uuid())
@@ -1002,16 +1030,17 @@ class PromptCodeTests(CfgFixture):
         self.assertEqual(title, f"OPS-21 — {FIXTURE_NAME}")
 
     def test_prompt_hint_identifier_used_without_uuid(self):
-        cfg = self.make_cfg()  # route OPS par identifier
+        cfg = self.make_cfg()  # route par uuid ; l'identifier pilote le hint
         ft = FakeTransport()
         payload = {"event": "issue",
-                   "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                            "project_identifier": "OPS", "sequence_id": 21}}
+                   "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                            "project_identifier": "OPS", "sequence_id": 21,
+                            "state": {"group": "unstarted", "name": "Ready"}}}
         app.handle_event(cfg, payload, transport=ft, now=1_000_000)
         text = ft.prompt_payloads()[0]["text"]
         self.assertIn("OPS-21", text)
         self.assertNotIn("[dispatch OPS-12]", text)
-        self.assertNotIn("pj-uuid-1", text)
+        self.assertNotIn(LIVE_PROJECT_UUID, text)
 
     def test_prompt_fallback_ticket_key_when_plane_metadata_down(self):
         cfg = self.make_cfg(routes_obj=self._routes_uuid())
@@ -1100,8 +1129,9 @@ class WatcherTests(CfgFixture):
 
     def _payload(self):
         return {"event": "issue.update",
-                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                         "project_identifier": "OPS", "sequence_id": 12}}
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     def test_step_in_progress_no_patch_then_succeeded_patches_and_removes(self):
         cfg = self.make_cfg()
@@ -1191,7 +1221,7 @@ class WatcherTests(CfgFixture):
         # QUELLE QUE SOIT l'issue du prompt — sinon un prompt refusé laisse un
         # worktree orphelin (plus personne ne le nettoie à l'outcome terminal).
         payload = self._payload()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         cfg = self.make_cfg()
         ft = FakeTransport()
         ft.prompt_status = 400
@@ -1205,7 +1235,7 @@ class WatcherTests(CfgFixture):
     def test_selfheal_prompt_accepted_registers_watcher(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)  # pré-existante, 0 message -> self-heal
         ft.session_titles[sid] = "T"
         res = app.handle_event(cfg, self._payload(), transport=ft,
@@ -1219,7 +1249,7 @@ class WatcherTests(CfgFixture):
         # watcher PATCH la MÊME carte (commentaire cmt-uuid-1 du POST).
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         self.assertIn(sid, cfg.watcher.watched())
         ft.session_outcomes[sid] = "succeeded"
@@ -1410,9 +1440,9 @@ class WorktreeIsolationTests(CfgFixture):
 
     def _payload(self):
         return {"event": "issue.update",
-                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
                          "project_identifier": "OPS", "sequence_id": 12,
-                         "state": {"name": "In Progress"}}}
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     def test_fresh_dispatch_uses_dedicated_worktree(self):
         cfg = self.make_cfg()
@@ -1437,7 +1467,9 @@ class WorktreeIsolationTests(CfgFixture):
         self.assertIn(wt_dir, prompts[0]["text"])
         self.assertIn("agent/OPS-12", prompts[0]["text"])
         # card : ligne worktree à la place de dossier (toujours 6 lignes)
-        bodies = ft.plane_comment_bodies()
+        # (le claim précède la carte : on ne compte que les cards, marker <ul>)
+        bodies = [b for b in ft.plane_comment_bodies()
+                  if json.loads(b.decode("utf-8"))["comment_html"].startswith("<ul>")]
         self.assertEqual(len(bodies), 1)
         html = json.loads(bodies[0].decode("utf-8"))["comment_html"]
         self.assertIn("worktree&nbsp;:", html)
@@ -1476,7 +1508,7 @@ class WorktreeIsolationTests(CfgFixture):
         ft = FakeTransport()
         app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         first = ft.worktrees["OPS-12"]
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.discard(sid)  # serveur sans la session -> branche fresh
         res = app.handle_event(cfg, self._payload(), transport=ft,
                                now=1_000_020)
@@ -1499,7 +1531,7 @@ class WorktreeIsolationTests(CfgFixture):
     def test_watcher_terminal_cleans_worktree(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         wt = ft.worktrees["OPS-12"]
         ft.session_outcomes[sid] = "succeeded"
@@ -1512,7 +1544,7 @@ class WorktreeIsolationTests(CfgFixture):
         # porte PAS de worktree -> le cleanup terminal est un no-op.
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)
         ft.session_titles[sid] = "T"
         res = app.handle_event(cfg, self._payload(), transport=ft,
@@ -1537,7 +1569,7 @@ class WorktreeIsolationTests(CfgFixture):
         self.assertEqual(res.note, "ok")  # fresh : session créée, prompt refusé
         wt = ft.worktrees["OPS-12"]
         self.assertTrue(wt)
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         self.assertIn(sid, cfg.watcher.watched())  # F3 : veilleur dès la session
         # Évènement suivant (> 30 s : hors throttle de carte) : prompt
         # renvoyé (même id) ; le veilleur (déjà enregistré, F3) reste AU
@@ -1591,6 +1623,347 @@ class WorktreeIsolationTests(CfgFixture):
 
 
 # --------------------------------------------------------------------------- #
+# OPS-39 P2 — gate d'état, bail de claim, sérialisation, contenu prompt/card  #
+# --------------------------------------------------------------------------- #
+class StateGateTests(CfgFixture):
+    """OPS-39 DoD #1/#3 : la gate EST l'allowlist — seul « unstarted » passe,
+    tout le reste est un no-op 204 AVANT toute écriture Plane. Routage
+    uuid-seul : une route à clef identifier ne route plus rien."""
+
+    def _assert_noop(self, ft, res, note):
+        self.assertEqual((res.status, res.note), (204, note))
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.plane_comment_bodies(), [])
+
+    def test_state_gate_noop_matrix(self):
+        # ("__drop__" comme valeur -> la clef correspondante est retirée)
+        cases = [
+            ("backlog", {"state": {"group": "backlog", "name": "Backlog"}}),
+            ("started", {"state": {"group": "started", "name": "In Progress"}}),
+            ("completed", {"state": {"group": "completed", "name": "Done"}}),
+            ("cancelled", {"state": {"group": "cancelled", "name": "Cancelled"}}),
+            ("group-absent", {"state": {"name": "Ready"}}),
+            ("state-absent", {"state": "__drop__"}),
+            ("sequence-absent", {"sequence_id": "__drop__"}),
+        ]
+        for name, over in cases:
+            with self.subTest(case=name):
+                cfg = self.make_cfg()
+                ft = FakeTransport()
+                data = {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                        "project_identifier": "OPS", "sequence_id": 12,
+                        "state": {"group": "unstarted", "name": "Ready"}}
+                for key, val in over.items():
+                    if val == "__drop__":
+                        data.pop(key, None)
+                    else:
+                        data[key] = val
+                res = app.handle_event(cfg, {"event": "issue.update",
+                                             "data": data},
+                                       transport=ft, now=1_000_000)
+                self._assert_noop(ft, res, "gate-not-ready")
+
+    def test_identifier_only_route_is_dead(self):
+        # (h) routes à clef "OPS" uniquement + payload à uuid projet ->
+        # unrouted : le routage par identifier est mort (DoD #3).
+        cfg = self.make_cfg(routes_obj={
+            "OPS": {"machine": "lsis-2",
+                    "directory": "/mnt/hdd/home/bruno/gitops",
+                    "title_prefix": "OPS", "agent": "orchestration/lead",
+                    "model": None},
+        })
+        ft = FakeTransport()
+        res = app.handle_event(cfg, {"event": "issue.update",
+                                     "data": {"id": "wi-uuid-1",
+                                              "project": LIVE_PROJECT_UUID,
+                                              "project_identifier": "OPS",
+                                              "sequence_id": 12,
+                                              "state": {"group": "unstarted",
+                                                        "name": "Ready"}}},
+                               transport=ft, now=1_000_000)
+        self._assert_noop(ft, res, "unrouted")
+
+
+class ClaimLeaseTests(CfgFixture):
+    """OPS-39 DoD #5 : le claim est un bail de dispatch — claim étranger ->
+    no-op 204 « claim-held » sans aucune écriture ; claim absent -> le claim
+    est écrit au dispatch (marker <p>claim&nbsp;: vs card <ul>)."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
+
+    @staticmethod
+    def _split_comments(bodies):
+        claims, cards = [], []
+        for raw in bodies:
+            html = json.loads(raw.decode("utf-8"))["comment_html"]
+            (claims if html.startswith("<p>") else cards).append(html)
+        return claims, cards
+
+    def test_foreign_claim_blocks_dispatch(self):
+        # (e) claim porté par une AUTRE session, forme EXACTE écrite par
+        # _claim_body (`<p>claim&nbsp;: <sid></p>`, fullmatch du scan) ->
+        # claim-held, claim intact.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        seeded = {"comment_html": "<p>claim&nbsp;: ses_aaaa1111bbbb2222</p>"}
+        ft.comments.append(seeded)
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (204, "claim-held"))
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        # aucune écriture Plane du tout : le seed n'est ni POSTé ni PATCHé.
+        self.assertEqual(ft.plane_comment_bodies(), [])
+        self.assertEqual(ft.comment_patch_targets(), [])
+        self.assertEqual(ft.comments, [seeded])
+
+    def test_fresh_dispatch_writes_claim_then_card(self):
+        # (f) dispatch fresh sans claim lisible -> exactement 1 claim (<p>)
+        # portant le sid dérivé + 1 card (<ul>).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        claims, cards = self._split_comments(ft.plane_comment_bodies())
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(len(cards), 1)
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+        self.assertTrue(claims[0].startswith("<p>claim&nbsp;:"))
+        self.assertIn(sid, claims[0])
+
+    def test_roundtrip_written_claim_is_detected(self):
+        # (FIX 2) round-trip écriture -> scan : le corps ÉCRIT par le chemin
+        # réel (capturé depuis les POST enregistrés) est re-semé ; le scan
+        # tightené le reconnaît « ours » -> un replay porteur de SON PROPRE
+        # claim n'est jamais bloqué (invariant write/scan, tests (c)/(f)
+        # doivent rester verts).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        claims = [json.loads(b.decode("utf-8"))["comment_html"]
+                  for b in ft.plane_comment_bodies()
+                  if json.loads(b.decode("utf-8"))["comment_html"]
+                  .startswith("<p>")]
+        self.assertEqual(len(claims), 1)
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+
+        class _StubPlane:
+            def list_comments(self, project_uuid, wi_uuid):
+                return 200, {"results": [{"comment_html": claims[0]}]}
+
+        self.assertEqual(
+            app._scan_claim(_StubPlane(), "p-uuid", "w-uuid", sid), "ours")
+
+        # bout-en-bout : même corps re-semé sur un dispatch FRAIS (cfg neuf,
+        # ledger vide) -> le scan le voit, le dispatch proceed (1+1) et le
+        # claim existant n'est ni réécrit ni touché (seul « none » écrit).
+        cfg2 = self.make_cfg()
+        ft2 = FakeTransport()
+        ft2.comments.append({"comment_html": claims[0]})
+        res = app.handle_event(cfg2, self._payload(), transport=ft2,
+                               now=1_000_020)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        self.assertEqual(len(ft2.worktree_create_payloads()), 1)
+        self.assertEqual(len(ft2.session_create_payloads()), 1)
+        rewritten = [json.loads(b.decode("utf-8"))["comment_html"]
+                     for b in ft2.plane_comment_bodies()
+                     if json.loads(b.decode("utf-8"))["comment_html"]
+                     .startswith("<p>")]
+        self.assertEqual(rewritten, [])
+
+    def test_prose_quoting_claim_marker_does_not_block(self):
+        # (FIX 2) garde anti-faux-positif : un commentaire qui CITE le marqueur
+        # dans une prose plus longue (ne fullmatche pas la forme écrite) ne
+        # bloque PAS — scan « none », dispatch fresh complet, claim propre écrit.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.comments.append({"comment_html":
+                            "<p>Note de revue : l'équipe a cité "
+                            "<p>claim&nbsp;: ses_aaaa1111bbbb2222</p> "
+                            "dans le fil — rien de cassé.</p>"})
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        self.assertEqual(len(ft.worktree_create_payloads()), 1)
+        self.assertEqual(len(ft.session_create_payloads()), 1)
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+        claims = [json.loads(b.decode("utf-8"))["comment_html"]
+                  for b in ft.plane_comment_bodies()
+                  if json.loads(b.decode("utf-8"))["comment_html"]
+                  .startswith("<p>")]
+        self.assertEqual(len(claims), 1)
+        self.assertIn(sid, claims[0])
+
+
+class ConcurrencyTests(CfgFixture):
+    """OPS-39 DoD #6 : un dispatch = exactement un worktree + une session,
+    séquentiel (replay idempotent) ou concurrent (verrou par ticket)."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
+
+    def test_fresh_dispatch_one_worktree_one_session(self):
+        # (a) baseline : dispatch fresh sur Ready = 1 worktree + 1 session.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        self.assertEqual(len(ft.worktree_create_payloads()), 1)
+        self.assertEqual(len(ft.session_create_payloads()), 1)
+
+    def test_replay_idempotent(self):
+        # (c) deux deliveries séquentielles du même ticket Ready -> toujours
+        # 1 worktree + 1 session (la seconde voit la session existante).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_020)
+        self.assertEqual(len(ft.worktree_create_payloads()), 1)
+        self.assertEqual(len(ft.session_create_payloads()), 1)
+
+    def test_concurrent_deliveries_serialize(self):
+        # (d) deux threads synchronisés par Barrier sur le même ticket :
+        # le verrou par ticket sérialise -> 1 worktree + 1 session, jamais
+        # de worktree -2 ni de session doublon.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def run(idx):
+            barrier.wait(timeout=10)
+            results[idx] = app.handle_event(cfg, self._payload(),
+                                            transport=ft, now=1_000_000)
+
+        t1 = threading.Thread(target=run, args=(1,))
+        t2 = threading.Thread(target=run, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=30)
+        t2.join(timeout=30)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(ft.worktree_create_payloads()), 1)
+        self.assertEqual(len(ft.session_create_payloads()), 1)
+
+    def test_concurrent_deliveries_serialize_under_latency(self):
+        # (d-latence) OPS-39 FIX 1 : même scénario que ci-dessus MAIS chaque
+        # appel simulé coûte ~2 ms (call_delay) — le mutant « verrou retiré »
+        # DOIT échouer ici (2 worktree POST + 2 session POST), contrairement
+        # au test à latence nulle que le GIL masquait.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.call_delay = 0.002
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def run(idx):
+            barrier.wait(timeout=10)
+            results[idx] = app.handle_event(cfg, self._payload(),
+                                            transport=ft, now=1_000_000)
+
+        t1 = threading.Thread(target=run, args=(1,))
+        t2 = threading.Thread(target=run, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=60)
+        t2.join(timeout=60)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(ft.worktree_create_payloads()), 1)
+        self.assertEqual(len(ft.session_create_payloads()), 1)
+
+
+class PromptGateTests(CfgFixture):
+    """OPS-39 DoD #4/#7/#8 : la Preuve de la card montre le code HUMAIN
+    (jamais un fragment d'uuid projet), le prompt converge sur la branche
+    (show-ref / switch / switch -c, jamais -C), et l'agent de la route est
+    propagé au create de session."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
+
+    def _fresh_dispatch(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        return ft
+
+    def test_card_preuve_shows_human_code(self):
+        # (g) Preuve = agent/OPS-12 (code humain) ; jamais agent/<uuid>-12.
+        ft = self._fresh_dispatch()
+        cards = [json.loads(b.decode("utf-8"))["comment_html"]
+                 for b in ft.plane_comment_bodies()
+                 if json.loads(b.decode("utf-8"))["comment_html"]
+                 .startswith("<ul>")]
+        self.assertEqual(len(cards), 1)
+        html = cards[0]
+        self.assertIn("Preuve&nbsp;: <code>agent/OPS-12</code>", html)
+        self.assertNotIn(f"agent/{LIVE_PROJECT_UUID}-12", html)
+
+    def test_prompt_branch_convergence_no_force(self):
+        # (i) le prompt contient la convergence show-ref/switch/-c et jamais
+        # l'écrasement -C.
+        ft = self._fresh_dispatch()
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        text = prompts[0]["text"]
+        self.assertIn(
+            "git show-ref --verify --quiet refs/heads/agent/OPS-12", text)
+        self.assertIn("git switch agent/OPS-12", text)
+        self.assertIn("git switch -c agent/OPS-12 origin/main", text)
+        self.assertNotIn("git switch -C", text)
+
+    def test_session_create_carries_route_agent(self):
+        # (j) la route porte "agent": "orchestration/lead" -> propagé au
+        # payload de create session.
+        ft = self._fresh_dispatch()
+        sessions = ft.session_create_payloads()
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["agent"], "orchestration/lead")
+
+
+class RoutesTableTests(unittest.TestCase):
+    """OPS-39 DoD #7 (FIX 4) : la table gravée de gen.py — clefs uuid SEULES
+    (aucune clef d'identifier résiduelle « OPS »/« GPU ») et agent OpenCode
+    présent sur chaque route."""
+
+    @classmethod
+    def setUpClass(cls):
+        gen_path = os.path.join(HERE, "receiver", "gen.py")
+        spec = importlib.util.spec_from_file_location("ocreceiver_gen",
+                                                      gen_path)
+        cls.gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.gen)
+
+    def test_graved_routes_uuid_only_with_agent(self):
+        routes = self.gen.ROUTES
+        uuids = [k for k in routes if not k.startswith("_")]
+        self.assertEqual(len(uuids), 2)
+        pattern = (r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                   r"[0-9a-f]{4}-[0-9a-f]{12}$")
+        for key in uuids:
+            self.assertRegex(key, pattern)
+            self.assertEqual(routes[key]["agent"], "orchestration/lead")
+        self.assertNotIn("OPS", routes)
+        self.assertNotIn("GPU", routes)
 # OPS-42 : veilleur — carte finale + cleanup worktree différés tant que la      #
 # descendance (parentID) n'est pas terminal (défaut mesuré OPS-40/OPS-41)        #
 # --------------------------------------------------------------------------- #
@@ -1603,9 +1976,9 @@ class TreeTerminalTests(CfgFixture):
 
     def _payload(self):
         return {"event": "issue.update",
-                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
                          "project_identifier": "OPS", "sequence_id": 12,
-                         "state": {"name": "In Progress"}}}
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     def _dispatched(self):
         """Dispatch fresh (worktree créé, veilleur enregistré) avec le
@@ -1615,7 +1988,7 @@ class TreeTerminalTests(CfgFixture):
         res = app.handle_event(cfg, self._payload(), transport=ft,
                                now=1_000_000)
         self.assertEqual(res.note, "ok")
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         self.assertIn(sid, cfg.watcher.watched())
         wt = ft.worktrees["OPS-12"]
         ft.session_outcomes[sid] = "succeeded"  # parent terminal
@@ -1629,8 +2002,13 @@ class TreeTerminalTests(CfgFixture):
         cfg.watcher.step(now=1_000_015)
         self.assertEqual(ft.worktree_deletes, [])  # pas de cleanup
         self.assertEqual(ft.comment_patch_targets(), [])  # pas de carte finale
-        # seule la carte de dispatch (POST) existe : aucune carte finale
-        self.assertEqual(len(ft.plane_comment_bodies()), 1)
+        # seule la carte de dispatch (POST) existe : aucune carte finale.
+        # Le claim OPS-39 est aussi POSTé au dispatch (<p>) — on ne compte
+        # que les cartes (<ul>), même filtre que _split_comments.
+        _bodies = [json.loads(b.decode("utf-8"))["comment_html"]
+                   for b in ft.plane_comment_bodies()]
+        _cards = [h for h in _bodies if not h.startswith("<p>")]
+        self.assertEqual(len(_cards), 1)
         self.assertIn(sid, cfg.watcher.watched())
 
     # (b) puis enfant terminal -> le reap proceed ---------------------------- #
@@ -1801,8 +2179,9 @@ class Ops41RegressionTests(CfgFixture):
 
     def _payload(self):
         return {"event": "issue.update",
-                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                         "project_identifier": "OPS", "sequence_id": 12}}
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     def _seed_ledger(self, cfg, sid, comment_uuid="card-uuid",
                      worktree_dir=None):
@@ -1848,6 +2227,14 @@ class Ops41RegressionTests(CfgFixture):
         #   -> le serveur simulé suffixe -2 -> l'assertion « un seul worktree
         #   » ÉCHOUE : le mutant est tué, plus absorbé par la race.
         cfg = self.make_cfg()
+        # OPS-39 x OPS-47 (merge) : le verrou par ticket cfg.ticket_lock
+        # serialise la course de T1 AVANT _dispatch_lock — sans ce
+        # contournement le mutant survivrait au test (la race est absorbée
+        # par le verrou externe). Contournement LOCAL à ce test : le contrat
+        # visé par le harnais est le verrou INTERNE ; les assertions gardent
+        # leur sens (sérialisation prouvée par l'ordre GET/POST, pas par le
+        # verrou externe).
+        cfg.ticket_lock = lambda key: contextlib.nullcontext()
         ft = FakeTransport()
         attempted = threading.Event()  # A a atteint son 1er POST worktree
         b_got = threading.Event()      # B a fait son GET /api/session/{id}
@@ -1911,7 +2298,7 @@ class Ops41RegressionTests(CfgFixture):
             with self.subTest(case=case):
                 cfg = self.make_cfg()
                 ft = FakeTransport()
-                sid = app.derive_session_id("OPS-12")
+                sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
                 self._seed_ledger(cfg, sid, worktree_dir="/srv/wt/OPS-12")
 
                 def wrapper(url, method, headers, data, timeout,
@@ -1945,7 +2332,7 @@ class Ops41RegressionTests(CfgFixture):
         # -2 (mesuré) et laisse l'ancien orphelin.
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         self._seed_ledger(cfg, sid, worktree_dir="/srv/wt/OPS-12")
         # sid inconnu au serveur -> GET session 404 (défaut FakeTransport).
         res = app.handle_event(cfg, self._payload(), transport=ft,
@@ -1968,7 +2355,7 @@ class Ops41RegressionTests(CfgFixture):
         cfg = self.make_cfg()
         ft = FakeTransport()
         ft.prompt_status = 400
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         res = app.handle_event(cfg, self._payload(), transport=ft,
                                now=1_000_000)
         self.assertEqual((res.status, res.note), (200, "ok"))
@@ -2032,8 +2419,9 @@ class Ops45StreakEscalationTests(CfgFixture):
 
     def _payload(self):
         return {"event": "issue.update",
-                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
-                         "project_identifier": "OPS", "sequence_id": 12}}
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
 
     @staticmethod
     def _wrapper(ft, mode):
@@ -2057,7 +2445,7 @@ class Ops45StreakEscalationTests(CfgFixture):
     def test_t1_five_consecutive_unknowns_escalate(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         wrapper = self._wrapper(ft, "http-500")
         with self.assertLogs("opencode-receiver", level="WARNING") as cm:
             for i in range(6):
@@ -2087,7 +2475,7 @@ class Ops45StreakEscalationTests(CfgFixture):
     def test_t2_mixed_unknown_modes_share_one_streak(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         modes = ["http-500", "transport-error", "http-200-non-dict",
                  "http-500", "transport-error"]
         notes = []
@@ -2108,7 +2496,7 @@ class Ops45StreakEscalationTests(CfgFixture):
     def test_t3_known_state_resets_streak(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
-        sid = app.derive_session_id("OPS-12")
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         # 4 inconnus -> série 4.
         for i in range(4):
             res = app.handle_event(cfg, self._payload(),
@@ -2139,5 +2527,3 @@ class Ops45StreakEscalationTests(CfgFixture):
             cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 1)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
