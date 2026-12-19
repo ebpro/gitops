@@ -4,9 +4,10 @@ Receiver webhook Plane -> dispatch opencode (OPS-12).
 
 HTTP in-cluster (port 8090, ClusterIP only — aucune route publique, anti-goal
 du ticket). Un event Plane arrive sur POST /plane ; on vérifie la signature
-HMAC, on résout le projet vers une machine, on ouvre une session headless sur
-le `opencode serve` de CETTE machine (Basic auth, jamais le token dans l'URL),
-et on tient À JOUR un unique commentaire-card sur le ticket Plane.
+HMAC, on gate l'état du ticket (« unstarted » uniquement, OPS-39), on résout
+le projet (uuid SEUL, OPS-39) vers une machine, on ouvre une session headless
+sur le `opencode serve` de CETTE machine (Basic auth, jamais le token dans
+l'URL), et on tient À JOUR un unique commentaire-card sur le ticket Plane.
 
 Python **stdlib uniquement** (contrat OPS-12) : http.server, hmac, hashlib,
 base64, json, urllib.request. Pas de pip, pas de PyYAML (la table de routage
@@ -65,6 +66,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -197,7 +199,8 @@ class SessionWatcher:
         ticket_key = str(ctx.get("ticket_key", ""))
         card = render_card(machine, directory, state, cost_line(sess),
                            public_link(cfg, machine, sid), ticket_key,
-                           worktree_dir=ctx.get("worktree_dir"))
+                           worktree_dir=ctx.get("worktree_dir"),
+                           code=ctx.get("code"))
         meta = cfg.ledger.get(sid, now)
         comment_uuid = _ensure_card(
             plane, ctx.get("project_uuid"), ctx.get("wi_uuid"),
@@ -227,8 +230,9 @@ def cleanup_worktree(ctx: dict, logger) -> None:
     wt = ctx.get("worktree_dir")
     if not wt:
         return
-    # La branche git suit le CODE HUMAIN du ticket (créé par le worker via
-    # `git switch -c agent/<code>`) — jamais un fragment d'uuid projet.
+    # La branche git suit le CODE HUMAIN du ticket (créée puis reprise par le
+    # worker via `git switch -c agent/<code>`, OPS-39 DoD #8) — jamais un
+    # fragment d'uuid projet.
     branch = ctx.get("code") or ctx.get("ticket_key")
     pid = ctx.get("project_id")
     if not pid:
@@ -303,6 +307,28 @@ class Config:
         # et par dépôt au pire. Jamais de cache NÉGATIF (un projet ajouté plus
         # tard doit être résolvable sans redémarrer le pod).
         self.project_ids = {}
+        # OPS-39 DoD #6 : un verrou par ticket sérialise les deliveries
+        # concurrentes du MÊME ticket (serve() = ThreadingHTTPServer, la
+        # concurrence est réelle). La méta-lock ne protège QUE la création des
+        # verrous ; la section critique tourne sous le verrou du ticket.
+        self._ticket_locks = {}
+        self._ticket_locks_meta = threading.Lock()
+
+    def ticket_lock(self, ticket_key: str):
+        """Verrou threading par ticket_key, créé à la volée (méta-lock).
+
+        Croissance NON bornée ACCEPTÉE (adjudication OPS-39 FIX 3) : la table
+        n'est jamais purgée, ≈100 B/ticket. Bornes side : replicas:1 +
+        Recreate -> durée de vie du process bornée par le redeploy ;
+        cardinalité tickets faible. Précédent d'une carte bornée dans le code
+        existant : la purge à 512 entrées de Ledger.put.
+        """
+        with self._ticket_locks_meta:
+            lock = self._ticket_locks.get(ticket_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._ticket_locks[ticket_key] = lock
+            return lock
 
 
 # --------------------------------------------------------------------------- #
@@ -381,11 +407,12 @@ class Event:
     alternatives et, si on ne peut pas identifier le projet, on considère
     l'event NON ROUTÉ (no-op sûr), jamais on devine un dispatch.
 
-    ASSUMPTION (à valider à l'activation live, DoD ticket #2/#3) : data porte
-    `id` (uuid work-item), `sequence_id`, `project` (uuid) et soit
-    `project_identifier` soit un préfixe dans le champ `parent`/`name`. Faute de
-    preuve d'un champ identifier, on dérive le slug du `title_prefix` de la
-    route candidate et on retombe sur `_default` sinon.
+    ASSUMPTION (mesuré live, OPS-39 DoD #3) : data porte `id` (uuid work-item),
+    `sequence_id`, `project` (uuid projet) et `state.group` (backlog|unstarted|
+    started|completed). Les payloads réels ne portent AUCUN project_identifier
+    (mesuré 109/109) : le slug d'un ticket est donc nécessairement le uuid du
+    projet. `project_identifier` n'est conservé que comme hint pour ticket_code
+    et le titre de session, JAMAIS pour le routage.
     """
 
     def __init__(self, payload: dict):
@@ -407,6 +434,12 @@ class Event:
         self.state_name = _first(self.data, "state_name", "stateName")
         if self.state_name is None and isinstance(self.data.get("state"), dict):
             self.state_name = self.data["state"].get("name")
+        # Groupe d'état du work-item (OPS-39 DoD #1, gate de dispatch). Lecture
+        # défensive : state.group (dict) ou champ plat state_group/stateGroup.
+        # Absent -> reste None et le gate REFUSE (fail-closed), jamais de guess.
+        self.state_group = _first(self.data, "state_group", "stateGroup")
+        if self.state_group is None and isinstance(self.data.get("state"), dict):
+            self.state_group = self.data["state"].get("group")
         # Hint défensif pour le titre de session : le payload webhook peut
         # porter le nom du ticket (champ externe non garanti) -> sinon lookup.
         self.name = _first(self.data, "name", "title")
@@ -423,19 +456,20 @@ def resolve_route(routes: dict, event: Event):
       * `_disabled: true`  -> AUCUN dispatch (circuit global).
       * `_default` présent et sans `machine` valide -> no-op explicite.
       * une repo non listée -> no-op (un seul log line, fait dans le handler).
-    Le match de slug se fait sur project_identifier (ex "OPS") ou, à défaut,
-    sur le project_uuid si une route le référence explicitement.
+      * le match uuid est CASE-SENSITIVE (contrat ACCEPTÉ, OPS-39 FIX 3) :
+        Plane émet des uuid en minuscules (mesuré) ; une clef mal cassée ne
+        matche jamais -> « unrouted » 204 (fail closed), aucune normalisation
+        de clef ni déviation.
+    Le match de slug se fait UNIQUEMENT sur le project_uuid (OPS-39 DoD #3) :
+    les payloads Plane réels ne portent aucun project_identifier (mesuré
+    109/109) et les routes à clef identifier ("OPS"/"GPU") sont retirées de la
+    table générée. Une route absente par uuid -> no-op, jamais de devinette.
     """
     if routes.get("_disabled") is True:
         return None, None
 
-    candidates = []
-    if event.project_identifier:
-        candidates.append(str(event.project_identifier))
     if event.project_uuid:
-        candidates.append(str(event.project_uuid))
-
-    for cand in candidates:
+        cand = str(event.project_uuid)
         route = routes.get(cand)
         if isinstance(route, dict) and route.get("machine"):
             return cand, route
@@ -849,14 +883,16 @@ def derive_session_id(ticket_key: str) -> str:
 
 
 def render_card(machine, directory, state, cost_info, public_link, ticket_key,
-                worktree_dir=None) -> str:
+                worktree_dir=None, code=None) -> str:
     """Card Plane : HTML de 7 lignes max (li). Aucune credential, aucun token,
     aucun transcript. `cost_info` est déjà une chaîne pré-formatée (numbers).
     Sur la ligne `lien`, un deep-link session (contient `/server/`) reçoit un
     libellé court « ouvrir la session » (href intact) ; sinon l'URL brute.
     `worktree_dir` (OPS-26) : dossier isolé du worktree du ticket — remplace
     la ligne `dossier` quand présent (le clone partagé n'est plus le cwd de
-    travail d'un dispatch neuf)."""
+    travail d'un dispatch neuf).
+    `code` (OPS-39 DoD #4) : code HUMAIN du ticket — la ligne `Preuve` montre
+    la branche `agent/<code>` ; absent -> fallback `ticket_key` (univoque)."""
     if "/server/" in str(public_link):
         link_html = f"<a href=\"{_esc(public_link)}\">ouvrir la session</a>"
     else:
@@ -870,7 +906,7 @@ def render_card(machine, directory, state, cost_info, public_link, ticket_key,
         f"état&nbsp;: <strong>{_esc(state)}</strong>",
         f"dépense&nbsp;: {_esc(cost_info)}",
         f"lien&nbsp;: {link_html}",
-        f"Preuve&nbsp;: <code>agent/{_esc(ticket_key)}</code>",
+        f"Preuve&nbsp;: <code>agent/{_esc(code or ticket_key)}</code>",
     ]
     return "<ul>" + "".join(f"<li>{ln}</li>" for ln in lines) + "</ul>"
 
@@ -1065,6 +1101,65 @@ def session_title(plane, project_uuid, wi_uuid, identifier_hint, sequence_id,
         return str(code or ticket_key)[:120]
 
 
+# OPS-39 DoD #5 (FIX 2) — grammaire EXACTE du claim, SOURCE DE VÉRITÉ UNIQUE :
+# le corps écrit au dispatch (_claim_body) et le prédicat de scan (_scan_claim
+# -> _CLAIM_RE.fullmatch) dérivent des MÊMES constantes ; le test round-trip
+# de receiver-tests.py échoue si l'un des deux dérive de l'autre. Forme écrite
+# : `<p>claim&nbsp;: <sid></p>` — fullmatch STRICT : un commentaire qui CITE
+# le marqueur dans une prose plus longue ne matche JAMAIS (pas de claim-held
+# indu). L'id de session reste au format dérivé (`ses_` + alnum bas).
+_CLAIM_PREFIX = "<p>claim&nbsp;: "
+_CLAIM_SID = r"ses_[a-z0-9]+"
+_CLAIM_SUFFIX = "</p>"
+_CLAIM_RE = re.compile(
+    re.escape(_CLAIM_PREFIX) + r"\s*(" + _CLAIM_SID + r")\s*"
+    + re.escape(_CLAIM_SUFFIX))
+
+
+def _claim_body(session_id: str) -> str:
+    """Corps EXACT du commentaire de claim — seul chemin d'écriture."""
+    return _CLAIM_PREFIX + session_id + _CLAIM_SUFFIX
+
+
+def _scan_claim(plane, project_uuid, wi_uuid, derived_sid) -> str:
+    """État du CLAIM d'un work-item : « foreign » (un claim porte un id de
+    session DIFFÉRENT du id dérivé), « ours » (le id dérivé est claimé),
+    « none » (aucun claim lisible) ou « unknown » (liste illisible — l'appelant
+    décide). Prédicat STRICT (OPS-39 DoD #5, FIX 2) : FULLMATCH de la forme
+    EXACTE écrite par le receiver (`_CLAIM_RE`, construit depuis les mêmes
+    constantes que `_claim_body`) : `<p>claim&nbsp;: <ses_…></p>` (html
+    stripé, espaces autour du id tolérés). Garantie précise : seul le shape
+    écrit par le receiver matche — un commentaire qui CITE le marqueur dans
+    une prose plus longue ne fullmatche pas -> « none » (jamais de claim-held
+    indu), et les cards (`<ul>…`) ne matchent pas. Erreur transport/HTTP/
+    parse -> « unknown » (warning, JAMAIS de crash)."""
+    try:
+        status, body = plane.list_comments(project_uuid, wi_uuid)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("liste de commentaires impossible (%s) -> claim ignoré",
+                    type(exc).__name__)
+        return "unknown"
+    if status != 200 or not isinstance(body, dict):
+        LOG.warning("liste de commentaires HTTP %s -> claim ignoré", status)
+        return "unknown"
+    results = body.get("results")
+    if not isinstance(results, list):
+        return "unknown"
+    sids = set()
+    for comment in results:
+        if not isinstance(comment, dict):
+            continue
+        html = str(comment.get("comment_html") or "").strip()
+        match = _CLAIM_RE.fullmatch(html)
+        if match:
+            sids.add(match.group(1))
+    if derived_sid in sids:
+        return "ours"
+    if sids:
+        return "foreign"
+    return "none"
+
+
 # --------------------------------------------------------------------------- #
 # Traitement d'un event                                                        #
 # --------------------------------------------------------------------------- #
@@ -1076,7 +1171,10 @@ class Result:
 
 def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result:
     """Chemin complet. `transport` injectable. Ne lève jamais vers le handler :
-    toute anomalie devient un Result + log sans secret."""
+    toute anomalie devient un Result + log sans secret.
+
+    OPS-39 : routage uuid-seul, STATE GATE (« unstarted » uniquement) et
+    sérialisation par ticket (DoD #6) AVANT toute écriture Plane."""
     transport = transport or http_transport
     now = time.time() if now is None else now
 
@@ -1088,6 +1186,31 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
                  event.project_identifier, event.event_type)
         return Result(204, "unrouted")
 
+    # OPS-39 DoD #1 — STATE GATE : allowlist stricte, AVANT toute lecture de
+    # token et toute écriture Plane. Seuls les work-items identifiables
+    # (sequence_id) ET en groupe d'état « unstarted » (Ready) sont dispatchés ;
+    # backlog/started/completed/cancelled/state absent/séquence absente -> 204.
+    # ASSUMPTION (DoD #2) : la gate EST l'allowlist — lecture défensive
+    # (state.group ou champ plat), et une forme inconnue donne state_group=None
+    # -> refus (fail-closed), jamais de devinette ni de fail-open.
+    ticket_key = event.ticket_key(slug)
+    if event.sequence_id is None or event.state_group != "unstarted":
+        LOG.info("no-op : gate état non-Ready (ticket %s, state_group=%r, "
+                 "seq=%r)", ticket_key, event.state_group, event.sequence_id)
+        return Result(204, "gate-not-ready")
+
+    # OPS-39 DoD #6 : un verrou par ticket sérialise les deliveries
+    # concurrentes (ThreadingHTTPServer) — la seconde delivery verra le ledger
+    # rempli par la première et terminera « not fresh » (jamais de worktree -2).
+    with cfg.ticket_lock(ticket_key):
+        return _process_event(cfg, event, slug, route, routes, transport, now)
+
+
+def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> Result:
+    """Chemin complet SOUS verrou par ticket (verrou pris par handle_event,
+    qui a déjà routé, passé le gate d'état et résolu transport/now). Ne lève
+    jamais vers le handler : toute anomalie devient un Result + log sans
+    secret."""
     machine = str(route.get("machine"))
     directory = str(route.get("directory", ""))
     ticket_key = event.ticket_key(slug)
@@ -1118,9 +1241,14 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
         # « machine non configurée » et on s'arrête — jamais de retry-loop 401.
         LOG.warning("machine %s non configurée (placeholder/absent) -> échec fort",
                     machine)
+        # OPS-39 DoD #4 : la Preuve montre le code humain si résolvable
+        # (ticket_code ne lève jamais), sinon le ticket_key.
+        card_code = ticket_code(plane, project_uuid, event.project_identifier,
+                                event.sequence_id, ticket_key)
         card = render_card(machine, directory, "machine non configurée",
                            "- (credential Vault absent ou placeholder)",
-                           public_link(cfg, machine, ""), ticket_key)
+                           public_link(cfg, machine, ""), ticket_key,
+                           code=card_code)
         _ensure_card(plane, project_uuid, wi_uuid, None, card)
         return Result(200, "machine-not-configured")
 
@@ -1140,7 +1268,10 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
     ledger_title = meta.get("title")
     prompted = bool(meta.get("prompted"))
     heal_dispatch = False  # self-heal du prompt initial : compte dans le cap 3/h
-    resolved_code = None  # code humain du ticket, résolu une fois et réutilisé
+    # Code humain du ticket : relu depuis le ledger si un dispatch antérieur
+    # (fresh) l'a mémorisé — la card d'un replay garde donc `agent/<code>`.
+    # Sinon résolu dans la branche fresh ; None -> fallback ticket_key.
+    resolved_code = meta.get("code")
     project_id = None    # OPS-26 : projectID opencode (fresh dispatch seulement)
     worktree_dir = None  # OPS-26 : worktree isolé du ticket (fresh seulement)
 
@@ -1148,6 +1279,24 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
         if not can_dispatch(meta, now):
             LOG.info("cap 3/h atteint pour %s -> dispatch ignoré", ticket_key)
             return Result(429, "dispatch-cap")
+        # OPS-39 DoD #5 — CLAIM : un ticket déjà revendiqué par une AUTRE
+        # session ne se redispache JAMAIS (le claim n'est jamais touché).
+        # Prédicat strict cf. _scan_claim ; liste illisible -> « unknown » :
+        # on poursuit (fail-open + warning) mais sans réécrire de claim.
+        claim_state = _scan_claim(plane, project_uuid, wi_uuid, session_id)
+        if claim_state == "foreign":
+            LOG.warning("no-op : ticket %s claimé par une autre session -> "
+                        "aucun dispatch, claim intact", ticket_key)
+            return Result(204, "claim-held")
+        # Code humain D'ABORD : le worktree est nommé d'après lui (jamais un
+        # fragment d'uuid projet — contrat OPS-12 ; ticket_code retombe sur
+        # ticket_key, univoque, si l'identifier et la séquence sont inconnus).
+        # OPS-39 DoD #4 : résolu AVANT les cards d'échec pour que la ligne
+        # Preuve montre déjà `agent/<code>`.
+        resolved_code = ticket_code(
+            plane, project_uuid, event.project_identifier,
+            event.sequence_id, ticket_key,
+        )
         # OPS-26 : worktree isolé par ticket, FAIL-CLOSED. Deux dispatchs en
         # parallèle -> deux worktrees (noms = codes humains, cf. plus bas).
         # Un échec de
@@ -1160,16 +1309,10 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
             card = render_card(machine, directory,
                                "project introuvable sur le serveur opencode",
                                "- (fail-closed OPS-26)",
-                               public_link(cfg, machine, ""), ticket_key)
+                               public_link(cfg, machine, ""), ticket_key,
+                               code=resolved_code)
             _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
             return Result(502, "no-project-id")
-        # Code humain D'ABORD : le worktree est nommé d'après lui (jamais un
-        # fragment d'uuid projet — contrat OPS-12 ; ticket_code retombe sur
-        # ticket_key, univoque, si l'identifier et la séquence sont inconnus).
-        resolved_code = ticket_code(
-            plane, project_uuid, event.project_identifier,
-            event.sequence_id, ticket_key,
-        )
         # Convergence replay : un worktree du même ticket déjà créé dans la
         # fenêtre ledger en mémoire est supprimé best-effort AVANT le POST —
         # sinon le serveur suffixe -2 (mesuré) et laisse l'ancien orphelin.
@@ -1190,7 +1333,8 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
             card = render_card(machine, directory,
                                "création worktree impossible",
                                f"- (fail-closed OPS-26, HTTP {wt_status})",
-                               public_link(cfg, machine, ""), ticket_key)
+                               public_link(cfg, machine, ""), ticket_key,
+                               code=resolved_code)
             _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
             return Result(502, "no-worktree")
         # Persistance IMMÉDIATE du directory (avant create_session) : un échec
@@ -1229,6 +1373,17 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
         # pour que le self-heal de la branche updated rattrape au prochain event.
         prompted = _deliver_prompt(oc, session_id, ticket_key, prompt_id,
                                    prompt_text)
+        # OPS-39 DoD #5 : écriture du claim AU MOMENT DU DISPATCH —
+        # best-effort (warning si échec, jamais bloquant), seulement si
+        # AUCUN claim n'était lisible (« none ») ; « unknown » -> on ne
+        # réécrit pas (anti-doublon). Contenu sans secret : id de session
+        # dérivé uniquement.
+        if claim_state == "none":
+            claim_html = _claim_body(session_id)
+            cst, _ = plane.create_comment(project_uuid, wi_uuid, claim_html)
+            if cst not in (200, 201):
+                LOG.warning("claim non écrit (HTTP %s) — best-effort, "
+                            "dispatch poursuivi", cst)
         if prompted:
             # Veille fin-de-session (retour sur le ticket) : uniquement si le
             # dispatch a été accepté par opencode.
@@ -1310,7 +1465,7 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
     state = state_from(sess_now, has_perm)
     card = render_card(machine, directory, state, cost_line(sess_now),
                        public_link(cfg, machine, session_id), ticket_key,
-                       worktree_dir=worktree_dir)
+                       worktree_dir=worktree_dir, code=resolved_code)
 
     comment_uuid = _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
 
@@ -1329,6 +1484,7 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
             "title": ledger_title,
             "prompted": prompted,
             "worktree_dir": worktree_dir or meta.get("worktree_dir"),
+            "code": resolved_code or meta.get("code"),
         },
         now,
     )
@@ -1399,7 +1555,11 @@ def _dispatch_prompt(ticket_key, directory, route, event, code=None) -> str:
     Le ticket est nommé par son CODE HUMAIN (`code`, ex. OPS-21) — jamais le
     nom du receveur (`[dispatch OPS-12]` en dur a induit l'agent headless en
     erreur le 2026-12-17) ni un fragment d'uuid projet tronqué. Sans `code`
-    résolu, fallback ticket_key (univoque)."""
+    résolu, fallback ticket_key (univoque).
+
+    L'instruction de branche est resume-or-create (OPS-39 DoD #8) : un
+    replay/self-heal ne meurt jamais sur une branche `agent/<code>` déjà
+    créée (elle est reprise), et jamais d'écrasement forcé."""
     code = code or ticket_key
     état = f", état « {event.state_name} »" if event.state_name else ""
     return (
@@ -1409,7 +1569,9 @@ def _dispatch_prompt(ticket_key, directory, route, event, code=None) -> str:
         f"charge et produis la preuve attendue ; le merge reste HITL (humain). "
         f"Isolation (OPS-26) : ce dépôt est un worktree git dédié à {code}, "
         f"posé en détaché sur origin/main. AVANT tout commit, crée ta branche : "
-        f"git fetch origin main && git switch -c agent/{code} origin/main. "
+        f"git fetch origin main && if git show-ref --verify --quiet "
+        f"refs/heads/agent/{code}; then git switch agent/{code}; "
+        f"else git switch -c agent/{code} origin/main; fi. "
         f"Ne committe jamais sur la branche d'un autre ticket."
     )
 

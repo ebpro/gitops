@@ -43,29 +43,27 @@ MOUNTED_FILES = ("app.py", "routes.json")
 
 ANNOTATION_KEY = "checksum/config"
 
-# Table de routage projet -> machine (OPS-12). La clef est un project_identifier
-# ("OPS") OU un project_uuid (ce que lit resolve_route dans app.py), JAMAIS un nom
-# de repo. "_default": null = pas de dispatch pour les projets non listés.
+# Table de routage projet -> machine (OPS-12, durci OPS-39). La clef est
+# STRICTEMENT un project_uuid (ce que lit resolve_route dans app.py) : les
+# payloads webhook Plane réels ne portent AUCUN project_identifier (mesuré
+# 109/109) — les clefs d'identifier (« OPS », « GPU ») sont supprimées.
+# JAMAIS un nom de repo. "_default": null = pas de dispatch pour les projets
+# non listés. "agent" (OPS-39 DoD #7) : agent OpenCode du dispatch, mesuré
+# identique sur les deux serveurs (« orchestration/lead »).
 # L'ordre d'insertion est gravé octet pour octet dans le ConfigMap et entre dans
 # le hash : trier les clefs changerait le hash sans changer la sémantique.
 ROUTES = {
     "b27288a2-b5d5-4f03-9577-bd62e1add584": {
         "machine": "lsis-2",
         "directory": "/mnt/hdd/home/bruno/gitops",
-    },
-    "OPS": {
-        "machine": "lsis-2",
-        "directory": "/mnt/hdd/home/bruno/gitops",
+        "agent": "orchestration/lead",
     },
     # Projet Plane de test « GPU dispatch test » (disposable, DoD #3) -> laptop
     # pc-bruno-gpu via le relais 10.2.248.31:14096 ; dossier DISTANT.
     "5ca06972-3abf-475f-93d4-b225afb70c1f": {
         "machine": "pcgpu",
         "directory": "/home/bruno/gitops",
-    },
-    "GPU": {
-        "machine": "pcgpu",
-        "directory": "/home/bruno/gitops",
+        "agent": "orchestration/lead",
     },
     "_default": None,
 }
@@ -78,8 +76,8 @@ HEADER = """\
 # `opencode serve` de cette machine. AUCUNE route publique.
 #
 # DEUX cles. routes.json = table de routage projet->machine (+ _default:null =
-# no dispatch) ; cle = project_identifier OU project_uuid (ce que lit
-# resolve_route dans app.py), JAMAIS un nom de repo. app.py = LE code : image =
+# no dispatch) ; cle = project_uuid STRICT (OPS-39 : les payloads reelles ne
+# portent pas project_identifier), JAMAIS un nom de repo. app.py = LE code : image =
 # python:3.12-slim SANS build -> le ConfigMap est le SEUL vehicule git-manage
 # pour poser /app/app.py. Regenerer apres toute modif :
 #   python3 kubernetes/opencode/receiver/gen.py
