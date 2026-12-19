@@ -20,7 +20,7 @@ extraVolumes:
     name: webapp
 image:
   repository: sonarqube
-  tag: 26.5.0.122743-community
+  tag: 26.12.0.136340-community
 jdbcOverwrite:
   enabled: true
   jdbcSecretName: sonarqube-postgresql
