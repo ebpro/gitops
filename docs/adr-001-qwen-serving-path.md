@@ -1,6 +1,6 @@
 # ADR-001 — Voie de serve qwen : SLURM + gateway LiteLLM mobile ; pod k3s différé
 
-- **Statut** : Proposed (adoption = merge de la branche `agent/OPS-2`)
+- **Statut** : Accepted (adopté le 2026-12-19 — merge PR #55, `5439ef2`)
 - **Date** : 2026-12-12
 - **Tickets** : OPS-2 (décision ici), OPS-3 (restant technique), lane modèles = miroir SLQ
 - **Note de convention** : premier ADR du repo — les suivants suivront `docs/adr-NNN-<slug>.md`.
