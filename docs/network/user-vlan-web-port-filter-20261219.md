@@ -8,7 +8,7 @@ provider `ouranos1` via `https://litellm.ebruno.fr/v1`). Symptôme initial : `cu
 
 **Filtrage L4 amont du nœud (infrastructure réseau campus), spécifique aux ports TCP 80/443,
 dans le sens VLAN utilisateurs (`10.2.251.0/24`) → VLAN serveur (`10.2.248.0/24`).** Le serveur
-`compute-lsis-2` est innocent (preuve triple-source ci-dessous) ; les ports 22 et 6443 traversent
+`compute-lsis-2` est innocent (preuve triple-source ci-dessous) ; les ports 22, 6443 et 4000 traversent
 depuis le même laptop, même route, même instant. Le dispositif filtrant exact (firewall campus ou
 ACL du routeur inter-VLAN `10.2.251.1`) n'est pas identifié — pas d'accès à sa configuration.
 Workaround déployé le jour même : tunnel SSH laptop → nœud :22 → :4000 (litellm, pod hostNetwork).
@@ -69,10 +69,11 @@ d'où l'option tunnel SSH §5.
 |---|---|---|
 | 22 (sshd hôte) | socket direct | **OUVERT** |
 | 6443 (kube-apiserver hôte) | socket direct | **OUVERT** |
+| 4000 (litellm hostNetwork) | socket direct | **OUVERT** (mesuré fin de session 2026-12-19, `nc` succeeded) |
 | 80 (svclb → Traefik) | DNAT noyau | **timeout** |
 | 443 (svclb → Traefik) | DNAT noyau | **timeout** |
 
-Pattern **par port** : même laptop, même passerelle, même instant — 22/6443 passent, 80/443 non.
+Pattern **par port** : même laptop, même passerelle, même instant — 22/6443/4000 passent, 80/443 non.
 Cela élimine : panne de routage inter-VLAN (22/6443 prouvent le sens aller-retour), filtrage
 hôte (pare-feu inactif), panne svclb/DNAT (pod lima → 401).
 
@@ -113,16 +114,20 @@ clé virtuelle via `$OURANOS_API_KEY` (gopass `litellm/laptop`). La clé ne circ
 sur la loopback du nœud ; le transport inter-VLAN est chiffré par SSH. `Restart=always` (10 s)
 + keepalive : le tunnel se relève seul après coupure réseau ou reboot du nœud.
 
-**Alternative écartée** : exposition directe `http://10.2.248.31:4000/v1` si le filtre laissait
-passer 4000 — écartée car elle **bypass le middleware `litellm-lan-only`** (API en clair,
-sans restriction de source, pour tout le VLAN utilisateurs).
+**Alternative écartée malgré sa disponibilité** : l'exposition directe `http://10.2.248.31:4000/v1`
+est **ouverte** depuis le VLAN utilisateurs (mesuré `nc -zv` succeeded, fin de session 2026-12-19) —
+mais elle **bypass le middleware `litellm-lan-only`** (API en clair, sans restriction de source,
+pour tout le VLAN utilisateurs) et crée un second point d'entrée hors du modèle « un entrypoint,
+auth uniforme ». Le tunnel la préserve : tout rentre par :22 chiffré. Bonus opérationnel : si le
+filtrage campus s'étendait un jour à :4000, la lane (tunnel) survivrait alors que la voie directe
+mourrait sans diagnostic.
 
 ## 6. Conséquences et questions ouvertes
 
 1. **Tout service `*.ebruno.fr` sur :443 est injoignable depuis le VLAN utilisateurs** — pas
    seulement litellm. Un accès laptop à grafana/plane/etc. depuis ce réseau hit le même mur.
-2. Si d'autres clients laptop ont besoin des services LAN : soit tunnel SSH par service ( patron
-   ci-dessus), soit exemption réseau côté campus (demande admin réseau), soit port alternatif
-   non filtré (à sonder ; la matrice §3.2 ne couvre que 4 ports).
+2. Si d'autres clients laptop ont besoin des services LAN : soit tunnel SSH par service (patron
+   ci-dessus — :4000 mesuré non filtré, ce qui en fait le modèle pour tout service hors :80/:443),
+   soit exemption réseau côté campus (demande admin réseau).
 3. Question ouverte à l'admin réseau : le filtrage 80/443 VLAN utilisateurs → serveur est-il
    une policy volontaire (et depuis quand) ?
