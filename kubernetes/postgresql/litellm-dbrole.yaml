@@ -1,0 +1,24 @@
+# DatabaseRole litellm on cluster litellm-db (ns llm-gateway).
+# passwordSecret <- ESO target litellm-db-credentials
+# (litellm-db-external-secret.yaml).
+#
+# Caveat (measured, operator 1.30.0, AGENTS.md): ensure:present never ALTERs an
+# EXISTING role's password. Fresh cluster + fresh role here, so the controller
+# creates the role with the secret's password — but verify with a boolean auth
+# test after deploy anyway; sanctioned fallback = ALTER ROLE via stdin psql
+# (never print the value).
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: litellm
+  namespace: llm-gateway
+spec:
+  cluster:
+    name: litellm-db
+  comment: litellm application role (virtual keys + spend tracking)
+  connectionLimit: -1
+  name: litellm
+  ensure: present
+  login: true
+  passwordSecret:
+    name: litellm-db-credentials

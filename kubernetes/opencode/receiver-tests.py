@@ -10,6 +10,7 @@ ces chaînes ne fuient JAMAIS dans une card ni dans un corps de requête Plane.
 Lancement :  python3 kubernetes/opencode/receiver-tests.py
 """
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -59,6 +60,9 @@ class FakeTransport:
         self.session_parents = {}  # sid -> parentID (entrée de liste)
         self.session_list_status = 200  # override statut (simulation panne)
         self.session_list_omits_outcome = set()  # sids SANS clé "outcome"
+        # OPS-42 review : hooks de panne pour tree_all_terminal
+        self.session_missing = set()  # sids -> 404 sur leur propre GET
+        self.session_list_drop_ids = set()  # sids OMITTED de la liste
         self.permissions = {}  # sid -> liste de permissions en attente
         self.messages = {}  # sid -> liste de messages (GET /message, enveloppé)
         self.prompt_status = None  # si posé, statut renvoyé par POST /prompt
@@ -105,6 +109,9 @@ class FakeTransport:
                     self.session_titles[sid] = body["title"]
                 return 200, json.dumps({"id": sid}).encode()
             if method == "GET":  # retrieve session
+                if sid in self.session_missing:
+                    # OPS-42 review : session GONE (404) sur son propre GET.
+                    return 404, json.dumps({"error": "not found"}).encode()
                 if sid in self.sessions:
                     sess = {"id": sid, "cost": 0.0123, "tokens": {"total": 42},
                             "outcome": self.session_outcomes.get(sid),
@@ -136,6 +143,8 @@ class FakeTransport:
                     {"error": "simulated"}).encode()
             listing = []
             for sid in sorted(self.sessions | self.session_outcomes.keys()):
+                if sid in self.session_list_drop_ids:
+                    continue  # sentinel OPS-42 : id OMITTED de la liste
                 entry = {"id": sid}
                 if sid in self.session_parents:
                     entry["parentID"] = self.session_parents[sid]
@@ -269,6 +278,22 @@ class FakeTransport:
             if method == "PATCH" and "/comments/" in url:
                 out.append(url.split("/comments/", 1)[1].strip("/"))
         return out
+
+
+class UnknownStatusTransport(FakeTransport):
+    """OPS-46 : tout GET session (sauf /permission et /message) répond 502.
+
+    Simule une panne amont (bad gateway, corps HTML illisible) : get_session
+    renvoie alors (502, non-dict) -> l'état de la session est INCONNU,
+    doctrine OPS-41 F2 : jamais destructif (seul un 404 net peut nettoyer).
+    """
+
+    def __call__(self, url, method, headers, data, timeout):
+        if ("/api/session/" in url and method == "GET"
+                and not url.endswith("/permission")
+                and not url.endswith("/message")):
+            return 502, b"<html>bad gateway</html>"
+        return super().__call__(url, method, headers, data, timeout)
 
 
 class CfgFixture(unittest.TestCase):
@@ -1158,17 +1183,23 @@ class WatcherTests(CfgFixture):
         self.assertEqual(len(ft.plane_comment_bodies()), 0)
         self.assertNotIn(sid, cfg.watcher.watched())
 
-    def test_step_expiry_removes_without_patch(self):
+    def test_step_expiry_alive_renews_without_patch(self):
+        # OPS-46 : l'expiration n'est PLUS un retrait aveugle — un dernier
+        # probe tourne ; session vivante sans outcome -> prolongation bornée.
         cfg = self.make_cfg()
         ft = FakeTransport()
         sid = "ses_old"
-        ft.sessions.add(sid)
-        ft.session_outcomes[sid] = "succeeded"  # même terminale : expirée d'abord
+        ft.sessions.add(sid)  # vivante, outcome None -> prolongation
         cfg.watcher.register(self._ctx(cfg, ft, sid, registered_at=0))
-        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
-        self.assertEqual(ft.comment_patch_htmls(), [])
-        self.assertEqual(ft.calls, [])  # aucun GET/PATCH pour une veille expirée
-        self.assertNotIn(sid, cfg.watcher.watched())
+        now = app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=now)
+        self.assertIn(sid, cfg.watcher.watched())  # toujours veillée
+        inner = cfg.watcher._ctx_by_session[sid]
+        self.assertEqual(inner["extensions"], 1)  # 1re prolongation accordée
+        self.assertEqual(inner["registered_at"], now)  # horloge réinitialisée
+        self.assertEqual(ft.comment_patch_htmls(), [])  # aucune carte PATCHée
+        self.assertEqual(ft.worktree_deletes, [])  # aucun cleanup
+        self.assertTrue(ft.opencode_called())  # le probe final a bien tourné
 
     def test_register_idempotent_and_max(self):
         cfg = self.make_cfg()
@@ -1229,6 +1260,178 @@ class WatcherTests(CfgFixture):
         self.assertIn("outcome succeeded", htmls[0])
         self.assertEqual(htmls[0].count("<li>"), 6)  # card toujours <= 6 lignes
         self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_step_expiry_404_cleans_then_removes(self):
+        # OPS-46 : expiration + session disparue (404) -> le dernier probe
+        # classifie, le nettoyage worktree s'exécute PUIS la sortie de veille.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_gone"
+        # pas de ft.sessions.add(sid) -> le GET session renvoie 404
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertIn("/tmp/wt-46", ft.worktree_deletes)
+        self.assertEqual(ft.comment_patch_htmls(), [])  # OPS-46 : aucun PATCH
+
+    def test_step_expiry_terminal_outcome_wins(self):
+        # OPS-46 : session expirée ET terminale au même tick -> le chemin
+        # terminal gagne (carte « terminé » + cleanup), pas la prolongation.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_done"
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"
+        self._seed_ledger(cfg, sid)
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertIn("/tmp/wt-46", ft.worktree_deletes)
+        patches = ft.comment_patch_htmls()
+        self.assertEqual(len(patches), 1)
+        self.assertIn("terminé", patches[0])
+
+    def test_step_expiry_bounded_then_abandon_keeps_worktree(self):
+        # OPS-46 : deux prolongations bornées (WATCH_MAX_EXTENSIONS), puis
+        # abandon à la 3e expiration — le worktree est CONSERVÉ (trappe
+        # d'échappement documentée), aucun PATCH, aucun cleanup.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_zombie"
+        ft.sessions.add(sid)  # vivante, outcome None -> prolongations
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        t1 = app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t1)  # 1re expiration -> prolongation 1
+        self.assertEqual(cfg.watcher._ctx_by_session[sid]["extensions"], 1)
+        t2 = t1 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t2)  # 2e expiration -> prolongation 2
+        self.assertEqual(cfg.watcher._ctx_by_session[sid]["extensions"], 2)
+        self.assertIn(sid, cfg.watcher.watched())
+        t3 = t2 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t3)  # 3e expiration -> cap atteint, abandon
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.comment_patch_htmls(), [])  # aucune carte PATCHée
+        self.assertEqual(ft.worktree_deletes, [])  # worktree CONSERVÉ
+
+    def test_step_abandon_survives_message_probe_failure(self):
+        # OPS-46 : au cap, la sonde has_messages best-effort peut échouer
+        # (500) — l'abandon a lieu quand même, aucune exception ne s'échappe.
+        cfg = self.make_cfg()
+
+        class FlakyMessagesTransport(FakeTransport):
+            def __call__(self, url, method, headers, data, timeout):
+                if method == "GET" and url.endswith("/message"):
+                    return 500, b"{}"
+                return super().__call__(url, method, headers, data, timeout)
+
+        ft = FlakyMessagesTransport()
+        sid = "ses_flaky"
+        ft.sessions.add(sid)
+        cfg.watcher.register(self._ctx(cfg, ft, sid, registered_at=0))
+        t1 = app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t1)
+        t2 = t1 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t2)
+        t3 = t2 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t3)  # ne doit pas lever
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.comment_patch_htmls(), [])
+        self.assertEqual(ft.worktree_deletes, [])
+
+    def test_step_expiry_unknown_status_renews_without_cleanup(self):
+        # OPS-46 (P1-2) : état INCONNU à l'expiry (502, corps illisible) ->
+        # prolongation, JAMAIS nettoyage destructif : doctrine OPS-41 F2,
+        # seul un 404 net classe « session disparue ».
+        cfg = self.make_cfg()
+        ft = UnknownStatusTransport()
+        sid = "ses_flaky"
+        ft.sessions.add(sid)
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertIn(sid, cfg.watcher.watched())
+        self.assertEqual(cfg.watcher._ctx_by_session[sid]["extensions"], 1)
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_htmls(), [])  # pas de PATCH à l'expiry
+
+    def test_step_expiry_unknown_status_abandons_at_cap(self):
+        # OPS-46 (P1-2) : la panne inconnue persistante ne peut pas
+        # éterniser la veille — l'abandon borné s'applique toujours,
+        # sans nettoyage destructif ni PATCH.
+        cfg = self.make_cfg()
+        ft = UnknownStatusTransport()
+        sid = "ses_flaky"
+        ft.sessions.add(sid)
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        t1 = app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t1)
+        t2 = t1 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t2)
+        t3 = t2 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t3)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_htmls(), [])
+
+    def test_step_expiry_pending_children_renews(self):
+        # OPS-46 (P1-1) : outcome terminal + descendance encore active à
+        # l'expiry -> prolongation bornée (fin de la surveillance éternelle).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_pending"
+        child = "ses_child_pending"
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"
+        # descendance non terminale : enfant listé SANS outcome ->
+        # tree_all_terminal renvoie False sans sonde enfant supplémentaire.
+        ft.sessions.add(child)
+        ft.session_parents[child] = sid
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertIn(sid, cfg.watcher.watched())
+        inner = cfg.watcher._ctx_by_session[sid]
+        self.assertEqual(inner["extensions"], 1)
+        self.assertEqual(inner["registered_at"], app.WATCH_MAX_SECONDS + 1)
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_htmls(), [])
+
+    def test_step_expiry_pending_children_abandons_at_cap(self):
+        # OPS-46 (P1-1) : descendance toujours pendule avec le cap
+        # d'extensions atteint -> abandon borné, SANS nettoyage.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_pending"
+        child = "ses_child_pending"
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"
+        ft.sessions.add(child)
+        ft.session_parents[child] = sid
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        ctx["extensions"] = app.WATCH_MAX_EXTENSIONS  # dernière extension
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_htmls(), [])
 
 
 class WorktreeIsolationTests(CfgFixture):
@@ -1893,6 +2096,52 @@ class TreeTerminalTests(CfgFixture):
         self.assertIn(wt, ft.worktree_deletes)
         self.assertNotIn(sid, cfg.watcher.watched())
 
+    # (h) enfant 404 -> DISPARU (pas inconnu) : son sous-arbre listé est      #
+    # quand même marché ; le reap n'arrive que si tout est terminal ---------- #
+    def test_child_404_gone_reap_proceeds(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        # Sans clé "outcome" dans la liste -> GET /api/session/ses_child
+        # fait autorité, et session_missing le renvoie 404 : enfant élagagé,
+        # absence connue -> terminal, MAIS sa descendance listée est marchée.
+        ft.session_list_omits_outcome.add("ses_child")
+        ft.session_missing.add("ses_child")
+        # Petit-enfant listé SOUS l'enfant 404, ACTIF : clé "outcome" PRÉSENTE
+        # (valeur None -> autoritaire, aucun GET pour lui). TUE le mutant qui
+        # supprimerait queue.extend dans la branche 404 : sans ce parcours,
+        # ses_grand serait invisible et le reap prématuré passerait.
+        ft.sessions.add("ses_grand")
+        ft.session_parents["ses_grand"] = "ses_child"
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # petit-enfant actif -> bloqué
+        self.assertEqual(ft.comment_patch_targets(), [])  # pas de carte finale
+        self.assertIn(sid, cfg.watcher.watched())
+        # Puis le petit-enfant devient terminal. Mécanisme : la liste factice
+        # est reconstruite À CHAQUE appel depuis session_outcomes (pas de
+        # cache) et ses_grand n'est PAS dans session_list_omits_outcome ->
+        # sa clé "outcome" suit le dict en place, pas de GET nécessaire.
+        ft.session_outcomes["ses_grand"] = "completed"
+        cfg.watcher.step(now=1_000_030)
+        self.assertIn(wt, ft.worktree_deletes)  # cleanup émis
+        self.assertNotIn(sid, cfg.watcher.watched())  # retiré du registre
+        htmls = ft.comment_patch_htmls()  # carte finale écrite
+        self.assertEqual(len(htmls), 1)
+
+    # (i) racine absente de la liste -> sentinel fail-safe : bloqué ---------- #
+    def test_root_absent_from_list_blocks(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        # Le parent reste joignable (GET -> 200 + outcome succeeded) mais
+        # est OMITTED de la liste : forme scopée/paginée/mal formée ->
+        # découverte de la descendance non fiable -> on veille encore.
+        ft.session_list_drop_ids.add(sid)
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # pas de cleanup
+        self.assertEqual(ft.comment_patch_targets(), [])  # pas de carte finale
+        self.assertIn(sid, cfg.watcher.watched())
+
     # (bonus) list_sessions : les DEUX formes + None = INCONNU --------------- #
     def test_list_sessions_shapes_and_unknown(self):
         cfg = self.make_cfg()
@@ -1978,6 +2227,14 @@ class Ops41RegressionTests(CfgFixture):
         #   -> le serveur simulé suffixe -2 -> l'assertion « un seul worktree
         #   » ÉCHOUE : le mutant est tué, plus absorbé par la race.
         cfg = self.make_cfg()
+        # OPS-39 x OPS-47 (merge) : le verrou par ticket cfg.ticket_lock
+        # serialise la course de T1 AVANT _dispatch_lock — sans ce
+        # contournement le mutant survivrait au test (la race est absorbée
+        # par le verrou externe). Contournement LOCAL à ce test : le contrat
+        # visé par le harnais est le verrou INTERNE ; les assertions gardent
+        # leur sens (sérialisation prouvée par l'ordre GET/POST, pas par le
+        # verrou externe).
+        cfg.ticket_lock = lambda key: contextlib.nullcontext()
         ft = FakeTransport()
         attempted = threading.Event()  # A a atteint son 1er POST worktree
         b_got = threading.Event()      # B a fait son GET /api/session/{id}
@@ -2149,5 +2406,124 @@ class Ops41RegressionTests(CfgFixture):
         self.assertNotIn(sid, cfg.watcher.watched())
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+# --------------------------------------------------------------------------- #
+# M. OPS-45 : escalade observabilité — série d'états inconnus consécutifs        #
+# --------------------------------------------------------------------------- #
+class Ops45StreakEscalationTests(CfgFixture):
+    """T1-T3 : OPS-45. Une série d'états inconnus CONSÉCUTIFS par session
+    (tous modes confondus) escalade au 5e évènement : LOG.error + note d'ack
+    distincte `session-state-unknown-persistent`, déclenchée sur CHAQUE
+    évènement >= N. Le fail-closed OPS-41 reste absolu (A4) : ack 202, aucun
+    DELETE/recréation de worktree ni de session. Déterministes : epochs
+    fictifs (+60 s), FakeTransport, aucun sleep."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
+
+    @staticmethod
+    def _wrapper(ft, mode):
+        """GET /api/session piloté : mode INCONNU (500, exception transport,
+        200 non-dict) ou `pass` = délégation au FakeTransport (404 par
+        défaut pour un sid inconnu)."""
+        def wrapped(url, method, headers, data, timeout):
+            if method == "GET" and "/api/session/" in url \
+                    and not url.endswith("/permission") \
+                    and not url.endswith("/message"):
+                if mode == "http-500":
+                    return 500, json.dumps({"error": "boom"}).encode()
+                if mode == "transport-error":
+                    raise OSError("connection refused (fake)")
+                if mode == "http-200-non-dict":
+                    return 200, json.dumps("not-a-dict").encode()
+            return ft(url, method, headers, data, timeout)
+        return wrapped
+
+    # -- T1 (A1+A4) : 5 inconnus consécutifs -> escalade, zéro destructif ------ #
+    def test_t1_five_consecutive_unknowns_escalate(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+        wrapper = self._wrapper(ft, "http-500")
+        with self.assertLogs("opencode-receiver", level="WARNING") as cm:
+            for i in range(6):
+                res = app.handle_event(cfg, self._payload(),
+                                       transport=wrapper,
+                                       now=1_000_000 + 60 * i)
+                expected = ("session-state-unknown" if i < 4
+                            else "session-state-unknown-persistent")
+                self.assertEqual((res.status, res.note), (202, expected),
+                                 f"événement {i + 1}")
+        # A4 : l'escalade n'a déclenché AUCUNE opération destructive.
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        # Journalisation : 4 WARNING (série 1..4) puis ERROR sur CHAQUE
+        # évènement >= 5 (pas une seule fois — le 6e re-déclenche).
+        inconnu = [line for line in cm.output if "état inconnu" in line]
+        self.assertEqual(len(inconnu), 6)
+        self.assertTrue(all(line.startswith("WARNING:")
+                            for line in inconnu[:4]), inconnu[:4])
+        self.assertTrue(all(line.startswith("ERROR:")
+                            for line in inconnu[4:]), inconnu[4:])
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 6)
+
+    # -- T2 (A2) : modes d'inconnu MIXTÉS -> une seule série partagée ---------- #
+    def test_t2_mixed_unknown_modes_share_one_streak(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+        modes = ["http-500", "transport-error", "http-200-non-dict",
+                 "http-500", "transport-error"]
+        notes = []
+        for i, mode in enumerate(modes):
+            res = app.handle_event(cfg, self._payload(),
+                                   transport=self._wrapper(ft, mode),
+                                   now=1_000_000 + 60 * i)
+            self.assertEqual(res.status, 202, f"mode {mode}")
+            notes.append(res.note)
+        self.assertEqual(notes[:4], ["session-state-unknown"] * 4)
+        self.assertEqual(notes[4], "session-state-unknown-persistent")
+        # UNE SEULE série, quel que soit le mode d'inconnu.
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_240).get("unknown_streak"), 5)
+        self.assertEqual(ft.worktree_deletes, [])
+
+    # -- T3 (A3) : état CONNU -> la série repart à zéro ------------------------ #
+    def test_t3_known_state_resets_streak(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+        # 4 inconnus -> série 4.
+        for i in range(4):
+            res = app.handle_event(cfg, self._payload(),
+                                   transport=self._wrapper(ft, "http-500"),
+                                   now=1_000_000 + 60 * i)
+            self.assertEqual((res.status, res.note),
+                             (202, "session-state-unknown"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_180).get("unknown_streak"), 4)
+        # État CONNU (404 -> fresh) mais cap 3/h déjà atteint -> retour
+        # ANTICIPÉ 429 : la remise à zéro de la série doit avoir été persistée
+        # AVANT le retour (c'est le chemin que le mutant « reset neuté » casse).
+        meta = dict(cfg.ledger.get(sid, 1_000_240))
+        meta["dispatches"] = [1_000_230, 1_000_235, 1_000_240]
+        cfg.ledger.put(sid, meta, 1_000_240)
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_240)
+        self.assertEqual((res.status, res.note), (429, "dispatch-cap"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_240).get("unknown_streak"), 0)
+        # Prochain inconnu : la série repart de 1, PAS de 5 (pas d'escalade).
+        res = app.handle_event(cfg, self._payload(),
+                               transport=self._wrapper(ft, "http-500"),
+                               now=1_000_300)
+        self.assertEqual((res.status, res.note),
+                         (202, "session-state-unknown"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 1)
+
+

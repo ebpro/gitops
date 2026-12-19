@@ -79,6 +79,7 @@ operations and are intentionally not managed by ArgoCD:
 | `deployment.yaml` | The `opencode web` server (Recreate strategy, RWO PVC) |
 | `service.yaml` | ClusterIP :4096 |
 | `ingress.yaml` | Traefik IngressRoute + oauth2-proxy ForwardAuth (SSO) |
+| `ingress-hosts.yaml` | Routes par hôte (lsis-1/lsis-2/pcgpu) — `opencode serve` par machine, routage Traefik par `Host()`, même fwd-auth SSO ; pair par hôte via `opencode pair --url https://<hote>.ebruno.fr` |
 
 ## Runbook migration V2 (2026-12)
 
@@ -134,6 +135,36 @@ repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
 - **S7 — Phase 2 (hors commit).** Worker arm64 `lima-k3s-agent` +
   NetworkPolicies egress.
 - **S8 — Soak 30 j** puis décommissionnement des services hôtes.
+
+### Statut d'avancement (2026-12-19)
+
+- **S1–S6 : TERMINÉS** (tout mesuré 2026-12-19). Pod `opencode-74798c586f-*`
+  Running depuis le 2026-12-14T21:08Z, 0 restart, image pinnée `46c451c`.
+  PVC `/data` = 8.8G ; DB adoptée : `session_v2` = 2795 + table legacy
+  `session` = 1997 (master hôte = 1494 ; écart cohérent adoption + import
+  lsis-1 + sessions créées par le receiver, non confirmé forensiquement).
+  `auth.json` + `mcp-auth.json` présents. ESO `opencode-secrets` Ready=True,
+  11 clés, **sans `qwenKey`**. SSO → 302 Keycloak. Auth serveur Basic
+  (`service.json`) → `/api/info` 200, version 2.5.1. Chaîne
+  receiver → pod (svc DNS + cred `opencode-dispatch/pod`) → 200 v2.5.1.
+  Provider `ouranos1` → litellm → SLURM : complétion réelle « PONG » en
+  0.37 s (32 tokens).
+- **S7 — phase 2 : DIFFÉRÉ structurellement.** Pas d'agent Woodpecker arm64 ;
+  builder kaniko amd64-only ; `github-mcp-server` de la config partagée est un
+  ELF x86-64. Le worker `lima-k3s-agent` n'entre en phase 2 qu'avec un image
+  multi-arch réel.
+- **S8 — REQUALIFIÉ « garder le pod chaud » (standby chaud), arbitrage humain
+  2026-12-19.** Le pod reste `replicas: 1` **sans route** : le modèle en
+  service est la flotte multi-machines de la lane receiver (OPS-12), dont
+  `routes.json` ne pointe nulle part vers `pod` (OPS → `lsis-2` serveur hôte
+  :4097 unité système, GPU → `pcgpu` relais). Le « décommissionnement des
+  services hôtes » n'a plus de sens tel que cadré : l'héberge `compute-lsis-2`
+  est devenu la machine `lsis-2` de la flotte. Une bascule de routage par
+  projet vers le pod reste possible à tout moment (edit `routes.json` +
+  push HITL) — la chaîne receiver → pod est prouvée de bout en bout.
+- **Annexes HITL ouvertes** : purge `qwenKey` de la feuille Vault
+  `secret/opencode` (côté K8s déjà prouvé propre) ; clé virtuelle litellm
+  scopée pour le laptop (jamais la master key).
 
 > **Note config V1/V2 :** la config V1 de `opencode-config` est lue telle
 > quelle par V2 (normalisation mémoire) ; une conversion native optionnelle
@@ -247,7 +278,8 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 66 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 102 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
 
@@ -466,7 +498,12 @@ Désormais chaque dispatch **fresh** crée un worktree git dédié :
 5. **Replay** : la fraîcheur ne se déclenche que sur un **404 EXPLICITE** du
    `GET /api/session/<id>` (OPS-41 F2) — tout autre état serveur (5xx, timeout,
    corps illisible) → ack `202 session-state-unknown`, l'ANCIEN worktree n'est
-   jamais supprimé, nouvel essai au prochain évènement. Sur 404 explicite,
+   jamais supprimé, nouvel essai au prochain évènement. OPS-45 : au-delà de
+   **5 évènements inconnus CONSÉCUTIFS** pour la même session (tous modes
+   confondus), l'ack devient `202 session-state-unknown-persistent` avec un
+   `LOG.error` — le fail-closed est inchangé (toujours ack 202, jamais de
+   DELETE/recréation), seule l'observabilité escalade ; la série repart à zéro
+   dès que l'état est connu de nouveau. Sur 404 explicite,
    l'ancien worktree (lu du ledger) est supprimé best-effort AVANT le POST de
    création — sinon le `-2` du serveur laisse l'ancien orphelin. Deux webhooks
    concurrents du même ticket sont sérialisés par un verrou de dispatch par
@@ -481,7 +518,11 @@ Désormais chaque dispatch **fresh** crée un worktree git dédié :
    rattachement au renvoi du prompt (self-heal) ne reste qu'un filet pour les
    sessions antérieures. Le `DELETE` vise le dossier **renvoyé par le serveur**
    (`location.directory` du GET session) quand il diffère du ctx enregistré :
-   ctx muté + ledger resynchronisé best-effort (F4).
+   ctx muté + ledger resynchronisé best-effort (F4). OPS-46 referme la fuite
+   bornée de worktrees à l'expiry : une veille expirée finit désormais en
+   cleanup (session morte prouvée) ou en abandon documenté avec worktree
+   **CONSERVÉ** (cap atteint, ~18 h) — le nettoyage manuel de la branche reste
+   le job de l'opérateur (le `DELETE` ci-dessus ne supprime jamais la branche git).
 
 **Cleanup manuel de la branche** (loggé par le receveur après chaque cleanup,
 à exécuter depuis le clone partagé de la route) :
@@ -528,15 +569,39 @@ trou (`app.py` L82-203).
 - Un seul thread daemon (`session-watcher`), démarré par `serve()` **seul** (les
   tests unitaires ne lancent aucun thread : ils pilotent `watcher.step(now=…)` en
   synchrone).
-- Poll `GET /api/session/<id>` toutes les **15 s** (`WATCH_INTERVAL`), veille
-  expirée au-delà de **6 h** (`WATCH_MAX_SECONDS=21600`), au plus **64 sessions**
-  veillées (`WATCH_MAX`) ; au-delà le registre refuse (log « watcher plein ») et
-  la session n'est pas veillée.
+- Poll `GET /api/session/<id>` toutes les **15 s** (`WATCH_INTERVAL`), au plus
+  **64 sessions** veillées (`WATCH_MAX`) ; au-delà le registre refuse (log
+  « watcher plein ») et la session n'est pas veillée.
+- **Expiration au-delà de 6 h** (`WATCH_MAX_SECONDS=21600`, OPS-46) — plus de
+  retrait aveugle : une **sonde finale** (`GET /api/session/<id>`) classe la
+  session.
+  - **Morte** (HTTP 404 net) = preuve de mort → worktree nettoyé
+    (`cleanup_worktree`) puis veille arrêtée (log « session <ses> morte
+    (HTTP 404) à l'expiry -> worktree nettoyé, veille arrêtée ») — SEUL cas
+    destructif de l'expiry (OPS-46 P1-2).
+  - **Illisible** (HTTP non-404 : 502/503, corps non-dict, HTML, JSON invalide)
+    = état INCONNU, JAMAIS destructif (doctrine OPS-41 F2) → même prolongation
+    bornée que ci-dessous, worktree CONSERVÉ.
+  - **Session vivante sans outcome**, **état inconnu** ou **descendance non
+    terminale** (outcome terminal mais enfants encore actifs) → **prolongation
+    bornée** (`WATCH_MAX_EXTENSIONS=2`, plafond absolu ~18 h) : `registered_at`
+    re-tamponné et la veille continue (log « veille <ses> prolongée (n/2) —
+    <raison> » ; raisons : « session toujours vivante sans outcome »,
+    « état inconnu (HTTP …) à l'expiry », « outcome terminal, descendance non
+    terminale »).
+  - **Cap atteint** → **abandon documenté** (escape hatch) : `LOG.error`, veille
+    retirée mais worktree **CONSERVÉ** — la session peut être vivante et l'utiliser
+    encore, le cleanup à l'aveugle est interdit — et carte **non touchée** (log
+    « veille <ses> abandonnée après 2 prolongations (cap 2) — … worktree
+    CONSERVÉ (escape hatch documenté README) »).
 - À l'apparition de `outcome` (`succeeded` / `failed` / `interrupted`) → la
   **même** carte est reconstruite et PATCHée (`_ensure_card`) : état
   `terminé` / `échec` / `interrompu`, coût, tokens, outcome ; log
   `session <id> terminée (outcome=…) -> carte mise à jour`, puis la session sort
-  du registre. Session 404 → veille arrêtée sans PATCH.
+  du registre. Session 404 **en cours de veille** (non expirée) → veille arrêtée
+  sans PATCH (inchangé) ; le 404 **à l'expiry** (OPS-46) = preuve de mort →
+  cleanup du worktree puis veille arrêtée (log « session morte (HTTP 404) à
+  l'expiry »).
 - **Enregistrement seulement si le prompt a été accepté** (dispatch fresh ou
   self-heal accepté ; `PROMPT_OK_STATUS = (200, 201, 202, 204)`).
 - Ordre de grandeur : 64 sessions × un poll / 15 s ≈ 4 requêtes/s au pire (calcul
@@ -560,7 +625,7 @@ trou (`app.py` L82-203).
 ### Tests et génération
 
 ```bash
-# 76 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+# 102 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
 python3 kubernetes/opencode/receiver-tests.py
 
 # APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :
@@ -578,6 +643,33 @@ python3 kubernetes/opencode/receiver/gen.py --check   # garde : exit 1 sur deriv
   déclenche ce rollout, git-push-only.
 - Brancher `gen.py --check` dans la CI est une décision du lead (hors périmètre
   du ticket).
+
+### Harnais mutant-kill T1 (OPS-47)
+
+Preuve de **non-vacuité** du test de régression OPS-41 T1 (course « même
+ticket deux fois → un seul worktree ») : le verrou F1 `_dispatch_lock`
+(`receiver/app.py`) doit être **tué** par la mutation, sinon la protection
+régression est perdue.
+
+```bash
+# orchestre les deux phases, chacune dans son propre process :
+python3 kubernetes/opencode/receiver-mutant-kill.py            # -> HARNESS-OK / HARNESS-FAILED
+# verrou réel : T1 doit PASSER -> CONTROL-OK
+python3 kubernetes/opencode/receiver-mutant-kill.py control
+# `_dispatch_lock` neutralisé en nullcontext EN MÉMOIRE : T1 doit ÉCHOUER -> MUTANT-DETECTED
+python3 kubernetes/opencode/receiver-mutant-kill.py mutant
+```
+
+- La mutation est **en mémoire uniquement** (monkeypatch de
+  `rt.app._dispatch_lock` après chargement du module de tests) : aucun fichier
+  source n'est modifié sur disque, aucun réseau, stdlib seule.
+- Exit non-zéro si le mutant **survit** (protection F1 perdue) OU si la phase
+  contrôle échoue (vraie régression F1 dans l'arbre).
+- Le job CI **`receiver-tests`** (`.github/workflows/ci-gate.yaml`) exécute la
+  suite complète PUIS ce harnais à chaque push/PR : perte de la non-vacuité de
+  T1 ⇒ **CI rouge**.
+- One-liner pré-submit :
+  `python3 kubernetes/opencode/receiver-tests.py && python3 kubernetes/opencode/receiver-mutant-kill.py`.
 
 ### Exploitation et diagnostic
 
@@ -607,8 +699,13 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `machine lsis-2 non configurée (placeholder/absent) -> échec fort` | credential non miroiré |
 | `planeApiToken absent -> impossible d'écrire la card` | montage sans jeton Plane (503) |
 | `watcher plein (64) -> session <ses> non veillée` | registre saturé |
-| `veille <ses> expirée (> 21600s) -> retirée` | plafond 6 h |
+| `veille <ses> expirée (> 21600s) -> retirée` | config du watcher absente au tick d'expiry (cfg-None — OPS-46 restreint le scope ; sinon l'expiry est désormais classée par sonde finale) |
+| `session <ses> morte (HTTP 404) à l'expiry -> worktree nettoyé, veille arrêtée` | expiry + session 404 = preuve de mort → cleanup (OPS-46) |
+| `veille <ses> prolongée (n/2) — <raison>` | renewal bornée, cap WATCH_MAX_EXTENSIONS=2 ; raisons : session vivante sans outcome / état inconnu HTTP non-404 / descendance non terminale (OPS-46) |
+| `veille <ses> abandonnée après 2 prolongations (cap 2) — <raison> (has_messages=…), worktree <dir> CONSERVÉ (escape hatch documenté README)` | cap atteint → escape hatch, **PAS de cleanup**, carte intacte ; preuve best-effort `has_messages` loggée (OPS-46) |
 | `session <ses> introuvable/illisible (HTTP 404) -> veille arrêtée` | session supprimée côté serveur |
+| `get_session <ses> -> <raison> : état inconnu, série n/5 -> ack` | ack `202 session-state-unknown` (OPS-45 : compteur de série consécutif par session, tous modes confondus) |
+| `get_session <ses> -> <raison> : état inconnu N fois de suite (>= 5) -> ack persistant` | ≥ 5 inconnus consécutifs (OPS-45) → ack `202 session-state-unknown-persistent`, re-déclenché à CHAQUE évènement au-delà de N ; la série se remet à 0 dès l'état connu |
 
 **401 en boucle** = `planeWebhookSecret` désaligné entre ses trois états : le
 webhook Plane (source de vérité), l'entrée gopass, la feuille Vault
@@ -647,8 +744,12 @@ suivant du ticket recrée alors la session avec le même id dérivé.
 5. **Panne des métadonnées Plane** (lookup projet / work-item) : le prompt et le
    titre retombent sur le `ticket_key` complet (ex. `OPS-21`) — le dispatch reste
    valide, seul le titre est moins parlant.
-6. **Plafonds du watcher** : 64 sessions veillées et 6 h de veille — au-delà,
-   aucune carte de fin n'est écrite.
+6. **Plafonds du watcher** : 64 sessions veillées et 6 h de veille — l'expiration
+   n'écrit PLUS de carte de fin aveugle (OPS-46) : sonde finale, cleanup
+   conditionnel (404 net seul), prolongation bornée (~18 h : session vivante,
+   état inconnu ou descendance active), puis abandon documenté — worktree
+   **CONSERVÉ**, carte intacte ; le worktree abandonné se nettoie à la main
+   (la branche git n'est jamais supprimée de toute façon).
 7. **`machine non configurée`** : un évènement ultérieur refait le test et
    dispatche dès que le credential miroir arrive (ESO <= 5 min) ; entre-temps la
    carte dit « machine non configurée » et aucun appel opencode n'est émis.
