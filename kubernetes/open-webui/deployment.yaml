@@ -81,6 +81,15 @@ spec:
             # path in the UI. Var verified live in v0.14.0 config.py:1725.
             - name: ENABLE_LOGIN_FORM
               value: "false"
+            # OPS-5 (real SSO-only enforcement): disables local password auth at
+            # the API layer — POST /api/v1/auths/signin and /ldap return 403
+            # ACTION_PROHIBITED (v0.14.0 auths.py:681/434; flag ENABLE_PASSWORD_AUTH
+            # config.py:1729, default 'True'). The OIDC/Keycloak callback
+            # (/oauth/oidc/callback) is NOT gated, so SSO stays functional.
+            # Complements ENABLE_LOGIN_FORM above (visual guard only).
+            # Break-glass: set back to "true" to restore local login.
+            - name: ENABLE_PASSWORD_AUTH
+              value: "false"
             - name: ENABLE_OAUTH_SIGNUP
               value: "true"
             - name: OAUTH_MERGE_ACCOUNTS_BY_EMAIL
