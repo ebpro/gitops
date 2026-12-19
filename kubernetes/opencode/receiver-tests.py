@@ -1524,17 +1524,33 @@ class TreeTerminalTests(CfgFixture):
         self.assertIn(wt, ft.worktree_deletes)
         self.assertNotIn(sid, cfg.watcher.watched())
 
-    # (h) enfant 404 -> DISPARU (pas inconnu) : le reap proceed -------------- #
+    # (h) enfant 404 -> DISPARU (pas inconnu) : son sous-arbre listé est      #
+    # quand même marché ; le reap n'arrive que si tout est terminal ---------- #
     def test_child_404_gone_reap_proceeds(self):
         cfg, ft, sid, wt = self._dispatched()
         ft.sessions.add("ses_child")
         ft.session_parents["ses_child"] = sid
         # Sans clé "outcome" dans la liste -> GET /api/session/ses_child
         # fait autorité, et session_missing le renvoie 404 : enfant élagagé,
-        # absence connue -> terminal, PAS de blocage jusqu'à l'expiry.
+        # absence connue -> terminal, MAIS sa descendance listée est marchée.
         ft.session_list_omits_outcome.add("ses_child")
         ft.session_missing.add("ses_child")
+        # Petit-enfant listé SOUS l'enfant 404, ACTIF : clé "outcome" PRÉSENTE
+        # (valeur None -> autoritaire, aucun GET pour lui). TUE le mutant qui
+        # supprimerait queue.extend dans la branche 404 : sans ce parcours,
+        # ses_grand serait invisible et le reap prématuré passerait.
+        ft.sessions.add("ses_grand")
+        ft.session_parents["ses_grand"] = "ses_child"
         cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # petit-enfant actif -> bloqué
+        self.assertEqual(ft.comment_patch_targets(), [])  # pas de carte finale
+        self.assertIn(sid, cfg.watcher.watched())
+        # Puis le petit-enfant devient terminal. Mécanisme : la liste factice
+        # est reconstruite À CHAQUE appel depuis session_outcomes (pas de
+        # cache) et ses_grand n'est PAS dans session_list_omits_outcome ->
+        # sa clé "outcome" suit le dict en place, pas de GET nécessaire.
+        ft.session_outcomes["ses_grand"] = "completed"
+        cfg.watcher.step(now=1_000_030)
         self.assertIn(wt, ft.worktree_deletes)  # cleanup émis
         self.assertNotIn(sid, cfg.watcher.watched())  # retiré du registre
         htmls = ft.comment_patch_htmls()  # carte finale écrite
