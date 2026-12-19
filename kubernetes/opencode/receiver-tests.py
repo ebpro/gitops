@@ -58,6 +58,9 @@ class FakeTransport:
         self.session_parents = {}  # sid -> parentID (entrée de liste)
         self.session_list_status = 200  # override statut (simulation panne)
         self.session_list_omits_outcome = set()  # sids SANS clé "outcome"
+        # OPS-42 review : hooks de panne pour tree_all_terminal
+        self.session_missing = set()  # sids -> 404 sur leur propre GET
+        self.session_list_drop_ids = set()  # sids OMITTED de la liste
         self.permissions = {}  # sid -> liste de permissions en attente
         self.messages = {}  # sid -> liste de messages (GET /message, enveloppé)
         self.prompt_status = None  # si posé, statut renvoyé par POST /prompt
@@ -97,6 +100,9 @@ class FakeTransport:
                     self.session_titles[sid] = body["title"]
                 return 200, json.dumps({"id": sid}).encode()
             if method == "GET":  # retrieve session
+                if sid in self.session_missing:
+                    # OPS-42 review : session GONE (404) sur son propre GET.
+                    return 404, json.dumps({"error": "not found"}).encode()
                 if sid in self.sessions:
                     sess = {"id": sid, "cost": 0.0123, "tokens": {"total": 42},
                             "outcome": self.session_outcomes.get(sid),
@@ -128,6 +134,8 @@ class FakeTransport:
                     {"error": "simulated"}).encode()
             listing = []
             for sid in sorted(self.sessions | self.session_outcomes.keys()):
+                if sid in self.session_list_drop_ids:
+                    continue  # sentinel OPS-42 : id OMITTED de la liste
                 entry = {"id": sid}
                 if sid in self.session_parents:
                     entry["parentID"] = self.session_parents[sid]
@@ -1515,6 +1523,36 @@ class TreeTerminalTests(CfgFixture):
         cfg.watcher.step(now=1_000_030)  # cycle coupé par `seen` -> reap
         self.assertIn(wt, ft.worktree_deletes)
         self.assertNotIn(sid, cfg.watcher.watched())
+
+    # (h) enfant 404 -> DISPARU (pas inconnu) : le reap proceed -------------- #
+    def test_child_404_gone_reap_proceeds(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        # Sans clé "outcome" dans la liste -> GET /api/session/ses_child
+        # fait autorité, et session_missing le renvoie 404 : enfant élagagé,
+        # absence connue -> terminal, PAS de blocage jusqu'à l'expiry.
+        ft.session_list_omits_outcome.add("ses_child")
+        ft.session_missing.add("ses_child")
+        cfg.watcher.step(now=1_000_015)
+        self.assertIn(wt, ft.worktree_deletes)  # cleanup émis
+        self.assertNotIn(sid, cfg.watcher.watched())  # retiré du registre
+        htmls = ft.comment_patch_htmls()  # carte finale écrite
+        self.assertEqual(len(htmls), 1)
+
+    # (i) racine absente de la liste -> sentinel fail-safe : bloqué ---------- #
+    def test_root_absent_from_list_blocks(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        # Le parent reste joignable (GET -> 200 + outcome succeeded) mais
+        # est OMITTED de la liste : forme scopée/paginée/mal formée ->
+        # découverte de la descendance non fiable -> on veille encore.
+        ft.session_list_drop_ids.add(sid)
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # pas de cleanup
+        self.assertEqual(ft.comment_patch_targets(), [])  # pas de carte finale
+        self.assertIn(sid, cfg.watcher.watched())
 
     # (bonus) list_sessions : les DEUX formes + None = INCONNU --------------- #
     def test_list_sessions_shapes_and_unknown(self):
