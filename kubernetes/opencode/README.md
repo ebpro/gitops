@@ -412,7 +412,11 @@ clé** : le nom du fichier est le nom de clé que lit `app.py`.
   `[dispatch] Ticket <code> — évènement Plane « <event> »[, état « <state> »].
   Dépôt de travail : <directory>. Relis le ticket sur Plane (workspace ebpro),
   prends-le en charge et produis la preuve attendue ; le merge reste HITL
-  (humain).` (le code humain est préféré au `ticket_key` ; fallback `ticket_key`.)
+  (humain). Isolation (OPS-26) : ce dépôt est un worktree git dédié à <code>,
+  posé en détaché sur origin/main. AVANT tout commit, crée ta branche :
+  git fetch origin main && git switch -c agent/<code> origin/main. Ne committe
+  jamais sur la branche d'un autre ticket.` (le code humain est préféré au
+  `ticket_key` ; fallback `ticket_key`.)
 - **Auth** sur le `opencode serve` : `Authorization: Basic base64("opencode:" +
   mot de passe)` — jamais de token dans l'URL.
 - **Cap** : 3 dispatch par ticket et par heure (`DISPATCH_CAP=3`,
@@ -436,6 +440,51 @@ dans cet ordre :
    le ledger n'a pas déjà enregistré la tentative → `PATCH /api/session/<id>`
    `{title}`.
 
+### Isolation par ticket — worktrees (OPS-26, 2026-12-19)
+
+Avant OPS-26, tous les dispatches d'une même route partageaient LE clone
+`directory` : deux tickets en parallèle commitaient sur la même branche.
+Désormais chaque dispatch **fresh** crée un worktree git dédié :
+
+1. **Résolution du projectID** : `GET /api/project` (liste nue, mesurée v2.5.1),
+   correspondance `canonical` == `directory` de la route, cache mémoire par
+   `(base_url, directory)` normalisé. **Échec → 502 `no-project-id` + carte
+   d'erreur : FAIL-CLOSED, jamais de repli silencieux sur le clone partagé.**
+2. **Création** : `POST /api/worktree {projectID, name: <code humain>, branch:
+   "origin/main"}` — la ref existante est checkoutée **détachée** (le worker
+   crée sa branche `agent/<code>` dans sa session, instruction du prompt).
+   Mesures v2.5.1 : un `name` déjà pris est **suffixé `-2`** (jamais d'erreur →
+   toujours lire le `directory` RENVOYÉ, ne jamais deviner le chemin) ; la
+   réponse est nue (`{"directory": …}`). **Échec → 502 `no-worktree` + carte,
+   idem fail-closed.**
+3. **Propagation** : la session et le prompt ciblent le worktree
+   (`location.directory`), pas le clone partagé ; la carte affiche la ligne
+   `worktree` à la place de `dossier`.
+4. **Persistance** : `worktree_dir` est écrit AU ledger **immédiatement après
+   la création** (avant `create_session`) — un échec avalé en aval ne laisse
+   jamais d'orphelin incourable dans la fenêtre ledger suivante.
+5. **Replay** : un évènement ultérieur qui repart en fresh supprime
+   best-effort l'ANCIEN worktree (lu du ledger) AVANT le POST de création —
+   sinon le `-2` du serveur laisse l'ancien orphelin.
+6. **Cleanup terminal (AC-3)** : à l'`outcome` terminal (watcher),
+   `DELETE /api/worktree {projectID, directory, force: true}` — mesuré :
+   supprime même un worktree sale, mais **ne supprime JAMAIS la branche git**.
+   Le chemin self-heal d'une session antérieure à OPS-26 (pas de `worktree_dir`
+   au ledger) skippe le cleanup ; une session OPS-26 dont le prompt avait été
+   refusé est rattachée AU worktree au renvoi du prompt (sinon orphelin).
+
+**Cleanup manuel de la branche** (loggé par le receveur après chaque cleanup,
+à exécuter depuis le clone partagé de la route) :
+
+```bash
+git -C /mnt/hdd/home/bruno/gitops branch -D agent/<CODE> \
+  && git -C /mnt/hdd/home/bruno/gitops worktree prune
+```
+
+La branche est poussée avec sa PR (CI gate sur PR) ; le merge reste HITL —
+la suppression locale n'a lieu qu'après merge, ou immédiatement si le ticket
+meurt (le log `manual git cleanup for ticket …` porte la commande prête).
+
 ### La carte Plane
 
 `render_card` (`app.py` L712-729) : un commentaire HTML de **6 lignes** dans un
@@ -444,7 +493,7 @@ dans cet ordre :
 | Ligne | Contenu |
 |---|---|
 | `machine` | machine cible (`lsis-2`, `pcgpu`, …) |
-| `dossier` | le répertoire de travail (`directory`) |
+| `worktree` / `dossier` | le worktree du ticket (dispatch fresh OPS-26), sinon le répertoire partagé de la route |
 | `état` | `en cours`, `terminé`, `échec`, `interrompu` — ou `BLOQUÉ (permission en attente)` si `GET /api/session/<id>/permission` rend des permissions en attente (prioritaire) |
 | `dépense` | `coût <n>$ · tokens <n> · outcome <n ou ->` (lus du `GET /api/session`, défaut `-` sur toute absence) |
 | `lien` | deep-link UI `https://opencode-<machine>.ebruno.fr/server/<b64url(scheme://netloc)>/session/<session_id>`, libellé « ouvrir la session » (href intact) ; sans session → racine publique |
@@ -501,7 +550,7 @@ trou (`app.py` L82-203).
 ### Tests et génération
 
 ```bash
-# 66 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+# 76 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
 python3 kubernetes/opencode/receiver-tests.py
 
 # APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :
@@ -534,7 +583,11 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `event reçu delivery=… event=…` | évènement accepté (signature valide) |
 | `401 signature invalide (delivery=…)` | secret HMAC désaligné, ou en-tête absent |
 | `no-op : event non routé (project=… type=…)` | projet absent de `routes.json` (204) |
-| `create session <ses> (machine lsis-2) -> HTTP 201` | session créée |
+| `create session <ses> (machine lsis-2, worktree <dir>) -> HTTP 201` | session créée dans le worktree isolé |
+| `projectID opencode introuvable pour <dir> … -> échec FORT (fail-closed OPS-26)` | projet absent du serveur opencode (502 `no-project-id`) |
+| `create worktree <KEY> -> HTTP <n> -> échec FORT (fail-closed OPS-26)` | création du worktree refusée (502 `no-worktree`) |
+| `worktree removed <dir> (ticket <KEY>)` | cleanup terminal du worktree (outcome) |
+| `manual git cleanup for ticket <KEY>: git -C … branch -D agent/<CODE> && … worktree prune` | commande de cleanup branche, prête à copier |
 | `prompt msg_… (session <ses>) -> HTTP 200` | prompt accepté |
 | `prompt refusé HTTP 400 (ticket OPS-…)` | prompt refusé → `prompted=false`, self-heal au prochain évènement |
 | `backfill title session <ses> -> HTTP …` | titre posé sur une session pré-existante |
