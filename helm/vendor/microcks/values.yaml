@@ -260,7 +260,7 @@ features:
     image:
       registry: quay.io
       repository: microcks/microcks-async-minion
-      tag: 1.14.0
+      tag: 1.16.0
       digest:
 
     env:
