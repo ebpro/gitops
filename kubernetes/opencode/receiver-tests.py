@@ -271,6 +271,22 @@ class FakeTransport:
         return out
 
 
+class UnknownStatusTransport(FakeTransport):
+    """OPS-46 : tout GET session (sauf /permission et /message) répond 502.
+
+    Simule une panne amont (bad gateway, corps HTML illisible) : get_session
+    renvoie alors (502, non-dict) -> l'état de la session est INCONNU,
+    doctrine OPS-41 F2 : jamais destructif (seul un 404 net peut nettoyer).
+    """
+
+    def __call__(self, url, method, headers, data, timeout):
+        if ("/api/session/" in url and method == "GET"
+                and not url.endswith("/permission")
+                and not url.endswith("/message")):
+            return 502, b"<html>bad gateway</html>"
+        return super().__call__(url, method, headers, data, timeout)
+
+
 class CfgFixture(unittest.TestCase):
     def make_cfg(self, routes_obj=None, routes_raw=None, machines=("lsis-2",),
                  placeholder=None):
@@ -1137,17 +1153,23 @@ class WatcherTests(CfgFixture):
         self.assertEqual(len(ft.plane_comment_bodies()), 0)
         self.assertNotIn(sid, cfg.watcher.watched())
 
-    def test_step_expiry_removes_without_patch(self):
+    def test_step_expiry_alive_renews_without_patch(self):
+        # OPS-46 : l'expiration n'est PLUS un retrait aveugle — un dernier
+        # probe tourne ; session vivante sans outcome -> prolongation bornée.
         cfg = self.make_cfg()
         ft = FakeTransport()
         sid = "ses_old"
-        ft.sessions.add(sid)
-        ft.session_outcomes[sid] = "succeeded"  # même terminale : expirée d'abord
+        ft.sessions.add(sid)  # vivante, outcome None -> prolongation
         cfg.watcher.register(self._ctx(cfg, ft, sid, registered_at=0))
-        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
-        self.assertEqual(ft.comment_patch_htmls(), [])
-        self.assertEqual(ft.calls, [])  # aucun GET/PATCH pour une veille expirée
-        self.assertNotIn(sid, cfg.watcher.watched())
+        now = app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=now)
+        self.assertIn(sid, cfg.watcher.watched())  # toujours veillée
+        inner = cfg.watcher._ctx_by_session[sid]
+        self.assertEqual(inner["extensions"], 1)  # 1re prolongation accordée
+        self.assertEqual(inner["registered_at"], now)  # horloge réinitialisée
+        self.assertEqual(ft.comment_patch_htmls(), [])  # aucune carte PATCHée
+        self.assertEqual(ft.worktree_deletes, [])  # aucun cleanup
+        self.assertTrue(ft.opencode_called())  # le probe final a bien tourné
 
     def test_register_idempotent_and_max(self):
         cfg = self.make_cfg()
@@ -1208,6 +1230,178 @@ class WatcherTests(CfgFixture):
         self.assertIn("outcome succeeded", htmls[0])
         self.assertEqual(htmls[0].count("<li>"), 6)  # card toujours <= 6 lignes
         self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_step_expiry_404_cleans_then_removes(self):
+        # OPS-46 : expiration + session disparue (404) -> le dernier probe
+        # classifie, le nettoyage worktree s'exécute PUIS la sortie de veille.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_gone"
+        # pas de ft.sessions.add(sid) -> le GET session renvoie 404
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertIn("/tmp/wt-46", ft.worktree_deletes)
+        self.assertEqual(ft.comment_patch_htmls(), [])  # OPS-46 : aucun PATCH
+
+    def test_step_expiry_terminal_outcome_wins(self):
+        # OPS-46 : session expirée ET terminale au même tick -> le chemin
+        # terminal gagne (carte « terminé » + cleanup), pas la prolongation.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_done"
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"
+        self._seed_ledger(cfg, sid)
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertIn("/tmp/wt-46", ft.worktree_deletes)
+        patches = ft.comment_patch_htmls()
+        self.assertEqual(len(patches), 1)
+        self.assertIn("terminé", patches[0])
+
+    def test_step_expiry_bounded_then_abandon_keeps_worktree(self):
+        # OPS-46 : deux prolongations bornées (WATCH_MAX_EXTENSIONS), puis
+        # abandon à la 3e expiration — le worktree est CONSERVÉ (trappe
+        # d'échappement documentée), aucun PATCH, aucun cleanup.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_zombie"
+        ft.sessions.add(sid)  # vivante, outcome None -> prolongations
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        t1 = app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t1)  # 1re expiration -> prolongation 1
+        self.assertEqual(cfg.watcher._ctx_by_session[sid]["extensions"], 1)
+        t2 = t1 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t2)  # 2e expiration -> prolongation 2
+        self.assertEqual(cfg.watcher._ctx_by_session[sid]["extensions"], 2)
+        self.assertIn(sid, cfg.watcher.watched())
+        t3 = t2 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t3)  # 3e expiration -> cap atteint, abandon
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.comment_patch_htmls(), [])  # aucune carte PATCHée
+        self.assertEqual(ft.worktree_deletes, [])  # worktree CONSERVÉ
+
+    def test_step_abandon_survives_message_probe_failure(self):
+        # OPS-46 : au cap, la sonde has_messages best-effort peut échouer
+        # (500) — l'abandon a lieu quand même, aucune exception ne s'échappe.
+        cfg = self.make_cfg()
+
+        class FlakyMessagesTransport(FakeTransport):
+            def __call__(self, url, method, headers, data, timeout):
+                if method == "GET" and url.endswith("/message"):
+                    return 500, b"{}"
+                return super().__call__(url, method, headers, data, timeout)
+
+        ft = FlakyMessagesTransport()
+        sid = "ses_flaky"
+        ft.sessions.add(sid)
+        cfg.watcher.register(self._ctx(cfg, ft, sid, registered_at=0))
+        t1 = app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t1)
+        t2 = t1 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t2)
+        t3 = t2 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t3)  # ne doit pas lever
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.comment_patch_htmls(), [])
+        self.assertEqual(ft.worktree_deletes, [])
+
+    def test_step_expiry_unknown_status_renews_without_cleanup(self):
+        # OPS-46 (P1-2) : état INCONNU à l'expiry (502, corps illisible) ->
+        # prolongation, JAMAIS nettoyage destructif : doctrine OPS-41 F2,
+        # seul un 404 net classe « session disparue ».
+        cfg = self.make_cfg()
+        ft = UnknownStatusTransport()
+        sid = "ses_flaky"
+        ft.sessions.add(sid)
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertIn(sid, cfg.watcher.watched())
+        self.assertEqual(cfg.watcher._ctx_by_session[sid]["extensions"], 1)
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_htmls(), [])  # pas de PATCH à l'expiry
+
+    def test_step_expiry_unknown_status_abandons_at_cap(self):
+        # OPS-46 (P1-2) : la panne inconnue persistante ne peut pas
+        # éterniser la veille — l'abandon borné s'applique toujours,
+        # sans nettoyage destructif ni PATCH.
+        cfg = self.make_cfg()
+        ft = UnknownStatusTransport()
+        sid = "ses_flaky"
+        ft.sessions.add(sid)
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        t1 = app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t1)
+        t2 = t1 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t2)
+        t3 = t2 + app.WATCH_MAX_SECONDS + 1
+        cfg.watcher.step(now=t3)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_htmls(), [])
+
+    def test_step_expiry_pending_children_renews(self):
+        # OPS-46 (P1-1) : outcome terminal + descendance encore active à
+        # l'expiry -> prolongation bornée (fin de la surveillance éternelle).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_pending"
+        child = "ses_child_pending"
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"
+        # descendance non terminale : enfant listé SANS outcome ->
+        # tree_all_terminal renvoie False sans sonde enfant supplémentaire.
+        ft.sessions.add(child)
+        ft.session_parents[child] = sid
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertIn(sid, cfg.watcher.watched())
+        inner = cfg.watcher._ctx_by_session[sid]
+        self.assertEqual(inner["extensions"], 1)
+        self.assertEqual(inner["registered_at"], app.WATCH_MAX_SECONDS + 1)
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_htmls(), [])
+
+    def test_step_expiry_pending_children_abandons_at_cap(self):
+        # OPS-46 (P1-1) : descendance toujours pendule avec le cap
+        # d'extensions atteint -> abandon borné, SANS nettoyage.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_pending"
+        child = "ses_child_pending"
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"
+        ft.sessions.add(child)
+        ft.session_parents[child] = sid
+        ctx = self._ctx(cfg, ft, sid, registered_at=0)
+        ctx["project_id"] = "pid-ops-1"
+        ctx["worktree_dir"] = "/tmp/wt-46"
+        ctx["extensions"] = app.WATCH_MAX_EXTENSIONS  # dernière extension
+        cfg.watcher.register(ctx)
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_htmls(), [])
 
 
 class WorktreeIsolationTests(CfgFixture):
