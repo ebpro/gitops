@@ -463,15 +463,25 @@ Désormais chaque dispatch **fresh** crée un worktree git dédié :
 4. **Persistance** : `worktree_dir` est écrit AU ledger **immédiatement après
    la création** (avant `create_session`) — un échec avalé en aval ne laisse
    jamais d'orphelin incourable dans la fenêtre ledger suivante.
-5. **Replay** : un évènement ultérieur qui repart en fresh supprime
-   best-effort l'ANCIEN worktree (lu du ledger) AVANT le POST de création —
-   sinon le `-2` du serveur laisse l'ancien orphelin.
+5. **Replay** : la fraîcheur ne se déclenche que sur un **404 EXPLICITE** du
+   `GET /api/session/<id>` (OPS-41 F2) — tout autre état serveur (5xx, timeout,
+   corps illisible) → ack `202 session-state-unknown`, l'ANCIEN worktree n'est
+   jamais supprimé, nouvel essai au prochain évènement. Sur 404 explicite,
+   l'ancien worktree (lu du ledger) est supprimé best-effort AVANT le POST de
+   création — sinon le `-2` du serveur laisse l'ancien orphelin. Deux webhooks
+   concurrents du même ticket sont sérialisés par un verrou de dispatch par
+   session (OPS-41 F1) : un seul worktree par ticket, jamais de `-2` fantôme.
 6. **Cleanup terminal (AC-3)** : à l'`outcome` terminal (watcher),
    `DELETE /api/worktree {projectID, directory, force: true}` — mesuré :
    supprime même un worktree sale, mais **ne supprime JAMAIS la branche git**.
    Le chemin self-heal d'une session antérieure à OPS-26 (pas de `worktree_dir`
-   au ledger) skippe le cleanup ; une session OPS-26 dont le prompt avait été
-   refusé est rattachée AU worktree au renvoi du prompt (sinon orphelin).
+   au ledger) skippe le cleanup. OPS-41 (F3) : le veilleur d'un dispatch fresh
+   est enregistré dès la création de la session, **quelle que soit l'issue du
+   prompt** — un prompt refusé (HTTP 400) ne laisse plus d'orphelin ; le
+   rattachement au renvoi du prompt (self-heal) ne reste qu'un filet pour les
+   sessions antérieures. Le `DELETE` vise le dossier **renvoyé par le serveur**
+   (`location.directory` du GET session) quand il diffère du ctx enregistré :
+   ctx muté + ledger resynchronisé best-effort (F4).
 
 **Cleanup manuel de la branche** (loggé par le receveur après chaque cleanup,
 à exécuter depuis le clone partagé de la route) :
