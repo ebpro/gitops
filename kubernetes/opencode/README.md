@@ -79,6 +79,7 @@ operations and are intentionally not managed by ArgoCD:
 | `deployment.yaml` | The `opencode web` server (Recreate strategy, RWO PVC) |
 | `service.yaml` | ClusterIP :4096 |
 | `ingress.yaml` | Traefik IngressRoute + oauth2-proxy ForwardAuth (SSO) |
+| `ingress-hosts.yaml` | Routes par hôte (lsis-1/lsis-2/pcgpu) — `opencode serve` par machine, routage Traefik par `Host()`, même fwd-auth SSO ; pair par hôte via `opencode pair --url https://<hote>.ebruno.fr` |
 
 ## Runbook migration V2 (2026-12)
 
@@ -134,6 +135,36 @@ repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
 - **S7 — Phase 2 (hors commit).** Worker arm64 `lima-k3s-agent` +
   NetworkPolicies egress.
 - **S8 — Soak 30 j** puis décommissionnement des services hôtes.
+
+### Statut d'avancement (2026-12-19)
+
+- **S1–S6 : TERMINÉS** (tout mesuré 2026-12-19). Pod `opencode-74798c586f-*`
+  Running depuis le 2026-12-14T21:08Z, 0 restart, image pinnée `46c451c`.
+  PVC `/data` = 8.8G ; DB adoptée : `session_v2` = 2795 + table legacy
+  `session` = 1997 (master hôte = 1494 ; écart cohérent adoption + import
+  lsis-1 + sessions créées par le receiver, non confirmé forensiquement).
+  `auth.json` + `mcp-auth.json` présents. ESO `opencode-secrets` Ready=True,
+  11 clés, **sans `qwenKey`**. SSO → 302 Keycloak. Auth serveur Basic
+  (`service.json`) → `/api/info` 200, version 2.5.1. Chaîne
+  receiver → pod (svc DNS + cred `opencode-dispatch/pod`) → 200 v2.5.1.
+  Provider `ouranos1` → litellm → SLURM : complétion réelle « PONG » en
+  0.37 s (32 tokens).
+- **S7 — phase 2 : DIFFÉRÉ structurellement.** Pas d'agent Woodpecker arm64 ;
+  builder kaniko amd64-only ; `github-mcp-server` de la config partagée est un
+  ELF x86-64. Le worker `lima-k3s-agent` n'entre en phase 2 qu'avec un image
+  multi-arch réel.
+- **S8 — REQUALIFIÉ « garder le pod chaud » (standby chaud), arbitrage humain
+  2026-12-19.** Le pod reste `replicas: 1` **sans route** : le modèle en
+  service est la flotte multi-machines de la lane receiver (OPS-12), dont
+  `routes.json` ne pointe nulle part vers `pod` (OPS → `lsis-2` serveur hôte
+  :4097 unité système, GPU → `pcgpu` relais). Le « décommissionnement des
+  services hôtes » n'a plus de sens tel que cadré : l'héberge `compute-lsis-2`
+  est devenu la machine `lsis-2` de la flotte. Une bascule de routage par
+  projet vers le pod reste possible à tout moment (edit `routes.json` +
+  push HITL) — la chaîne receiver → pod est prouvée de bout en bout.
+- **Annexes HITL ouvertes** : purge `qwenKey` de la feuille Vault
+  `secret/opencode` (côté K8s déjà prouvé propre) ; clé virtuelle litellm
+  scopée pour le laptop (jamais la master key).
 
 > **Note config V1/V2 :** la config V1 de `opencode-config` est lue telle
 > quelle par V2 (normalisation mémoire) ; une conversion native optionnelle
