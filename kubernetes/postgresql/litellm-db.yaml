@@ -1,0 +1,55 @@
+# CNPG cluster for litellm (LLM gateway) — annex 2 of the opencode migration
+# lane: litellm runs stateless today, so POST /key/generate returns HTTP 500
+# "Connect Proxy to database to generate keys" (measured 2026-12-19; guard at
+# litellm/proxy/management_endpoints/key_management_endpoints.py:1177 in image
+# main-v1.66.0-stable). The DB stores virtual keys + spend tracking.
+#
+# Pattern: mirrors open-webui-db.yaml (same trio Cluster + DatabaseRole + ESO,
+# same image pin, same barman->garage layout). Backup INCLUDED: the data is
+# regenerable (virtual keys can be re-minted), but the fleet convention is a
+# barman->garage backup for every CNPG cluster (11 destinations measured
+# 2026-12-19) — consistency wins, decision recorded in the commit message.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: litellm-db
+  namespace: llm-gateway
+  labels:
+    app.kubernetes.io/name: litellm-db
+    app.kubernetes.io/component: llm-gateway
+spec:
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie
+  instances: 1
+  bootstrap:
+    initdb:
+      database: litellm
+      owner: litellm
+  backup:
+    retentionPolicy: "14d"
+    barmanObjectStore:
+      destinationPath: s3://backups/litellm-db
+      endpointURL: http://garage.garage.svc:3900
+      s3Credentials:
+        accessKeyId:
+          name: litellm-db-backup-s3
+          key: AWS_ACCESS_KEY_ID
+        secretAccessKey:
+          name: litellm-db-backup-s3
+          key: AWS_SECRET_ACCESS_KEY
+        region:
+          name: litellm-db-backup-s3
+          key: AWS_REGION
+  storage:
+    size: 5Gi
+    storageClass: local-path
+  postgresql:
+    parameters:
+      max_connections: "200"
+  enableSuperuserAccess: true
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi

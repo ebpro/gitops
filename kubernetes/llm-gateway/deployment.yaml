@@ -26,15 +26,25 @@ spec:
         app.kubernetes.io/component: llm-gateway
     spec:
       hostNetwork: true
-      # Resolve lab hostnames (compute-lsis-1.lis-lab.fr) dynamically via the LAN DNS
-      # server, so no static IP hostAlias is pinned. (dnsPolicy Default wrongly gave the
-      # pod 8.8.8.8, which can't see the lab zone; 10.2.248.1 resolves both lab + public.)
+      # DNS: CoreDNS FIRST (cluster names), LAN DNS as fallback (lab zone).
+      # Why the change (measured 2026-12-19, probe pods in this ns): the old
+      # LAN-only config could NOT resolve *.svc.cluster.local (gaierror on
+      # kubernetes.default.svc.cluster.local), which would block
+      # DATABASE_URL -> litellm-db-rw.llm-gateway.svc.cluster.local. A probe
+      # with CoreDNS 10.43.0.10 first + 10.2.248.1 second resolved BOTH the
+      # cluster names AND chat.lis-lab.fr (CoreDNS forwards the lab zone
+      # upstream). dnsPolicy stays None + hostNetwork unchanged; 10.43.0.10 is
+      # reachable from hostNetwork pods on compute-lsis-2 (probe measured).
       dnsPolicy: None
       dnsConfig:
         nameservers:
-          - 10.2.248.1
+          - 10.43.0.10   # kube-dns ClusterIP (CoreDNS) — cluster.local names
+          - 10.2.248.1   # LAN DNS — lis-lab.fr zone fallback
         searches:
           - lis-lab.fr
+          - llm-gateway.svc.cluster.local
+          - svc.cluster.local
+          - cluster.local
         options:
           - name: timeout
             value: "2"
@@ -72,6 +82,19 @@ spec:
                 secretKeyRef:
                   name: litellm-secrets
                   key: LIS_LAB_API_KEY
+            # Virtual keys (/key/generate) + spend tracking need a DB: without
+            # DATABASE_URL the proxy returns HTTP 500 "Connect Proxy to
+            # database" (guard key_management_endpoints.py:1177, image
+            # main-v1.66.0-stable). litellm auto-creates the schema at startup
+            # (PrismaManager.setup_database, proxy_cli.py:738). If the CNPG
+            # cluster is not ready when this pod starts, the container
+            # crash-loops with backoff until the DB accepts connections
+            # (self-healing; Recreate strategy unchanged).
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-db-credentials
+                  key: url
           readinessProbe:
             httpGet:
               path: /health/readiness

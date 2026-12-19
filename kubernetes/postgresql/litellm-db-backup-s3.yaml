@@ -1,0 +1,36 @@
+# ESO: the shared garage key (Vault secret/garage/backup-creds, lowercase keys)
+# -> K8s Secret litellm-db-backup-s3 (ns llm-gateway) with the AWS_* keys the
+# litellm-db Cluster barmanObjectStore consumes (litellm-db.yaml).
+# Pattern: mirrors traefik-acme-backup-s3
+# (kubernetes/observability/traefik-acme-backup.yaml) — explicit data mapping,
+# no target.template, 1h refresh (static shared key, no rotation campaign on
+# this path). This is the git-managed way to give a ns its own backup creds
+# (the older open-webui-backup-s3 / ci/garage-backup-creds secrets are manual,
+# not in git — we do not replicate that debt).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: litellm-db-backup-s3
+  namespace: llm-gateway
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  refreshInterval: 1h
+  target:
+    name: litellm-db-backup-s3
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+  - secretKey: AWS_ACCESS_KEY_ID
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_access_key_id
+  - secretKey: AWS_SECRET_ACCESS_KEY
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_secret_access_key
+  - secretKey: AWS_REGION
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_region

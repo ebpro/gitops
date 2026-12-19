@@ -128,3 +128,21 @@ spec:
   cluster:
     name: open-webui-db
   schedule: "0 0 5 * * *"
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: litellm-db-backup
+  namespace: llm-gateway
+spec:
+  # Backup method explicit (CRD enum: barmanObjectStore|volumeSnapshot|plugin;
+  # default is barmanObjectStore). Backup-level retention GC in
+  # spec.backup.retentionPolicy only runs for barmanObjectStore backups.
+  method: barmanObjectStore
+  cluster:
+    name: litellm-db
+  # 02:30 UTC — free slot (existing: 00:45 plane, 01:15 backstage, 01:50
+  # apicurio CronJob, 03:00 sonarqube, 03:30 keycloak, 04:00 traefik-acme
+  # CronJob, 04:15 pact-broker, 04:30 woodpecker, 04:45 link-shortener-db,
+  # 05:00 open-webui, 05:30 link-shortener-ci). 6-field cron (CNPG format).
+  schedule: "0 30 2 * * *"
