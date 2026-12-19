@@ -175,6 +175,33 @@ class SessionWatcher:
             password = password.decode("utf-8", "replace")
         oc = OpencodeClient(cfg, transport, ctx.get("base_url", ""), password)
         status, sess = oc.get_session(sid)
+        # OPS-41 (F4) : le serveur fait autorité sur le dossier réel (le ctx
+        # enregistré au premier register peut diverger — ex. suffixe -2 imposé
+        # par create_worktree). `ctx` est LA copie du registre (cf. step()) :
+        # la muter resynchronise la veille, et cleanup_worktree supprimera le
+        # BON dossier. Le ledger suit best-effort (jamais de raise) pour que le
+        # replay/convergence supprime aussi le bon dossier.
+        if status == 200 and isinstance(sess, dict):
+            loc = sess.get("location")
+            server_dir = None
+            if isinstance(loc, dict) and isinstance(loc.get("directory"), str) \
+                    and loc["directory"]:
+                server_dir = loc["directory"]
+            else:
+                top = sess.get("directory")
+                if isinstance(top, str) and top:  # défensif, même style unwrap
+                    server_dir = top
+            if server_dir and server_dir != ctx.get("worktree_dir"):
+                ctx["worktree_dir"] = server_dir
+                try:
+                    meta = cfg.ledger.get(sid, now)
+                    if isinstance(meta, dict) and \
+                            meta.get("worktree_dir") != server_dir:
+                        cfg.ledger.put(sid, dict(meta, worktree_dir=server_dir),
+                                       now)
+                except Exception as exc:  # noqa: BLE001 - best-effort
+                    LOG.warning("ledger sync worktree %s: %s", _short(sid),
+                                type(exc).__name__)
         if status == 404 or not isinstance(sess, dict):
             LOG.info("session %s introuvable/illisible (HTTP %s) -> veille arrêtée",
                      _short(sid), status)
@@ -1066,6 +1093,26 @@ def session_title(plane, project_uuid, wi_uuid, identifier_hint, sequence_id,
 
 
 # --------------------------------------------------------------------------- #
+# Verrous de dispatch par session (OPS-41, F1)                                 #
+# --------------------------------------------------------------------------- #
+# Deux webhooks d'un MÊME ticket peuvent être traités en parallèle
+# (ThreadingHTTPServer) : sans sérialisation, les deux voient un ledger vide ->
+# double create_worktree (deux orphelins possibles). Un verrou par session
+# dérivée sérialise la fenêtre de décision. Registre NON borné mais minuscule :
+# une entrée par session de ticket (jamais par event) — pas d'éviction besoin.
+_DISPATCH_LOCKS: dict = {}
+_DISPATCH_LOCKS_GUARD = threading.Lock()
+
+
+def _dispatch_lock(session_id):
+    with _DISPATCH_LOCKS_GUARD:
+        lock = _DISPATCH_LOCKS.get(session_id)
+        if lock is None:
+            lock = _DISPATCH_LOCKS[session_id] = threading.Lock()
+        return lock
+
+
+# --------------------------------------------------------------------------- #
 # Traitement d'un event                                                        #
 # --------------------------------------------------------------------------- #
 class Result:
@@ -1133,176 +1180,199 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
     # sa réponse NE porte PAS la metadata (section B) -> on n'y lit jamais l'état
     # de fenêtre ; l'idempotence du TRAVAIL après restart vient de l'id de prompt
     # dérivé, et la dédup du COMMENTAIRE du scan Plane dans _ensure_card.
-    meta = cfg.ledger.get(session_id, now)
-    gstatus, session = oc.get_session(session_id)
-    fresh = gstatus != 200 or not isinstance(session, dict)
-    existing_comment = meta.get("plane_comment_uuid")
-    ledger_title = meta.get("title")
-    prompted = bool(meta.get("prompted"))
-    heal_dispatch = False  # self-heal du prompt initial : compte dans le cap 3/h
-    resolved_code = None  # code humain du ticket, résolu une fois et réutilisé
-    project_id = None    # OPS-26 : projectID opencode (fresh dispatch seulement)
-    worktree_dir = None  # OPS-26 : worktree isolé du ticket (fresh seulement)
+    # OPS-41 (F1) : sérialisation PAR SESSION de la fenêtre de décision — deux
+    # webhooks d'un même ticket en parallèle verraient sinon un ledger vide
+    # chacun -> deux worktrees. Le verrou est relâché à chaque return (with).
+    with _dispatch_lock(session_id):
+        meta = cfg.ledger.get(session_id, now)
+        # OPS-41 (F2) : fraîcheur sur 404 SEUL. Le serveur fait autorité : une
+        # réponse illisible (5xx, timeout, corps non-dict, exception transport) est
+        # un ÉTAT INCONNU — jamais la permission de recréer un worktree par-dessus
+        # une session potentiellement vivante (et de supprimer le prev_wt). On ack
+        # (convention 202 « no-uuid »/« unknown-machine ») ; le prochain event
+        # webhook retentera. Jamais de crash échappant à handle_event.
+        try:
+            gstatus, session = oc.get_session(session_id)
+        except Exception as exc:  # noqa: BLE001 - transport : état inconnu, on ack
+            LOG.warning("get_session %s -> exception %s : état inconnu, ack",
+                        _short(session_id), type(exc).__name__)
+            return Result(202, "session-state-unknown")
+        if gstatus == 404:
+            fresh = True  # le serveur l'a dit 404 : convergence replay autorisé
+        elif gstatus == 200 and isinstance(session, dict):
+            fresh = False  # session existante : chemin update
+        else:
+            LOG.warning("get_session %s -> HTTP %s : état inconnu, ack",
+                        _short(session_id), gstatus)
+            return Result(202, "session-state-unknown")
+        existing_comment = meta.get("plane_comment_uuid")
+        ledger_title = meta.get("title")
+        prompted = bool(meta.get("prompted"))
+        heal_dispatch = False  # self-heal du prompt initial : compte dans le cap 3/h
+        resolved_code = None  # code humain du ticket, résolu une fois et réutilisé
+        project_id = None    # OPS-26 : projectID opencode (fresh dispatch seulement)
+        worktree_dir = None  # OPS-26 : worktree isolé du ticket (fresh seulement)
 
-    if fresh:
-        if not can_dispatch(meta, now):
-            LOG.info("cap 3/h atteint pour %s -> dispatch ignoré", ticket_key)
-            return Result(429, "dispatch-cap")
-        # OPS-26 : worktree isolé par ticket, FAIL-CLOSED. Deux dispatchs en
-        # parallèle -> deux worktrees (noms = codes humains, cf. plus bas).
-        # Un échec de
-        # résolution ou de création N'ÉTABLIT JAMAIS un repli silencieux sur
-        # le clone partagé — c'est précisément le défaut que ce ticket corrige.
-        project_id = resolve_project_id(oc, cfg, base, directory)
-        if not project_id:
-            LOG.error("projectID opencode introuvable pour %s (machine %s) "
-                      "-> échec FORT (fail-closed OPS-26)", directory, machine)
-            card = render_card(machine, directory,
-                               "project introuvable sur le serveur opencode",
-                               "- (fail-closed OPS-26)",
-                               public_link(cfg, machine, ""), ticket_key)
-            _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
-            return Result(502, "no-project-id")
-        # Code humain D'ABORD : le worktree est nommé d'après lui (jamais un
-        # fragment d'uuid projet — contrat OPS-12 ; ticket_code retombe sur
-        # ticket_key, univoque, si l'identifier et la séquence sont inconnus).
-        resolved_code = ticket_code(
-            plane, project_uuid, event.project_identifier,
-            event.sequence_id, ticket_key,
-        )
-        # Convergence replay : un worktree du même ticket déjà créé dans la
-        # fenêtre ledger en mémoire est supprimé best-effort AVANT le POST —
-        # sinon le serveur suffixe -2 (mesuré) et laisse l'ancien orphelin.
-        prev_wt = meta.get("worktree_dir")
-        if prev_wt:
-            try:
-                oc.remove_worktree(project_id, prev_wt)
-            except Exception as exc:  # noqa: BLE001
-                LOG.warning("cleanup worktree précédent %s: %s", prev_wt,
-                            type(exc).__name__)
-        wt_status, wt = oc.create_worktree(
-            project_id, resolved_code or ticket_key)
-        if isinstance(wt, dict):
-            worktree_dir = wt.get("directory")
-        if wt_status not in (200, 201) or not worktree_dir:
-            LOG.error("create worktree %s -> HTTP %s -> échec FORT "
-                      "(fail-closed OPS-26)", ticket_key, wt_status)
-            card = render_card(machine, directory,
-                               "création worktree impossible",
-                               f"- (fail-closed OPS-26, HTTP {wt_status})",
-                               public_link(cfg, machine, ""), ticket_key)
-            _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
-            return Result(502, "no-worktree")
-        # Persistance IMMÉDIATE du directory (avant create_session) : un échec
-        # avalé plus bas ne laisse alors jamais d'orphelin incourable dans la
-        # fenêtre suivante (le replay le nettoiera).
-        cfg.ledger.put(session_id, dict(meta, worktree_dir=worktree_dir), now)
-        work_dir = worktree_dir  # le travail se fait DANS le worktree
-        prompt_id = prompt_identity(ticket_key, event.sequence_id)
-        prompt_text = _dispatch_prompt(ticket_key, work_dir, route, event,
-                                       code=resolved_code)
-        title = session_title(
-            plane, project_uuid, wi_uuid, event.project_identifier,
-            event.sequence_id, event.name, ticket_key, code=resolved_code,
-        )
-        # metadata = bookkeeping INFORMATIF (opaque à opencode, non relisible au
-        # GET) : elle reste utile pour un humain qui inspecterait la session, et
-        # ne porte AUCUN secret (ni mot de passe, ni token).
-        bookkeeping = {
-            "ticket_key": ticket_key,
-            "plane_project_uuid": project_uuid,
-            "plane_workitem_uuid": wi_uuid,
-            "machine": machine,
-            "directory": work_dir,
-            "worktree_dir": worktree_dir,
-            "opencode_project_id": project_id,
-            "source": "ops-12-receiver",
-        }
-        cstatus, _ = oc.create_session(
-            session_id, work_dir, route.get("agent"), route.get("model"),
-            bookkeeping, title=title,
-        )
-        LOG.info("create session %s (machine %s, worktree %s) -> HTTP %s",
-                 _short(session_id), machine, worktree_dir, cstatus)
-        ledger_title = title
-        # Statut du prompt LU : un 4xx (ex. id refusé) laisse prompted=False
-        # pour que le self-heal de la branche updated rattrape au prochain event.
-        prompted = _deliver_prompt(oc, session_id, ticket_key, prompt_id,
-                                   prompt_text)
-        if prompted:
-            # Veille fin-de-session (retour sur le ticket) : uniquement si le
-            # dispatch a été accepté par opencode.
+        if fresh:
+            if not can_dispatch(meta, now):
+                LOG.info("cap 3/h atteint pour %s -> dispatch ignoré", ticket_key)
+                return Result(429, "dispatch-cap")
+            # OPS-26 : worktree isolé par ticket, FAIL-CLOSED. Deux dispatchs en
+            # parallèle -> deux worktrees (noms = codes humains, cf. plus bas).
+            # Un échec de
+            # résolution ou de création N'ÉTABLIT JAMAIS un repli silencieux sur
+            # le clone partagé — c'est précisément le défaut que ce ticket corrige.
+            project_id = resolve_project_id(oc, cfg, base, directory)
+            if not project_id:
+                LOG.error("projectID opencode introuvable pour %s (machine %s) "
+                          "-> échec FORT (fail-closed OPS-26)", directory, machine)
+                card = render_card(machine, directory,
+                                   "project introuvable sur le serveur opencode",
+                                   "- (fail-closed OPS-26)",
+                                   public_link(cfg, machine, ""), ticket_key)
+                _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
+                return Result(502, "no-project-id")
+            # Code humain D'ABORD : le worktree est nommé d'après lui (jamais un
+            # fragment d'uuid projet — contrat OPS-12 ; ticket_code retombe sur
+            # ticket_key, univoque, si l'identifier et la séquence sont inconnus).
+            resolved_code = ticket_code(
+                plane, project_uuid, event.project_identifier,
+                event.sequence_id, ticket_key,
+            )
+            # Convergence replay : un worktree du même ticket déjà créé dans la
+            # fenêtre ledger en mémoire est supprimé best-effort AVANT le POST —
+            # sinon le serveur suffixe -2 (mesuré) et laisse l'ancien orphelin.
+            prev_wt = meta.get("worktree_dir")
+            if prev_wt:
+                try:
+                    oc.remove_worktree(project_id, prev_wt)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("cleanup worktree précédent %s: %s", prev_wt,
+                                type(exc).__name__)
+            wt_status, wt = oc.create_worktree(
+                project_id, resolved_code or ticket_key)
+            if isinstance(wt, dict):
+                worktree_dir = wt.get("directory")
+            if wt_status not in (200, 201) or not worktree_dir:
+                LOG.error("create worktree %s -> HTTP %s -> échec FORT "
+                          "(fail-closed OPS-26)", ticket_key, wt_status)
+                card = render_card(machine, directory,
+                                   "création worktree impossible",
+                                   f"- (fail-closed OPS-26, HTTP {wt_status})",
+                                   public_link(cfg, machine, ""), ticket_key)
+                _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
+                return Result(502, "no-worktree")
+            # Persistance IMMÉDIATE du directory (avant create_session) : un échec
+            # avalé plus bas ne laisse alors jamais d'orphelin incourable dans la
+            # fenêtre suivante (le replay le nettoiera).
+            cfg.ledger.put(session_id, dict(meta, worktree_dir=worktree_dir), now)
+            work_dir = worktree_dir  # le travail se fait DANS le worktree
+            prompt_id = prompt_identity(ticket_key, event.sequence_id)
+            prompt_text = _dispatch_prompt(ticket_key, work_dir, route, event,
+                                           code=resolved_code)
+            title = session_title(
+                plane, project_uuid, wi_uuid, event.project_identifier,
+                event.sequence_id, event.name, ticket_key, code=resolved_code,
+            )
+            # metadata = bookkeeping INFORMATIF (opaque à opencode, non relisible au
+            # GET) : elle reste utile pour un humain qui inspecterait la session, et
+            # ne porte AUCUN secret (ni mot de passe, ni token).
+            bookkeeping = {
+                "ticket_key": ticket_key,
+                "plane_project_uuid": project_uuid,
+                "plane_workitem_uuid": wi_uuid,
+                "machine": machine,
+                "directory": work_dir,
+                "worktree_dir": worktree_dir,
+                "opencode_project_id": project_id,
+                "source": "ops-12-receiver",
+            }
+            cstatus, _ = oc.create_session(
+                session_id, work_dir, route.get("agent"), route.get("model"),
+                bookkeeping, title=title,
+            )
+            LOG.info("create session %s (machine %s, worktree %s) -> HTTP %s",
+                     _short(session_id), machine, worktree_dir, cstatus)
+            ledger_title = title
+            # Statut du prompt LU : un 4xx (ex. id refusé) laisse prompted=False
+            # pour que le self-heal de la branche updated rattrape au prochain event.
+            prompted = _deliver_prompt(oc, session_id, ticket_key, prompt_id,
+                                       prompt_text)
+            # OPS-41 (F3) : la veille est enregistrée DÈS que la session existe,
+            # QUELLE QUE SOIT l'issue du prompt — sinon un échec de prompt laisse
+            # un worktree orphelin (plus personne ne le nettoiera à l'outcome
+            # terminal). register() est idempotent par session_id.
             cfg.watcher.register(_watch_ctx(
                 session_id, machine, directory, ticket_key, project_uuid,
                 wi_uuid, base, password, cfg, transport, now,
                 project_id=project_id, worktree_dir=worktree_dir,
                 code=resolved_code,
             ))
-    else:
-        # Self-heal AVANT le throttle : un event trop rapproché ne doit pas
-        # empêcher le rattrapage d'un prompt initial jamais délivré (session
-        # créée mais 0 message — défaut mesuré en live). Borné aux events.
-        if not prompted:
-            hm = oc.has_messages(session_id)
-            if hm is True:
-                prompted = True  # déjà livré (livraison antérieure au restart)
-            elif hm is False and can_dispatch(meta, now):
-                prompt_id = prompt_identity(ticket_key, event.sequence_id)
-                resolved_code = ticket_code(
-                    plane, project_uuid, event.project_identifier,
-                    event.sequence_id, ticket_key,
-                )
-                prompt_text = _dispatch_prompt(ticket_key, directory, route,
-                                               event, code=resolved_code)
-                if _deliver_prompt(oc, session_id, ticket_key, prompt_id,
-                                   prompt_text):
-                    prompted = True
-                    heal_dispatch = True
-                    # OPS-26 : la session peut porter un worktree (fresh
-                    # dispatch antérieur dont le prompt n'a pas été délivré —
-                    # worktree_dir déjà persisté au ledger) -> le veilleur
-                    # doit le nettoyer à l'outcome terminal, sinon orphelin.
-                    heal_wt = meta.get("worktree_dir")
-                    heal_pid = (resolve_project_id(oc, cfg, base, directory)
-                                if heal_wt else None)
-                    cfg.watcher.register(_watch_ctx(
-                        session_id, machine, directory, ticket_key,
-                        project_uuid, wi_uuid, base, password, cfg, transport,
+        else:
+            # Self-heal AVANT le throttle : un event trop rapproché ne doit pas
+            # empêcher le rattrapage d'un prompt initial jamais délivré (session
+            # créée mais 0 message — défaut mesuré en live). Borné aux events.
+            if not prompted:
+                hm = oc.has_messages(session_id)
+                if hm is True:
+                    prompted = True  # déjà livré (livraison antérieure au restart)
+                elif hm is False and can_dispatch(meta, now):
+                    prompt_id = prompt_identity(ticket_key, event.sequence_id)
+                    resolved_code = ticket_code(
+                        plane, project_uuid, event.project_identifier,
+                        event.sequence_id, ticket_key,
+                    )
+                    prompt_text = _dispatch_prompt(ticket_key, directory, route,
+                                                   event, code=resolved_code)
+                    if _deliver_prompt(oc, session_id, ticket_key, prompt_id,
+                                       prompt_text):
+                        prompted = True
+                        heal_dispatch = True
+                        # OPS-26 : la session peut porter un worktree (fresh
+                        # dispatch antérieur dont le prompt n'a pas été délivré —
+                        # worktree_dir déjà persisté au ledger) -> le veilleur
+                        # doit le nettoyer à l'outcome terminal, sinon orphelin.
+                        heal_wt = meta.get("worktree_dir")
+                        heal_pid = (resolve_project_id(oc, cfg, base, directory)
+                                    if heal_wt else None)
+                        cfg.watcher.register(_watch_ctx(
+                            session_id, machine, directory, ticket_key,
+                            project_uuid, wi_uuid, base, password, cfg, transport,
+                            now,
+                            project_id=heal_pid, worktree_dir=heal_wt,
+                            code=resolved_code,
+                        ))
+                # hm is None (état inconnu) -> rien, retry au prochain event.
+            # Rate-limit des PATCH de card (>= 30 s entre deux updates d'une même
+            # session) : trop rapproché, on ne réécrit pas Plane, on ack.
+            if not should_update_card(meta, now):
+                LOG.info("card %s rafraîchie il y a <30 s -> PATCH ignoré", ticket_key)
+                if prompted != bool(meta.get("prompted")) or heal_dispatch:
+                    disp = list(meta.get("dispatches") or [])
+                    if heal_dispatch:
+                        disp.append(now)
+                    cfg.ledger.put(
+                        session_id,
+                        dict(meta, ticket_key=ticket_key, dispatches=disp,
+                             prompted=prompted, title=ledger_title),
                         now,
-                        project_id=heal_pid, worktree_dir=heal_wt,
-                        code=resolved_code,
-                    ))
-            # hm is None (état inconnu) -> rien, retry au prochain event.
-        # Rate-limit des PATCH de card (>= 30 s entre deux updates d'une même
-        # session) : trop rapproché, on ne réécrit pas Plane, on ack.
-        if not should_update_card(meta, now):
-            LOG.info("card %s rafraîchie il y a <30 s -> PATCH ignoré", ticket_key)
-            if prompted != bool(meta.get("prompted")) or heal_dispatch:
-                disp = list(meta.get("dispatches") or [])
-                if heal_dispatch:
-                    disp.append(now)
-                cfg.ledger.put(
-                    session_id,
-                    dict(meta, ticket_key=ticket_key, dispatches=disp,
-                         prompted=prompted, title=ledger_title),
-                    now,
+                    )
+                return Result(200, "throttled")
+            # Backfill du titre sur une session PRÉ-EXISTANTE : seulement si elle
+            # n'a pas de title ET que le ledger n'a pas déjà enregistré la tentative
+            # (idempotence ; la fenêtre ledger évite un PATCH à chaque event).
+            existing_title = session.get("title") if isinstance(session, dict) else None
+            if not existing_title:
+                title = session_title(
+                    plane, project_uuid, wi_uuid, event.project_identifier,
+                    event.sequence_id, event.name, ticket_key,
+                    code=resolved_code,
                 )
-            return Result(200, "throttled")
-        # Backfill du titre sur une session PRÉ-EXISTANTE : seulement si elle
-        # n'a pas de title ET que le ledger n'a pas déjà enregistré la tentative
-        # (idempotence ; la fenêtre ledger évite un PATCH à chaque event).
-        existing_title = session.get("title") if isinstance(session, dict) else None
-        if not existing_title:
-            title = session_title(
-                plane, project_uuid, wi_uuid, event.project_identifier,
-                event.sequence_id, event.name, ticket_key,
-                code=resolved_code,
-            )
-            if title and meta.get("title") != title:
-                tstatus, _ = oc.set_title(session_id, title)
-                LOG.info("backfill title session %s -> HTTP %s",
-                         _short(session_id), tstatus)
-                ledger_title = title
+                if title and meta.get("title") != title:
+                    tstatus, _ = oc.set_title(session_id, title)
+                    LOG.info("backfill title session %s -> HTTP %s",
+                             _short(session_id), tstatus)
+                    ledger_title = title
 
     # État courant pour la card.
     has_perm = oc.pending_permissions(session_id)

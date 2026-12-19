@@ -15,6 +15,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1135,14 +1136,17 @@ class WatcherTests(CfgFixture):
         # idempotent même quand plein : un id déjà veillé reste accepté
         self.assertTrue(cfg.watcher.register(ctx))
 
-    def test_handle_event_register_only_when_prompt_accepted(self):
+    def test_handle_event_registers_watcher_even_when_prompt_refused(self):
+        # OPS-41 (F3) : la veille est enregistrée DÈS que la session existe,
+        # QUELLE QUE SOIT l'issue du prompt — sinon un prompt refusé laisse un
+        # worktree orphelin (plus personne ne le nettoie à l'outcome terminal).
         payload = self._payload()
         sid = app.derive_session_id("OPS-12")
         cfg = self.make_cfg()
         ft = FakeTransport()
         ft.prompt_status = 400
         app.handle_event(cfg, payload, transport=ft, now=1_000_000)
-        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertIn(sid, cfg.watcher.watched())  # F3 : veille même prompt refusé
         cfg2 = self.make_cfg()
         ft2 = FakeTransport()
         app.handle_event(cfg2, payload, transport=ft2, now=1_000_000)
@@ -1299,10 +1303,10 @@ class WorktreeIsolationTests(CfgFixture):
 
     def test_selfheal_session_with_worktree_is_cleaned_on_terminal(self):
         # Fresh dispatch dont le prompt initial a été REFUSÉ (HTTP 400) :
-        # worktree créé + worktree_dir persisté au ledger, mais pas de
-        # veilleur. L'évènement suivant (session existe, 0 message) renvoie
-        # le prompt et doit rattacher le veilleur AU worktree — sinon
-        # orphelin à l'outcome terminal.
+        # worktree créé + worktree_dir persisté au ledger ET veilleur déjà
+        # enregistré (OPS-41 F3 : la veille suit la session, pas le prompt).
+        # L'évènement suivant renvoie le prompt ; l'outcome terminal doit
+        # supprimer LE worktree — sinon orphelin.
         cfg = self.make_cfg()
         ft = FakeTransport()
         ft.prompt_status = 400
@@ -1312,9 +1316,10 @@ class WorktreeIsolationTests(CfgFixture):
         wt = ft.worktrees["OPS-12"]
         self.assertTrue(wt)
         sid = app.derive_session_id("OPS-12")
-        self.assertNotIn(sid, cfg.watcher.watched())  # prompt refusé -> pas de veilleur
+        self.assertIn(sid, cfg.watcher.watched())  # F3 : veilleur dès la session
         # Évènement suivant (> 30 s : hors throttle de carte) : prompt
-        # renvoyé (même id), veilleur rattaché AU worktree.
+        # renvoyé (même id) ; le veilleur (déjà enregistré, F3) reste AU
+        # worktree.
         ft.prompt_status = None
         res = app.handle_event(cfg, self._payload(), transport=ft,
                                now=1_000_040)
@@ -1361,6 +1366,234 @@ class WorktreeIsolationTests(CfgFixture):
                "base_url": "http://oc.test", "password": "fake-pw",
                "cfg": cfg, "transport": boom, "project_id": "pid-ops-1"}
         app.cleanup_worktree(ctx, app.LOG)  # ne doit jamais lever
+
+
+# --------------------------------------------------------------------------- #
+# L. Régressions OPS-41 : F1 verrou, F2 état inconnu, F3 veille, F4 dossier     #
+# --------------------------------------------------------------------------- #
+class Ops41RegressionTests(CfgFixture):
+    """T1-T5 : non-régressions OPS-41. Déterministes : aucun sleep — la
+    concurrence de T1 est gatingée par des threading.Event et des joins BORNÉS
+    (échec explicite au timeout, jamais un hang silencieux)."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12}}
+
+    def _seed_ledger(self, cfg, sid, comment_uuid="card-uuid",
+                     worktree_dir=None):
+        meta = dict(app._meta(None), plane_comment_uuid=comment_uuid)
+        if worktree_dir:
+            meta["worktree_dir"] = worktree_dir
+        cfg.ledger.put(sid, meta, 1_000_000)
+
+    def _ctx(self, cfg, transport, sid, worktree_dir="/old/wt"):
+        """Ctx de veille de forme locale (cf. app._watch_ctx). `project_id`
+        OBLIGATOIRE : cleanup_worktree n'émet le DELETE que s'il est présent."""
+        return {
+            "session_id": sid,
+            "machine": "lsis-2",
+            "directory": "/mnt/hdd/home/bruno/gitops",
+            "ticket_key": "OPS-12",
+            "project_uuid": "pj-uuid-1",
+            "wi_uuid": "wi-uuid-1",
+            "base_url": "http://oc.test",
+            "password": "fake-pw",
+            "cfg": cfg,
+            "transport": transport,
+            "registered_at": 1_000_000,
+            "project_id": "pid-ops-1",
+            "worktree_dir": worktree_dir,
+        }
+
+    # -- T1 (F1) : deux webhooks du MÊME ticket en parallèle ----------------- #
+    def test_t1_concurrent_same_ticket_creates_single_worktree(self):
+        # F1 : le verrou de dispatch sérialise la fenêtre de décision — et le
+        # GET session de B est DANS cette fenêtre. Synchronisation
+        # déterministe (aucun sleep : uniquement des Event.wait bornés) :
+        # - A (thread nommé "T1-A") bloque sur son 1er POST worktree en
+        #   attendant b_got, levé par le GET /api/session de B ("T1-B") ;
+        # - AVEC le verrou : B attend l'acquisition AVANT son GET -> b_got ne
+        #   peut pas partir -> le wait borné (~2 s) de A time out -> A crée
+        #   worktree+session, puis B obtient le verrou, voit 200 -> chemin
+        #   existant (card throttulée). La sérialisation de B est PROUVÉE :
+        #   il a été forcé d'attendre la fin de la fenêtre de A.
+        # - SANS le verrou (mutant _dispatch_lock -> nullcontext) : le GET de
+        #   B part immédiatement (404, ledger vide) -> b_got levé -> A
+        #   proceed -> B prend lui aussi le chemin fresh -> 2e POST worktree
+        #   -> le serveur simulé suffixe -2 -> l'assertion « un seul worktree
+        #   » ÉCHOUE : le mutant est tué, plus absorbé par la race.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        attempted = threading.Event()  # A a atteint son 1er POST worktree
+        b_got = threading.Event()      # B a fait son GET /api/session/{id}
+        gate_seen = []                 # touché uniquement par A (nom de thread)
+
+        def gated(url, method, headers, data, timeout):
+            who = threading.current_thread().name
+            if who == "T1-A" and method == "POST" \
+                    and url.endswith("/api/worktree") and not gate_seen:
+                gate_seen.append(True)
+                attempted.set()
+                # Attendre (borné ~2 s) la tentative de GET de B : avec le
+                # verrou F1, elle ne peut PAS arriver avant la fin de A.
+                b_got.wait(timeout=2)
+            if who == "T1-B" and method == "GET" \
+                    and "/api/session/" in url \
+                    and not url.endswith("/permission") \
+                    and not url.endswith("/message"):
+                b_got.set()
+            return ft(url, method, headers, data, timeout)
+
+        results = {}
+        errors = {}
+
+        def run(name):
+            try:
+                results[name] = app.handle_event(cfg, self._payload(),
+                                                 transport=gated,
+                                                 now=1_000_000)
+            except BaseException as exc:  # noqa: BLE001 - remontée explicite
+                errors[name] = exc
+
+        ta = threading.Thread(target=run, args=("A",), name="T1-A")
+        ta.start()
+        self.assertTrue(attempted.wait(timeout=15),
+                        "thread A n'a jamais atteint le POST worktree")
+        tb = threading.Thread(target=run, args=("B",), name="T1-B")
+        tb.start()
+        ta.join(timeout=15)
+        tb.join(timeout=15)
+        self.assertFalse(ta.is_alive(), "thread A bloqué (join timeout)")
+        self.assertFalse(tb.is_alive(), "thread B bloqué (join timeout)")
+        self.assertEqual(errors, {}, f"exceptions dans les threads: {errors}")
+        # A : fresh complet. B : sérialisé derrière la fenêtre de A, puis
+        # session 200 -> chemin existant -> PATCH card throttulée (< 30 s).
+        self.assertEqual((results["A"].status, results["A"].note),
+                         (200, "ok"))
+        self.assertEqual((results["B"].status, results["B"].note),
+                         (200, "throttled"))
+        # Un seul worktree, aucun suffixe -2, une seule session créée.
+        self.assertEqual(len(ft.worktree_create_payloads()), 1)
+        self.assertEqual(len(ft.session_create_payloads()), 1)
+        self.assertEqual(ft.worktrees, {"OPS-12": "/srv/wt/OPS-12"})
+
+    # -- T2 (F2) : état INCONNU -> ack, jamais de replay destructif ---------- #
+    def test_t2_unknown_session_state_acks_without_replay_delete(self):
+        # GET session illisible (5xx, exception transport OU corps 200 non-dict) :
+        # la fraîcheur ne se déclenche que sur 404 EXPLICITE. Ici : ack 202,
+        # aucun DELETE du worktree du ledger, aucune recréation, ledger intact.
+        for case in ("http-500", "transport-error", "http-200-non-dict"):
+            with self.subTest(case=case):
+                cfg = self.make_cfg()
+                ft = FakeTransport()
+                sid = app.derive_session_id("OPS-12")
+                self._seed_ledger(cfg, sid, worktree_dir="/srv/wt/OPS-12")
+
+                def wrapper(url, method, headers, data, timeout,
+                            _ft=ft, _case=case):
+                    if method == "GET" and "/api/session/" in url \
+                            and not url.endswith("/permission") \
+                            and not url.endswith("/message"):
+                        if _case == "transport-error":
+                            raise OSError("connection refused (fake)")
+                        if _case == "http-200-non-dict":
+                            # JSON valide mais PAS un dict : état inconnu aussi.
+                            return 200, json.dumps("not-a-dict").encode()
+                        return 500, json.dumps({"error": "boom"}).encode()
+                    return _ft(url, method, headers, data, timeout)
+
+                res = app.handle_event(cfg, self._payload(),
+                                       transport=wrapper, now=1_000_000)
+                self.assertEqual((res.status, res.note),
+                                 (202, "session-state-unknown"))
+                self.assertEqual(ft.worktree_deletes, [])
+                self.assertEqual(ft.worktree_create_payloads(), [])
+                self.assertEqual(ft.session_create_payloads(), [])
+                self.assertEqual(
+                    cfg.ledger.get(sid, 1_000_000).get("worktree_dir"),
+                    "/srv/wt/OPS-12")
+
+    # -- T3 (F2/convergence) : 404 explicite -> delete AVANT post ------------ #
+    def test_t3_replay_on_explicit_404_deletes_old_worktree_before_post(self):
+        # Sur 404 EXPLICITE du serveur, le worktree du ledger est supprimé
+        # best-effort AVANT le POST de recréation — sinon le serveur suffixe
+        # -2 (mesuré) et laisse l'ancien orphelin.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        self._seed_ledger(cfg, sid, worktree_dir="/srv/wt/OPS-12")
+        # sid inconnu au serveur -> GET session 404 (défaut FakeTransport).
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        self.assertEqual(ft.worktree_deletes, ["/srv/wt/OPS-12"])
+        delete_at = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                         if m == "DELETE" and u.endswith("/api/worktree"))
+        post_at = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                       if m == "POST" and u.endswith("/api/worktree"))
+        self.assertLess(delete_at, post_at)  # ordre : DELETE puis POST
+        self.assertIn(sid, ft.sessions)
+        self.assertEqual(ft.worktrees, {"OPS-12": "/srv/wt/OPS-12"})
+
+    # -- T4 (F3) : prompt refusé -> veille quand même, worktree nettoyé ------ #
+    def test_t4_prompt_refused_still_watches_and_cleans_worktree(self):
+        # Fresh dispatch avec prompt REFUSÉ (HTTP 400) : la session existe ->
+        # le veilleur est enregistré (F3) et l'outcome terminal SUPPRIME le
+        # worktree sans second event : plus d'orphelin.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.prompt_status = 400
+        sid = app.derive_session_id("OPS-12")
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        self.assertIn(sid, cfg.watcher.watched())
+        wt = ft.worktrees["OPS-12"]
+        ft.session_outcomes[sid] = "succeeded"
+        cfg.watcher.step(now=1_000_015)
+        self.assertIn(wt, ft.worktree_deletes)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    # -- T5 (F4) : le serveur fait autorité sur le dossier réel -------------- #
+    def test_t5_server_authoritative_worktree_dir_at_cleanup(self):
+        # Le ctx de veille porte un worktree_dir PÉRIMÉ ("/old/wt") ; le GET
+        # session sert le dossier réel ("/real/wt", ex. suffixe -2 imposé par
+        # create_worktree). F4 : le ctx enregistré est MUTÉ, le ledger suit
+        # best-effort, et cleanup_worktree supprime LE BON dossier.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = "ses_real_dir"
+
+        def wrapper(url, method, headers, data, timeout):
+            status, body = ft(url, method, headers, data, timeout)
+            if method == "GET" and status == 200 and "/api/session/" in url \
+                    and not url.endswith("/permission") \
+                    and not url.endswith("/message"):
+                try:
+                    parsed = json.loads(body.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    parsed = None
+                if isinstance(parsed, dict) \
+                        and isinstance(parsed.get("data"), dict):
+                    # Forme enveloppée réelle {"data": {...}} : on injecte
+                    # location.directory comme le ferait le serveur.
+                    parsed["data"]["location"] = {"directory": "/real/wt"}
+                    body = json.dumps(parsed).encode("utf-8")
+            return status, body
+
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"
+        self._seed_ledger(cfg, sid, worktree_dir="/old/wt")
+        self.assertTrue(cfg.watcher.register(
+            self._ctx(cfg, wrapper, sid, worktree_dir="/old/wt")))
+        cfg.watcher.step(now=1_000_010)
+        self.assertIn("/real/wt", ft.worktree_deletes)   # dossier serveur
+        self.assertNotIn("/old/wt", ft.worktree_deletes)  # jamais le périmé
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_010).get("worktree_dir"), "/real/wt")
+        self.assertNotIn(sid, cfg.watcher.watched())
 
 
 if __name__ == "__main__":
