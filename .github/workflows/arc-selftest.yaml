@@ -3,6 +3,10 @@ name: ARC selftest
 on:
   workflow_dispatch:
 
+# CodeQL actions/missing-workflow-permissions (alert #1): the only job uses
+# run: steps exclusively — no API access needed, grant no permissions.
+permissions: {}
+
 jobs:
   selftest:
     strategy:

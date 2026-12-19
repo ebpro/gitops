@@ -21,6 +21,11 @@ on:
     branches: [main]
   pull_request: {}
 
+# CodeQL actions/missing-workflow-permissions (alerts #2 #3 #4 #7): all four
+# jobs only run actions/checkout@v5 + docker run — read-only contents suffices.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-gate-${{ github.ref }}
   cancel-in-progress: true
