@@ -1409,28 +1409,41 @@ class Ops41RegressionTests(CfgFixture):
 
     # -- T1 (F1) : deux webhooks du MÊME ticket en parallèle ----------------- #
     def test_t1_concurrent_same_ticket_creates_single_worktree(self):
-        # Sans le verrou par session, les deux threads voient un ledger vide
-        # et le serveur suffixe le 2e name en -2 (orphelin). Avec F1, le
-        # thread B n'entre dans la fenêtre de décision qu'après A : il voit la
-        # session créée -> chemin update, aucun 2e worktree.
+        # F1 : le verrou de dispatch sérialise la fenêtre de décision — et le
+        # GET session de B est DANS cette fenêtre. Synchronisation
+        # déterministe (aucun sleep : uniquement des Event.wait bornés) :
+        # - A (thread nommé "T1-A") bloque sur son 1er POST worktree en
+        #   attendant b_got, levé par le GET /api/session de B ("T1-B") ;
+        # - AVEC le verrou : B attend l'acquisition AVANT son GET -> b_got ne
+        #   peut pas partir -> le wait borné (~2 s) de A time out -> A crée
+        #   worktree+session, puis B obtient le verrou, voit 200 -> chemin
+        #   existant (card throttulée). La sérialisation de B est PROUVÉE :
+        #   il a été forcé d'attendre la fin de la fenêtre de A.
+        # - SANS le verrou (mutant _dispatch_lock -> nullcontext) : le GET de
+        #   B part immédiatement (404, ledger vide) -> b_got levé -> A
+        #   proceed -> B prend lui aussi le chemin fresh -> 2e POST worktree
+        #   -> le serveur simulé suffixe -2 -> l'assertion « un seul worktree
+        #   » ÉCHOUE : le mutant est tué, plus absorbé par la race.
         cfg = self.make_cfg()
         ft = FakeTransport()
-        proceed = threading.Event()
-        attempted = threading.Event()
-        gate_state = []
-        gate_lock = threading.Lock()
+        attempted = threading.Event()  # A a atteint son 1er POST worktree
+        b_got = threading.Event()      # B a fait son GET /api/session/{id}
+        gate_seen = []                 # touché uniquement par A (nom de thread)
 
         def gated(url, method, headers, data, timeout):
-            if method == "POST" and url.endswith("/api/worktree"):
-                with gate_lock:
-                    first = not gate_state
-                    gate_state.append(True)
-                if first:
-                    # Le 1er POST worktree BLOQUE jusqu'au proceed : B ne peut
-                    # traverser la fenêtre que si le verrou F1 le sérialise.
-                    attempted.set()
-                    if not proceed.wait(timeout=15):
-                        raise RuntimeError("gate proceed jamais levé")
+            who = threading.current_thread().name
+            if who == "T1-A" and method == "POST" \
+                    and url.endswith("/api/worktree") and not gate_seen:
+                gate_seen.append(True)
+                attempted.set()
+                # Attendre (borné ~2 s) la tentative de GET de B : avec le
+                # verrou F1, elle ne peut PAS arriver avant la fin de A.
+                b_got.wait(timeout=2)
+            if who == "T1-B" and method == "GET" \
+                    and "/api/session/" in url \
+                    and not url.endswith("/permission") \
+                    and not url.endswith("/message"):
+                b_got.set()
             return ft(url, method, headers, data, timeout)
 
         results = {}
@@ -1444,20 +1457,23 @@ class Ops41RegressionTests(CfgFixture):
             except BaseException as exc:  # noqa: BLE001 - remontée explicite
                 errors[name] = exc
 
-        ta = threading.Thread(target=run, args=("A",))
+        ta = threading.Thread(target=run, args=("A",), name="T1-A")
         ta.start()
         self.assertTrue(attempted.wait(timeout=15),
                         "thread A n'a jamais atteint le POST worktree")
-        tb = threading.Thread(target=run, args=("B",))
+        tb = threading.Thread(target=run, args=("B",), name="T1-B")
         tb.start()
-        proceed.set()
         ta.join(timeout=15)
         tb.join(timeout=15)
         self.assertFalse(ta.is_alive(), "thread A bloqué (join timeout)")
         self.assertFalse(tb.is_alive(), "thread B bloqué (join timeout)")
         self.assertEqual(errors, {}, f"exceptions dans les threads: {errors}")
-        self.assertEqual(results["A"].status, 200)
-        self.assertEqual(results["B"].status, 200)
+        # A : fresh complet. B : sérialisé derrière la fenêtre de A, puis
+        # session 200 -> chemin existant -> PATCH card throttulée (< 30 s).
+        self.assertEqual((results["A"].status, results["A"].note),
+                         (200, "ok"))
+        self.assertEqual((results["B"].status, results["B"].note),
+                         (200, "throttled"))
         # Un seul worktree, aucun suffixe -2, une seule session créée.
         self.assertEqual(len(ft.worktree_create_payloads()), 1)
         self.assertEqual(len(ft.session_create_payloads()), 1)
@@ -1465,10 +1481,10 @@ class Ops41RegressionTests(CfgFixture):
 
     # -- T2 (F2) : état INCONNU -> ack, jamais de replay destructif ---------- #
     def test_t2_unknown_session_state_acks_without_replay_delete(self):
-        # GET session illisible (5xx OU exception transport) : la fraîcheur ne
-        # se déclenche que sur 404 EXPLICITE. Ici : ack 202, aucun DELETE du
-        # worktree du ledger, aucune recréation, ledger intact.
-        for case in ("http-500", "transport-error"):
+        # GET session illisible (5xx, exception transport OU corps 200 non-dict) :
+        # la fraîcheur ne se déclenche que sur 404 EXPLICITE. Ici : ack 202,
+        # aucun DELETE du worktree du ledger, aucune recréation, ledger intact.
+        for case in ("http-500", "transport-error", "http-200-non-dict"):
             with self.subTest(case=case):
                 cfg = self.make_cfg()
                 ft = FakeTransport()
@@ -1482,6 +1498,9 @@ class Ops41RegressionTests(CfgFixture):
                             and not url.endswith("/message"):
                         if _case == "transport-error":
                             raise OSError("connection refused (fake)")
+                        if _case == "http-200-non-dict":
+                            # JSON valide mais PAS un dict : état inconnu aussi.
+                            return 200, json.dumps("not-a-dict").encode()
                         return 500, json.dumps({"error": "boom"}).encode()
                     return _ft(url, method, headers, data, timeout)
 
