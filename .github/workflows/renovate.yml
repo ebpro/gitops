@@ -1,3 +1,20 @@
+# renovate: weekly dependency update bot.
+# Self-hosted ARC migration (OPS-30): the job moved from a GitHub-hosted
+# runner + job-level container to the ARC runner pool, running Renovate via an
+# explicit `docker run` step (DinD pattern proven by ci-gate.yaml and
+# arc-selftest.yaml). The old job-level container key is NOT a proven
+# pattern on ephemeral ARC runners — do not re-add it.
+# renovate/renovate is multi-arch (amd64 + arm64, verified 2026-12-18), so
+# the job is portable across the whole pool (runs-on selector = the
+# fleet-wide one used by ci-gate.yaml).
+# Mint-in-job lesson (OPS-29, PR #42): the GitHub App installation token is
+# minted in the SAME job and flows ONLY via step outputs — job outputs
+# redact secret values (measured, run 50396240051). The mint step runs
+# NATIVE on the runner (node is present in ARC runner images), never inside
+# docker.
+# Token handling: forwarded into the container via `-e VAR` (no =value) so
+# the token value never appears literally in this file, in argv, or in logs.
+
 name: renovate
 
 on:
@@ -17,11 +34,8 @@ concurrency:
 jobs:
   renovate:
     name: Renovate
-    runs-on: ubuntu-latest
+    runs-on: [ebpro-org, linux, self-hosted]
     if: github.ref == 'refs/heads/main'
-    container:
-      image: renovate/renovate:latest
-      options: --user 0
     steps:
       - name: Mint GitHub App installation token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
@@ -36,4 +50,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           RENOVATE_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: renovate --platform github ebpro/gitops
+        run: |
+          # -e VAR (no =value) forwards the step env into the container.
+          # --user 0 from the old container options is intentionally
+          # DROPPED: docker run as the runner's default user is the
+          # ARC-proven pattern (ci-gate.yaml never uses --user).
+          docker run --rm \
+            -e GITHUB_TOKEN \
+            -e RENOVATE_TOKEN \
+            renovate/renovate:latest \
+            renovate --platform github ebpro/gitops
