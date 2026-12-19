@@ -86,10 +86,15 @@ spec:
             # DATABASE_URL the proxy returns HTTP 500 "Connect Proxy to
             # database" (guard key_management_endpoints.py:1177, image
             # main-v1.66.0-stable). litellm auto-creates the schema at startup
-            # (PrismaManager.setup_database, proxy_cli.py:738). If the CNPG
-            # cluster is not ready when this pod starts, the container
-            # crash-loops with backoff until the DB accepts connections
-            # (self-healing; Recreate strategy unchanged).
+            # (PrismaManager.setup_database, proxy_cli.py:738).
+            # MEASURED 2026-12-19 (first deploy race): if the CNPG cluster /
+            # DatabaseRole is not ready when this pod starts, litellm does NOT
+            # crash-loop — it retries `prisma db push` 4x over ~36s
+            # (P1001 unreachable, then P1000 while the role is still being
+            # created), then gives up and starts WITHOUT the DB (missing
+            # relations at runtime, /key/generate back to HTTP 500). Remedy:
+            # kubectl delete pod once the cluster is healthy (Deployment
+            # recreates it; avoids the rollout-restart ghost-OutOfSync class).
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
