@@ -1,0 +1,229 @@
+# PR-4 (DRAFT, non merge-ready by design: cronjob ships suspend=true): script bleu/vert
+# Harbor robot. Semantique des routes verrouillee par la note G-A (spec du tag v2.15.2).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-rotation-harbor-script
+  namespace: ci-rotation
+  labels:
+    app.kubernetes.io/name: ci-rotation
+    app.kubernetes.io/component: harbor-rotation-script
+data:
+  rotate_harbor.py: |-
+    #!/usr/bin/env python3
+    """ci-rotation / Harbor robot blue-green rotation (PR-4, DRAFT: merge is a human gate).
+
+    Sequence (blueprint D2, adapted to Harbor 2.15.2 per G-A note):
+      1. Vault AppRole login (ci-rotation).
+      2. Read secret/harbor: admin creds + active robot (ghaCiRobotName/ghaCiRobotSecret).
+      3. GET /api/v2.0/robots -> locate active robot id -> GET robot -> COPY permissions.
+      4. POST /api/v2.0/robots {name: robot$<target>-<ts>, level: project, duration: 90,
+         permissions: copied} -> 201 returns the new raw secret ONCE (swagger RobotCreated).
+      5. Vault RMW of the FULL secret/harbor map (W lesson): only ghaCiRobotName/
+         ghaCiRobotSecret replaced; adminUsername/adminPassword and any unknown keys
+         written back verbatim.
+      6. GitHub fan-out: branch A (manual). This job DOES NOT call GitHub. It emits
+         ACTION_REQUIRED lines (targets listed from fanout-registry) so the human/OIDC
+         job pushes; the rotation is not considered complete for consumers until then.
+      7. Old robot kept alive by default (REVOKE=false). PATCH /robots/{id} is the
+         refresh route on 2.15.2 but revokes the old secret with NO grace -> forbidden
+         on the live path; kept out of this script entirely.
+
+    Blue/green invariants:
+      - never delete before the Vault write succeeded;
+      - never speak to Harbor with a robot credential (admin creds only);
+      - duration=90 days: if the job stops, robots die on their own (fail-closed).
+    """
+    import json
+    import os
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+
+    VAULT = os.getenv("VAULT_ADDR", "http://vault-active.vault.svc.cluster.local:8200")
+    HARBOR = os.getenv("HARBOR_URL", "http://harbor.harbor.svc.cluster.local")
+    STATE = os.getenv("VAULT_STATE_PATH", "secret/data/rotation/state-harbor")
+    HARBOR_SECRET_PATH = os.getenv("VAULT_HARBOR_PATH", "secret/data/harbor")
+    NAME_KEY = os.getenv("ROBOT_NAME_KEY", "ghaCiRobotName")
+    SEC_KEY = os.getenv("ROBOT_SECRET_KEY", "ghaCiRobotSecret")
+    PREFIX = os.getenv("ROBOT_PREFIX", "ci")
+    DURATION_DAYS = int(os.getenv("ROBOT_DURATION_DAYS", "90"))
+    REVOKE = os.getenv("REVOKE_OLD", "false").lower() == "true"
+    LOCK_TTL = int(os.getenv("LOCK_TTL_SECONDS", "1800"))
+    APPROLE_DIR = os.getenv("APPROLE_DIR", "/var/run/secrets/vault-approle")
+    REGISTRY = os.getenv("FANOUT_REGISTRY_FILE", "/etc/fanout-registry/registry.yaml")
+
+
+    def log(level, msg):
+        print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " " + level + " ci-rotation-harbor: " + msg, flush=True)
+
+
+    def iso(seconds):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+    def http(url, method="GET", headers=None, body=None, timeout=15):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw.strip() else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, {"raw": raw.decode("utf-8", "replace")[:200]}
+        except Exception as e:
+            return 0, {"error": type(e).__name__ + ": " + str(e)[:160]}
+
+
+    def vault_login():
+        role_id = open(APPROLE_DIR + "/role-id").read().strip()
+        secret_id = open(APPROLE_DIR + "/secret-id").read().strip()
+        st, resp = http(VAULT + "/v1/auth/approle/login", "POST", body={"role_id": role_id, "secret_id": secret_id})
+        if st != 200 or "auth" not in resp:
+            log("ERROR", "ALERT ci-rotation vault approle login failed http=" + str(st))
+            return None
+        return resp["auth"]["client_token"]
+
+
+    def state_read(tok):
+        st, resp = http(VAULT + "/v1/" + STATE, "GET", {"X-Vault-Token": tok})
+        if st == 404 or st == 200 and "data" not in resp:
+            return {}, None, 200
+        if st != 200:
+            return None, None, st
+        return resp["data"]["data"], resp["data"]["metadata"]["version"], st
+
+
+    def kv_write(tok, path, data, cas=None):
+        body = {"data": data}
+        if cas is not None:
+            body["options"] = {"cas": cas}
+        st, _r = http(VAULT + "/v1/" + path, "POST", {"X-Vault-Token": tok}, body)
+        return st in (200, 204), st
+
+
+    def harbor_admin(user, pw):
+        import base64
+        return {"Authorization": "Basic " + base64.b64encode((user + ":" + pw).encode()).decode()}
+
+
+    def fanout_targets():
+        """Non-sensitive: repo/org lines only, for the ACTION_REQUIRED alert."""
+        try:
+            txt = open(REGISTRY).read()
+        except OSError:
+            return []
+        out, entry = [], None
+        for ln in txt.splitlines():
+            if "id: harbor-gha-robot" in ln:
+                entry = True
+                continue
+            if entry:
+                if ln.strip().startswith("- ") and ("repo:" in ln or "org:" in ln):
+                    out.append(ln.split(":", 1)[1].strip())
+                elif "gopass_transient" in ln:
+                    break
+        return out
+
+
+    def main():
+        run_id = iso(int(time.time())) + "-" + str(os.getpid())
+        tok = vault_login()
+        if not tok:
+            return 1
+        data, ver, st = state_read(tok)
+        if data is None:
+            log("ERROR", "ALERT ci-rotation state unreadable http=" + str(st))
+            return 1
+        now = int(time.time())
+        if data.get("phase") == "running" and now - int(data.get("lock_at") or 0) < LOCK_TTL:
+            log("INFO", "skip: lock held by " + str(data.get("lock_id")))
+            return 0
+        data.update(phase="running", lock_id=run_id, lock_at=now, last_run_at=iso(now))
+        okc, stc = kv_write(tok, STATE, data, ver)
+        if not okc:
+            if stc == 400:
+                log("INFO", "skip: lost lock race (CAS mismatch)")
+                return 0
+            log("ERROR", "ALERT ci-rotation lock write failed http=" + str(stc))
+            return 1
+
+        rc = 0
+        summary = {}
+        try:
+            st, hs = http(VAULT + "/v1/" + HARBOR_SECRET_PATH, "GET", {"X-Vault-Token": tok})
+            if st != 200:
+                log("ERROR", "ALERT ci-rotation cannot read harbor secret http=" + str(st))
+                return 1
+            hmap = hs["data"]["data"]
+            admin_u = hmap.get("adminUsername") or "admin"
+            hdrs = harbor_admin(admin_u, hmap["adminPassword"])
+            active = hmap.get(NAME_KEY, "")
+
+            st, rl = http(HARBOR + "/api/v2.0/robots?page_size=100", "GET", hdrs)
+            robots = rl if isinstance(rl, list) else []
+            cur = next((r for r in robots if r.get("name") == active), None) if active else None
+            if cur is None:
+                log("ERROR", "ALERT ci-rotation active robot '" + str(active) + "' not found in Harbor")
+                return 1
+            st, per = http(HARBOR + "/api/v2.0/robots/" + str(cur["id"]), "GET", hdrs)
+            permissions = per.get("permissions") or []
+            if st != 200 or not permissions:
+                log("ERROR", "ALERT ci-rotation cannot copy permissions from active robot http=" + str(st))
+                return 1
+
+            target = "robot$" + PREFIX + "-alt-" + time.strftime("%Y%m%d%H%M", time.gmtime())
+            st, created = http(HARBOR + "/api/v2.0/robots", "POST", hdrs, {
+                "name": target, "description": "ci-rotation PR-4 blue/green",
+                "level": cur.get("level", "project"), "duration": DURATION_DAYS,
+                "disable": False, "permissions": permissions,
+            })
+            new_secret = created.get("secret") or ""
+            new_name = created.get("name") or ""
+            if st not in (200, 201) or not new_secret or not new_name:
+                log("ERROR", "ALERT ci-rotation robot creation failed http=" + str(st))
+                return 1
+            summary["created"] = {"name": new_name, "expires_hint_days": DURATION_DAYS, "secret_len": len(new_secret)}
+
+            newmap = dict(hmap)  # RMW full map: unknown keys preserved verbatim
+            newmap[NAME_KEY] = new_name
+            newmap[SEC_KEY] = new_secret
+            okw, stw = kv_write(tok, HARBOR_SECRET_PATH, newmap)
+            if not okw:
+                log("ERROR", "ALERT ci-rotation Vault RMW failed http=" + str(stw) + " -- robot " + new_name + " orphans (no revocation)")
+                return 1
+            summary["vault"] = "written"
+
+            if REVOKE:
+                st, _d = http(HARBOR + "/api/v2.0/robots/" + str(cur["id"]), "DELETE", hdrs)
+                summary["old_revoked"] = (st in (200, 204))
+                if st not in (200, 204):
+                    log("ERROR", "ALERT ci-rotation old robot revoke failed http=" + str(st) + " (Vault already points to new)")
+                    rc = 1
+            else:
+                summary["old_kept"] = active
+            for t in fanout_targets():
+                log("WARN", "ACTION_REQUIRED ci-rotation-harbor: push new robot name/secret to GitHub destination " + t + " (branch A: manual/OIDC job, this run does not call GitHub)")
+        finally:
+            data2, ver2, _s = state_read(tok)
+            if data2 is not None and data2.get("lock_id") == run_id:
+                data2.update(phase="idle", lock_id="", lock_at=0, harbor_result=summary, last_result="alert" if rc else "ok")
+                if not rc:
+                    data2["last_success_at"] = iso(int(time.time()))
+                if not kv_write(tok, STATE, data2, ver2)[0]:
+                    log("ERROR", "ALERT ci-rotation state release failed")
+                    rc = rc or 1
+        log("INFO", "run done rc=" + str(rc) + " " + json.dumps({k: v for k, v in summary.items() if k != "created"}) + " created=" + json.dumps(summary.get("created", {})))
+        return rc
+
+
+    sys.exit(main())
