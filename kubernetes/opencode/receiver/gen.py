@@ -30,8 +30,6 @@ import re
 import sys
 from pathlib import Path
 
-import yaml
-
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent  # kubernetes/opencode/
 APP_PY = HERE / "app.py"
@@ -183,6 +181,10 @@ class MountedReadError(Exception):
 def mounted_hashes(text: str) -> dict:
     """Hash des valeurs RÉELLEMENT montées, relu depuis le YAML du ConfigMap
     (contrainte : l'annotation doit décrire le contenu monté, pas la source)."""
+    # Import paresseux (finding OPS-51) : gen.py doit rester importable
+    # stdlib-only — RoutesTableTests lit ROUTES en CI sans PyYAML.
+    import yaml
+
     try:
         data = yaml.safe_load(text)["data"]
         return {
