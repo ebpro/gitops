@@ -1885,6 +1885,78 @@ class ConcurrencyTests(CfgFixture):
         self.assertEqual(len(ft.worktree_create_payloads()), 1)
         self.assertEqual(len(ft.session_create_payloads()), 1)
 
+    def test_concurrent_distinct_tickets_dispatch_in_parallel(self):
+        # (d-distinct) OPS-51 : deux tickets DIFFÉRENTS en « unstarted » ne se
+        # bloquent JAMAIS l'un l'autre — les deux niveaux de verrou (ticket_lock
+        # par clé de ticket, _dispatch_lock par session dérivée, OPS-39) sont
+        # indexés PAR TICKET : deux tickets distincts n'entrent jamais en
+        # contention, leurs fenêtres de dispatch se recouvrent PAR DESIGN.
+        # Gate locale : chaque thread attend que l'AUTRE atteigne son POST
+        # worktree avant de procéder — un dispatch sérialisé (mutant « verrou
+        # global ») tuerait ce test car B n'atteindrait jamais sa gate.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        both_in = threading.Event()   # levée quand les 2 threads sont au POST
+        seen = []                     # noms des threads au POST worktree
+        seen_lock = threading.Lock()
+
+        pa = self._payload()
+        pa["data"]["id"] = "wi-uuid-50"
+        pa["data"]["sequence_id"] = 50
+        pb = self._payload()
+        pb["data"]["id"] = "wi-uuid-51"
+        pb["data"]["sequence_id"] = 51
+
+        def gated(url, method, headers, data, timeout):
+            # Gate LOCAL à ce test : sur le POST worktree, attendre que les
+            # DEUX threads y soient — preuve d'overlap par construction.
+            if method == "POST" and url.endswith("/api/worktree"):
+                with seen_lock:
+                    seen.append(threading.current_thread().name)
+                    if len(seen) == 2:
+                        both_in.set()
+                self.assertTrue(
+                    both_in.wait(timeout=10),
+                    "gate OPS-51 : l'autre thread n'a jamais atteint son POST "
+                    "worktree (dispatch sérialisé ?)")
+            return ft(url, method, headers, data, timeout)
+
+        results = {}
+        errors = {}
+
+        def run(name, payload):
+            try:
+                results[name] = app.handle_event(
+                    cfg, payload, transport=gated, now=1_000_000)
+            except BaseException as exc:  # noqa: BLE001 - remontée explicite
+                errors[name] = exc
+
+        ta = threading.Thread(target=run, args=("OPS51-A", pa), name="OPS51-A")
+        tb = threading.Thread(target=run, args=("OPS51-B", pb), name="OPS51-B")
+        ta.start()
+        tb.start()
+        ta.join(timeout=30)
+        tb.join(timeout=30)
+        self.assertFalse(ta.is_alive(), "thread OPS51-A bloqué (join 30 s)")
+        self.assertFalse(tb.is_alive(), "thread OPS51-B bloqué (join 30 s)")
+        self.assertEqual(errors, {}, f"erreurs inattendues : {errors}")
+        self.assertEqual(len(results), 2)
+        # Assertion discriminante : la gate n'a pu se lever que si les DEUX
+        # threads ont atteint simultanément leur POST worktree — sinon
+        # sérialisation = régression OPS-51.
+        self.assertTrue(
+            both_in.is_set(),
+            "les deux tickets n'ont PAS dispatché en parallèle "
+            "(régression OPS-51 : dispatch sérialisé)")
+        self.assertEqual(sorted(r.note for r in results.values()), ["ok", "ok"])
+        self.assertTrue(all(r.status == 200 for r in results.values()))
+        # État final : 2 worktrees distincts (aucun -2 fantôme), 2 sessions.
+        self.assertEqual(len(ft.worktree_create_payloads()), 2)
+        self.assertEqual({p["name"] for p in ft.worktree_create_payloads()},
+                         {"OPS-50", "OPS-51"})
+        self.assertEqual(len(ft.session_create_payloads()), 2)
+        self.assertEqual(set(ft.worktrees), {"OPS-50", "OPS-51"})
+
 
 class PromptGateTests(CfgFixture):
     """OPS-39 DoD #4/#7/#8 : la Preuve de la card montre le code HUMAIN
@@ -2527,3 +2599,5 @@ class Ops45StreakEscalationTests(CfgFixture):
             cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 1)
 
 
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -278,7 +278,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 102 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 117 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 | `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
@@ -508,6 +508,13 @@ Désormais chaque dispatch **fresh** crée un worktree git dédié :
    création — sinon le `-2` du serveur laisse l'ancien orphelin. Deux webhooks
    concurrents du même ticket sont sérialisés par un verrou de dispatch par
    session (OPS-41 F1) : un seul worktree par ticket, jamais de `-2` fantôme.
+   Deux webhooks de tickets DISTINCTS sont en revanche indépendants par design
+   (OPS-51) : les deux niveaux de verrouillage (`ticket_lock` par clé ticket,
+   `_dispatch_lock` par session dérivée, OPS-39) sont indexés PAR ticket — des
+   tickets distincts ne se disputent jamais, leurs fenêtres de dispatch se
+   chevauchent ; c'est prouvé déterministement par
+   `test_concurrent_distinct_tickets_dispatch_in_parallel` (les deux threads
+   atteignent simultanément leur POST worktree, sans aucun `sleep`).
 6. **Cleanup terminal (AC-3)** : à l'`outcome` terminal (watcher),
    `DELETE /api/worktree {projectID, directory, force: true}` — mesuré :
    supprime même un worktree sale, mais **ne supprime JAMAIS la branche git**.
@@ -625,7 +632,7 @@ trou (`app.py` L82-203).
 ### Tests et génération
 
 ```bash
-# 102 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+# 117 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
 python3 kubernetes/opencode/receiver-tests.py
 
 # APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :
