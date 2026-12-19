@@ -248,6 +248,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
 | `receiver-tests.py` | 66 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
 
@@ -578,6 +579,33 @@ python3 kubernetes/opencode/receiver/gen.py --check   # garde : exit 1 sur deriv
   déclenche ce rollout, git-push-only.
 - Brancher `gen.py --check` dans la CI est une décision du lead (hors périmètre
   du ticket).
+
+### Harnais mutant-kill T1 (OPS-47)
+
+Preuve de **non-vacuité** du test de régression OPS-41 T1 (course « même
+ticket deux fois → un seul worktree ») : le verrou F1 `_dispatch_lock`
+(`receiver/app.py`) doit être **tué** par la mutation, sinon la protection
+régression est perdue.
+
+```bash
+# orchestre les deux phases, chacune dans son propre process :
+python3 kubernetes/opencode/receiver-mutant-kill.py            # -> HARNESS-OK / HARNESS-FAILED
+# verrou réel : T1 doit PASSER -> CONTROL-OK
+python3 kubernetes/opencode/receiver-mutant-kill.py control
+# `_dispatch_lock` neutralisé en nullcontext EN MÉMOIRE : T1 doit ÉCHOUER -> MUTANT-DETECTED
+python3 kubernetes/opencode/receiver-mutant-kill.py mutant
+```
+
+- La mutation est **en mémoire uniquement** (monkeypatch de
+  `rt.app._dispatch_lock` après chargement du module de tests) : aucun fichier
+  source n'est modifié sur disque, aucun réseau, stdlib seule.
+- Exit non-zéro si le mutant **survit** (protection F1 perdue) OU si la phase
+  contrôle échoue (vraie régression F1 dans l'arbre).
+- Le job CI **`receiver-tests`** (`.github/workflows/ci-gate.yaml`) exécute la
+  suite complète PUIS ce harnais à chaque push/PR : perte de la non-vacuité de
+  T1 ⇒ **CI rouge**.
+- One-liner pré-submit :
+  `python3 kubernetes/opencode/receiver-tests.py && python3 kubernetes/opencode/receiver-mutant-kill.py`.
 
 ### Exploitation et diagnostic
 
