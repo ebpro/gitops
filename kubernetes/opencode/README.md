@@ -278,7 +278,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 92 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 94 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 
 ### Flux d'un évènement
 
@@ -596,7 +596,7 @@ trou (`app.py` L82-203).
 ### Tests et génération
 
 ```bash
-# 92 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+# 94 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
 python3 kubernetes/opencode/receiver-tests.py
 
 # APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :
