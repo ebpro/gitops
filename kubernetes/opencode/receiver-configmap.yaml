@@ -55,6 +55,15 @@ data:
       * `POST /api/session/{id}/prompt` : `id` idempotent ("envoyer le même id
         retourne l'item original") -> id = `ops-<sequence_id>-dispatch`, un replay
         du webhook ne double jamais le travail.
+      * Worktrees par ticket (OPS-26, probes contrôlées v2.5.1, cleaned up) :
+        `GET /api/project` -> liste NUE `[{"id", "canonical", ...}]` ; `POST
+        /api/worktree` body `{projectID, name, branch}` — `branch` = ref EXISTANTE
+        checkoutée en DÉTACHÉ (ref inexistante -> `fatal: invalid reference`),
+        réponse NUE `{"directory": ...}` (PAS d'enveloppe data), et un `name` déjà
+        pris reçoit le suffixe `-2` (jamais d'erreur) -> toujours LIRE le directory
+        retourné ; `DELETE /api/worktree` `{projectID, directory, force}` -> 204,
+        supprime le worktree même sale, ne supprime JAMAIS les branches (d'où la
+        commande manuelle loggée + documentée au README pour `git branch -D`).
 
     Le ledger de FENÊTRE (dernier PATCH de card, compteurs de dispatch/h) ne PEUT
     PAS vivre dans `session.metadata` : le contrat mesuré (section B) dit que
@@ -211,7 +220,8 @@ data:
             directory = str(ctx.get("directory", ""))
             ticket_key = str(ctx.get("ticket_key", ""))
             card = render_card(machine, directory, state, cost_line(sess),
-                               public_link(cfg, machine, sid), ticket_key)
+                               public_link(cfg, machine, sid), ticket_key,
+                               worktree_dir=ctx.get("worktree_dir"))
             meta = cfg.ledger.get(sid, now)
             comment_uuid = _ensure_card(
                 plane, ctx.get("project_uuid"), ctx.get("wi_uuid"),
@@ -224,7 +234,50 @@ data:
             )
             LOG.info("session %s terminée (outcome=%s) -> carte mise à jour",
                      _short(sid), outcome)
+            # OPS-26 : cleanup du worktree isolé (best-effort, AC-3).
+            cleanup_worktree(ctx, LOG)
             self.remove(sid)
+
+
+    def cleanup_worktree(ctx: dict, logger) -> None:
+        """OPS-26 : supprime le worktree isolé d'un ticket terminé (AC-3).
+
+        Best-effort : DELETE force=true (mesuré : supprime même un worktree sale).
+        La BRANCHE git `agent/<KEY>` survit volontairement (l'API ne sait pas
+        supprimer une branche — mesuré) : la commande de cleanup manuel est
+        loggée ici ET documentée dans le README du receiver. Toute erreur est
+        loggée, jamais propagée : la veille ne doit jamais mourir sur le
+        nettoyage d'un worktree."""
+        wt = ctx.get("worktree_dir")
+        if not wt:
+            return
+        # La branche git suit le CODE HUMAIN du ticket (créé par le worker via
+        # `git switch -c agent/<code>`) — jamais un fragment d'uuid projet.
+        branch = ctx.get("code") or ctx.get("ticket_key")
+        pid = ctx.get("project_id")
+        if not pid:
+            logger.warning("worktree %s (ticket %s) sans projectID résolvable "
+                           "-> DELETE impossible, cleanup manuel requis",
+                           wt, ctx.get("ticket_key"))
+        else:
+            client = OpencodeClient(ctx["cfg"], ctx["transport"], ctx["base_url"],
+                                    ctx["password"])
+            try:
+                status = client.remove_worktree(pid, wt)
+                if status in (200, 204):
+                    logger.info("worktree removed %s (ticket %s)", wt,
+                                ctx.get("ticket_key"))
+                else:
+                    logger.warning("worktree removal status=%s for %s (ticket %s)",
+                                   status, wt, ctx.get("ticket_key"))
+            except Exception as exc:  # noqa: BLE001 — veille best-effort
+                logger.warning("worktree removal error for %s: %s: %s", wt,
+                               type(exc).__name__, exc)
+        # Cleanup git restant (manuel, documenté README §Isolation par ticket) :
+        logger.info("manual git cleanup for ticket %s: git -C %s branch -D agent/%s"
+                    " && git -C %s worktree prune",
+                    ctx.get("ticket_key"), ctx["directory"], branch,
+                    ctx["directory"])
 
 
     # --------------------------------------------------------------------------- #
@@ -269,6 +322,11 @@ data:
             # Veille fin-de-session : simple registre ici (AUCUN thread avant
             # serve() -> les tests unitaires ne lancent aucun thread).
             self.watcher = SessionWatcher()
+            # Cache (base_url, directory) -> projectID opencode (OPS-26). La table
+            # de projets d'un serveur est stable : un GET /api/project par process
+            # et par dépôt au pire. Jamais de cache NÉGATIF (un projet ajouté plus
+            # tard doit être résolvable sans redémarrer le pod).
+            self.project_ids = {}
 
 
     # --------------------------------------------------------------------------- #
@@ -441,6 +499,37 @@ data:
         if isinstance(extra, dict) and extra.get(machine):
             return str(extra[machine])
         return ""
+
+
+    # --------------------------------------------------------------------------- #
+    # OPS-26 : résolution du projectID opencode + isolation par ticket            #
+    # --------------------------------------------------------------------------- #
+    def resolve_project_id(client: "OpencodeClient", cfg: "Config",
+                           base_url: str, directory: str):
+        """Renvoie le projectID opencode d'un dépôt (route = `directory` du
+        routes.json), ou None si le serveur ne le connaît pas.
+
+        Comparaison sur `canonical` (mesuré v2.5.1) : c'est le chemin résolu par
+        le serveur, donc insensitive aux symlinks. Cache par (base_url,
+        directory) sur Config : un GET /api/project par process et par dépôt au
+        pire. AUCUN cache négatif (un projet ajouté sur le serveur doit être
+        résolvable sans redémarrer le pod)."""
+        target = str(directory).rstrip("/") or directory
+        cache_key = (base_url, target)
+        if cache_key in cfg.project_ids:
+            return cfg.project_ids[cache_key]
+        status, projects = client.list_projects()
+        if status != 200 or not isinstance(projects, list):
+            return None
+        for row in projects:
+            if not isinstance(row, dict):
+                continue
+            canon = row.get("canonical")
+            if isinstance(canon, str) and (canon.rstrip("/") or canon) == target \
+                    and row.get("id"):
+                cfg.project_ids[cache_key] = row["id"]
+                return row["id"]
+        return None
 
 
     # --------------------------------------------------------------------------- #
@@ -709,6 +798,56 @@ data:
         # EXCEPTION bornée : has_messages() ne lit que la PRÉSENCE de messages
         # (le compteur de la liste), jamais le contenu ni le transcript.
 
+        # --- OPS-26 : isolation par ticket (worktrees) -------------------------- #
+
+        def list_projects(self):
+            """GET /api/project. Forme mesurée v2.5.1 : liste NUE de dicts
+            {"id", "canonical", ...}. La forme enveloppée {"data": [...]} est
+            tolérée (défense maison, cf get_session)."""
+            status, body = self.t(
+                self.base_url + "/api/project", "GET", self._hdr(), None,
+                self.cfg.http_timeout,
+            )
+            parsed = _safe_json(body)
+            if status == 200 and isinstance(parsed, dict) \
+                    and isinstance(parsed.get("data"), list):
+                parsed = parsed["data"]
+            return status, parsed
+
+        def create_worktree(self, project_id, name, branch="origin/main"):
+            """POST /api/worktree (probes OPS-26). `branch` est une ref EXISTANTE
+            checkoutée en détaché ; la réponse NUE porte le directory RÉEL (un name
+            déjà pris est suffixé -2 côté serveur -> ne jamais deviner le chemin,
+            toujours le lire ici)."""
+            payload = {"projectID": project_id, "name": name, "branch": branch}
+            status, body = self.t(
+                self.base_url + "/api/worktree",
+                "POST",
+                {**self._hdr(), "Content-Type": "application/json"},
+                json.dumps(payload).encode("utf-8"),
+                self.cfg.http_timeout,
+            )
+            parsed = _safe_json(body)
+            if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+                parsed = parsed["data"]
+            return status, parsed
+
+        def remove_worktree(self, project_id, directory):
+            """DELETE /api/worktree (probes OPS-26) : force=true supprime même un
+            worktree sale. Ne supprime JAMAIS la branche git (mesuré) -> cleanup
+            branche = commande manuelle documentée (README OPS-26). Retourne le
+            statut brut (404 si déjà supprimé : best-effort pour l'appelant)."""
+            payload = {"projectID": project_id, "directory": directory,
+                       "force": True}
+            status, _ = self.t(
+                self.base_url + "/api/worktree",
+                "DELETE",
+                {**self._hdr(), "Content-Type": "application/json"},
+                json.dumps(payload).encode("utf-8"),
+                self.cfg.http_timeout,
+            )
+            return status
+
 
     def _safe_json(body: bytes):
         if not body:
@@ -733,18 +872,25 @@ data:
         return "ses_" + digest[:22]
 
 
-    def render_card(machine, directory, state, cost_info, public_link, ticket_key) -> str:
-        """Card Plane : HTML de 6 lignes max (li). Aucune credential, aucun token,
+    def render_card(machine, directory, state, cost_info, public_link, ticket_key,
+                    worktree_dir=None) -> str:
+        """Card Plane : HTML de 7 lignes max (li). Aucune credential, aucun token,
         aucun transcript. `cost_info` est déjà une chaîne pré-formatée (numbers).
         Sur la ligne `lien`, un deep-link session (contient `/server/`) reçoit un
-        libellé court « ouvrir la session » (href intact) ; sinon l'URL brute."""
+        libellé court « ouvrir la session » (href intact) ; sinon l'URL brute.
+        `worktree_dir` (OPS-26) : dossier isolé du worktree du ticket — remplace
+        la ligne `dossier` quand présent (le clone partagé n'est plus le cwd de
+        travail d'un dispatch neuf)."""
         if "/server/" in str(public_link):
             link_html = f"<a href=\"{_esc(public_link)}\">ouvrir la session</a>"
         else:
             link_html = f"<a href=\"{_esc(public_link)}\">{_esc(public_link)}</a>"
+        folder_line = (f"worktree&nbsp;: <code>{_esc(worktree_dir)}</code>"
+                       if worktree_dir
+                       else f"dossier&nbsp;: <code>{_esc(directory)}</code>")
         lines = [
             f"machine&nbsp;: <code>{_esc(machine)}</code>",
-            f"dossier&nbsp;: <code>{_esc(directory)}</code>",
+            folder_line,
             f"état&nbsp;: <strong>{_esc(state)}</strong>",
             f"dépense&nbsp;: {_esc(cost_info)}",
             f"lien&nbsp;: {link_html}",
@@ -1019,17 +1165,65 @@ data:
         prompted = bool(meta.get("prompted"))
         heal_dispatch = False  # self-heal du prompt initial : compte dans le cap 3/h
         resolved_code = None  # code humain du ticket, résolu une fois et réutilisé
+        project_id = None    # OPS-26 : projectID opencode (fresh dispatch seulement)
+        worktree_dir = None  # OPS-26 : worktree isolé du ticket (fresh seulement)
 
         if fresh:
             if not can_dispatch(meta, now):
                 LOG.info("cap 3/h atteint pour %s -> dispatch ignoré", ticket_key)
                 return Result(429, "dispatch-cap")
-            prompt_id = prompt_identity(ticket_key, event.sequence_id)
+            # OPS-26 : worktree isolé par ticket, FAIL-CLOSED. Deux dispatchs en
+            # parallèle -> deux worktrees (noms = codes humains, cf. plus bas).
+            # Un échec de
+            # résolution ou de création N'ÉTABLIT JAMAIS un repli silencieux sur
+            # le clone partagé — c'est précisément le défaut que ce ticket corrige.
+            project_id = resolve_project_id(oc, cfg, base, directory)
+            if not project_id:
+                LOG.error("projectID opencode introuvable pour %s (machine %s) "
+                          "-> échec FORT (fail-closed OPS-26)", directory, machine)
+                card = render_card(machine, directory,
+                                   "project introuvable sur le serveur opencode",
+                                   "- (fail-closed OPS-26)",
+                                   public_link(cfg, machine, ""), ticket_key)
+                _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
+                return Result(502, "no-project-id")
+            # Code humain D'ABORD : le worktree est nommé d'après lui (jamais un
+            # fragment d'uuid projet — contrat OPS-12 ; ticket_code retombe sur
+            # ticket_key, univoque, si l'identifier et la séquence sont inconnus).
             resolved_code = ticket_code(
                 plane, project_uuid, event.project_identifier,
                 event.sequence_id, ticket_key,
             )
-            prompt_text = _dispatch_prompt(ticket_key, directory, route, event,
+            # Convergence replay : un worktree du même ticket déjà créé dans la
+            # fenêtre ledger en mémoire est supprimé best-effort AVANT le POST —
+            # sinon le serveur suffixe -2 (mesuré) et laisse l'ancien orphelin.
+            prev_wt = meta.get("worktree_dir")
+            if prev_wt:
+                try:
+                    oc.remove_worktree(project_id, prev_wt)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("cleanup worktree précédent %s: %s", prev_wt,
+                                type(exc).__name__)
+            wt_status, wt = oc.create_worktree(
+                project_id, resolved_code or ticket_key)
+            if isinstance(wt, dict):
+                worktree_dir = wt.get("directory")
+            if wt_status not in (200, 201) or not worktree_dir:
+                LOG.error("create worktree %s -> HTTP %s -> échec FORT "
+                          "(fail-closed OPS-26)", ticket_key, wt_status)
+                card = render_card(machine, directory,
+                                   "création worktree impossible",
+                                   f"- (fail-closed OPS-26, HTTP {wt_status})",
+                                   public_link(cfg, machine, ""), ticket_key)
+                _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
+                return Result(502, "no-worktree")
+            # Persistance IMMÉDIATE du directory (avant create_session) : un échec
+            # avalé plus bas ne laisse alors jamais d'orphelin incourable dans la
+            # fenêtre suivante (le replay le nettoiera).
+            cfg.ledger.put(session_id, dict(meta, worktree_dir=worktree_dir), now)
+            work_dir = worktree_dir  # le travail se fait DANS le worktree
+            prompt_id = prompt_identity(ticket_key, event.sequence_id)
+            prompt_text = _dispatch_prompt(ticket_key, work_dir, route, event,
                                            code=resolved_code)
             title = session_title(
                 plane, project_uuid, wi_uuid, event.project_identifier,
@@ -1043,15 +1237,17 @@ data:
                 "plane_project_uuid": project_uuid,
                 "plane_workitem_uuid": wi_uuid,
                 "machine": machine,
-                "directory": directory,
+                "directory": work_dir,
+                "worktree_dir": worktree_dir,
+                "opencode_project_id": project_id,
                 "source": "ops-12-receiver",
             }
             cstatus, _ = oc.create_session(
-                session_id, directory, route.get("agent"), route.get("model"),
+                session_id, work_dir, route.get("agent"), route.get("model"),
                 bookkeeping, title=title,
             )
-            LOG.info("create session %s (machine %s) -> HTTP %s",
-                     _short(session_id), machine, cstatus)
+            LOG.info("create session %s (machine %s, worktree %s) -> HTTP %s",
+                     _short(session_id), machine, worktree_dir, cstatus)
             ledger_title = title
             # Statut du prompt LU : un 4xx (ex. id refusé) laisse prompted=False
             # pour que le self-heal de la branche updated rattrape au prochain event.
@@ -1063,6 +1259,8 @@ data:
                 cfg.watcher.register(_watch_ctx(
                     session_id, machine, directory, ticket_key, project_uuid,
                     wi_uuid, base, password, cfg, transport, now,
+                    project_id=project_id, worktree_dir=worktree_dir,
+                    code=resolved_code,
                 ))
         else:
             # Self-heal AVANT le throttle : un event trop rapproché ne doit pas
@@ -1084,10 +1282,19 @@ data:
                                        prompt_text):
                         prompted = True
                         heal_dispatch = True
+                        # OPS-26 : la session peut porter un worktree (fresh
+                        # dispatch antérieur dont le prompt n'a pas été délivré —
+                        # worktree_dir déjà persisté au ledger) -> le veilleur
+                        # doit le nettoyer à l'outcome terminal, sinon orphelin.
+                        heal_wt = meta.get("worktree_dir")
+                        heal_pid = (resolve_project_id(oc, cfg, base, directory)
+                                    if heal_wt else None)
                         cfg.watcher.register(_watch_ctx(
                             session_id, machine, directory, ticket_key,
                             project_uuid, wi_uuid, base, password, cfg, transport,
                             now,
+                            project_id=heal_pid, worktree_dir=heal_wt,
+                            code=resolved_code,
                         ))
                 # hm is None (état inconnu) -> rien, retry au prochain event.
             # Rate-limit des PATCH de card (>= 30 s entre deux updates d'une même
@@ -1126,7 +1333,8 @@ data:
         _, sess_now = oc.get_session(session_id)
         state = state_from(sess_now, has_perm)
         card = render_card(machine, directory, state, cost_line(sess_now),
-                           public_link(cfg, machine, session_id), ticket_key)
+                           public_link(cfg, machine, session_id), ticket_key,
+                           worktree_dir=worktree_dir)
 
         comment_uuid = _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
 
@@ -1144,6 +1352,7 @@ data:
                 "last_card": now,
                 "title": ledger_title,
                 "prompted": prompted,
+                "worktree_dir": worktree_dir or meta.get("worktree_dir"),
             },
             now,
         )
@@ -1151,10 +1360,14 @@ data:
 
 
     def _watch_ctx(session_id, machine, directory, ticket_key, project_uuid,
-                   wi_uuid, base_url, password, cfg, transport, now) -> dict:
+                   wi_uuid, base_url, password, cfg, transport, now,
+                   project_id=None, worktree_dir=None, code=None) -> dict:
         """Contexte de veille fin-de-session pour une session dispatchée. `password`
         n'est jamais loggé ni mis dans la carte (veille = même credential Basic que
-        le dispatch, en mémoire seulement)."""
+        le dispatch, en mémoire seulement). `project_id`/`worktree_dir` (OPS-26) :
+        cleanup du worktree isolé à l'outcome terminal ; absents sur le chemin
+        self-heal d'une session ANTÉRIEURE à OPS-26 -> cleanup skip. `code` :
+        code humain du ticket, pour le nom de branche du cleanup manuel."""
         return {
             "session_id": session_id,
             "machine": machine,
@@ -1167,6 +1380,9 @@ data:
             "cfg": cfg,
             "transport": transport,
             "registered_at": now,
+            "project_id": project_id,
+            "worktree_dir": worktree_dir,
+            "code": code,
         }
 
 
@@ -1214,7 +1430,11 @@ data:
             f"[dispatch] Ticket {code} — évènement Plane "
             f"« {event.event_type or 'update'} »{état}. Dépôt de travail : "
             f"{directory}. Relis le ticket sur Plane (workspace ebpro), prends-le en "
-            f"charge et produis la preuve attendue ; le merge reste HITL (humain)."
+            f"charge et produis la preuve attendue ; le merge reste HITL (humain). "
+            f"Isolation (OPS-26) : ce dépôt est un worktree git dédié à {code}, "
+            f"posé en détaché sur origin/main. AVANT tout commit, crée ta branche : "
+            f"git fetch origin main && git switch -c agent/{code} origin/main. "
+            f"Ne committe jamais sur la branche d'un autre ticket."
         )
 
 

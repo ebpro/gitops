@@ -58,6 +58,12 @@ class FakeTransport:
         self.prompt_status = None  # si posé, statut renvoyé par POST /prompt
         self.comments = []  # résultats de GET /comments/ (plus récents d'abord)
         self.plane_meta_down = False  # simule un échec des GET métadonnées Plane
+        # OPS-26 : /api/project + /api/worktree (formes mesurées v2.5.1)
+        self.projects = [{"id": "pid-ops-1",
+                          "canonical": "/mnt/hdd/home/bruno/gitops"}]
+        self.worktrees = {}  # leaf -> directory (état serveur simulé)
+        self.worktree_status = None  # si posé, statut renvoyé par POST worktree
+        self.worktree_deletes = []  # directories DELETE (dans l'ordre)
 
     def __call__(self, url, method, headers, data, timeout):
         self.calls.append((method, url, dict(headers), data))
@@ -108,6 +114,30 @@ class FakeTransport:
                 if isinstance(body, dict) and body.get("title"):
                     self.session_titles[sid] = body["title"]
             return 201, json.dumps({"id": sid}).encode()
+
+        # --- opencode : projets + worktrees (OPS-26) ------------------------ #
+        if url.endswith("/api/project") and method == "GET":
+            # Forme mesurée v2.5.1 : liste NUE [{"id", "canonical", ...}].
+            return 200, json.dumps(self.projects).encode()
+
+        if url.endswith("/api/worktree"):
+            if method == "POST":
+                if self.worktree_status is not None:
+                    return self.worktree_status, json.dumps(
+                        {"error": "worktree create failed"}).encode()
+                name = (body or {}).get("name", "")
+                # Comportement mesuré : un name déjà pris est suffixé -2
+                # (jamais d'erreur) — répliqué ici.
+                leaf = name if name not in self.worktrees else name + "-2"
+                directory = "/srv/wt/" + leaf
+                self.worktrees[leaf] = directory
+                return 200, json.dumps({"directory": directory}).encode()
+            if method == "DELETE":
+                directory = (body or {}).get("directory", "")
+                self.worktree_deletes.append(directory)
+                self.worktrees = {k: v for k, v in self.worktrees.items()
+                                  if v != directory}
+                return 204, b""
 
         # --- Plane ---------------------------------------------------------- #
         if "/comments/" in url:
@@ -190,6 +220,16 @@ class FakeTransport:
                     out.append(
                         json.loads(data.decode("utf-8")).get("comment_html", "")
                     )
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
+    def worktree_create_payloads(self):
+        out = []
+        for method, url, headers, data in self.calls:
+            if method == "POST" and url.endswith("/api/worktree") and data:
+                try:
+                    out.append(json.loads(data.decode("utf-8")))
                 except Exception:  # noqa: BLE001
                     pass
         return out
@@ -1136,6 +1176,191 @@ class WatcherTests(CfgFixture):
         self.assertIn("outcome succeeded", htmls[0])
         self.assertEqual(htmls[0].count("<li>"), 6)  # card toujours <= 6 lignes
         self.assertNotIn(sid, cfg.watcher.watched())
+
+
+class WorktreeIsolationTests(CfgFixture):
+    """OPS-26 : isolation par ticket (worktrees) — résolution projectID,
+    création fail-closed, propagation du directory, cleanup terminal."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"name": "In Progress"}}}
+
+    def test_fresh_dispatch_uses_dedicated_worktree(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        # worktree créé pour LE projet de la route, nommé d'après la clé
+        creates = ft.worktree_create_payloads()
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0]["projectID"], "pid-ops-1")
+        self.assertEqual(creates[0]["name"], "OPS-12")
+        self.assertEqual(creates[0]["branch"], "origin/main")
+        wt_dir = ft.worktrees["OPS-12"]
+        # la session et le prompt ciblent le worktree, PAS le clone partagé
+        sessions = ft.session_create_payloads()
+        self.assertEqual(sessions[0]["location"]["directory"], wt_dir)
+        self.assertEqual(sessions[0]["metadata"]["worktree_dir"], wt_dir)
+        self.assertEqual(sessions[0]["metadata"]["opencode_project_id"],
+                         "pid-ops-1")
+        prompts = ft.prompt_payloads()
+        self.assertIn(wt_dir, prompts[0]["text"])
+        self.assertIn("agent/OPS-12", prompts[0]["text"])
+        # card : ligne worktree à la place de dossier (toujours 6 lignes)
+        bodies = ft.plane_comment_bodies()
+        self.assertEqual(len(bodies), 1)
+        html = json.loads(bodies[0].decode("utf-8"))["comment_html"]
+        self.assertIn("worktree&nbsp;:", html)
+        self.assertNotIn("dossier&nbsp;:", html)
+        self.assertEqual(html.count("<li>"), 6)
+
+    def test_project_unresolved_fail_closed(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.projects = []  # le serveur ne connaît pas le dépôt de la route
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (502, "no-project-id"))
+        # AUCUNE session, AUCUN prompt, AUCUN worktree : jamais de repli
+        # silencieux sur le clone partagé (c'est le défaut que OPS-26 corrige).
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.prompt_payloads(), [])
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        bodies = ft.plane_comment_bodies()
+        self.assertTrue(bodies)
+        html = json.loads(bodies[0].decode("utf-8"))["comment_html"]
+        self.assertIn("introuvable", html)
+
+    def test_worktree_create_failure_fail_closed(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.worktree_status = 500
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (502, "no-worktree"))
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.prompt_payloads(), [])
+
+    def test_replay_fresh_deletes_previous_worktree(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        first = ft.worktrees["OPS-12"]
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.discard(sid)  # serveur sans la session -> branche fresh
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_020)
+        self.assertEqual(res.note, "ok")
+        # best-effort : l'ancien directory est supprimé AVANT le nouveau POST
+        self.assertIn(first, ft.worktree_deletes)
+        del_idx = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                       if m == "DELETE" and u.endswith("/api/worktree"))
+        post_idxs = [i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                     if m == "POST" and u.endswith("/api/worktree")]
+        self.assertEqual(len(post_idxs), 2)
+        self.assertLess(del_idx, post_idxs[1])
+        # name libéré par le DELETE -> le serveur réutilise OPS-12 (pas de -2)
+        self.assertEqual(ft.worktrees["OPS-12"], first)
+        self.assertEqual(len(ft.worktree_create_payloads()), 2)
+        # le ledger porte le NOUVEAU directory
+        meta = cfg.ledger.get(sid, 1_000_020)
+        self.assertEqual(meta.get("worktree_dir"), ft.worktrees["OPS-12"])
+
+    def test_watcher_terminal_cleans_worktree(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        wt = ft.worktrees["OPS-12"]
+        ft.session_outcomes[sid] = "succeeded"
+        cfg.watcher.step(now=1_000_015)
+        self.assertIn(wt, ft.worktree_deletes)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_selfheal_registration_has_no_worktree(self):
+        # session pré-existante (antérieure à OPS-26) : le ctx de veille ne
+        # porte PAS de worktree -> le cleanup terminal est un no-op.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "updated")
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        ft.session_outcomes[sid] = "succeeded"
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])
+
+    def test_selfheal_session_with_worktree_is_cleaned_on_terminal(self):
+        # Fresh dispatch dont le prompt initial a été REFUSÉ (HTTP 400) :
+        # worktree créé + worktree_dir persisté au ledger, mais pas de
+        # veilleur. L'évènement suivant (session existe, 0 message) renvoie
+        # le prompt et doit rattacher le veilleur AU worktree — sinon
+        # orphelin à l'outcome terminal.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.prompt_status = 400
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "ok")  # fresh : session créée, prompt refusé
+        wt = ft.worktrees["OPS-12"]
+        self.assertTrue(wt)
+        sid = app.derive_session_id("OPS-12")
+        self.assertNotIn(sid, cfg.watcher.watched())  # prompt refusé -> pas de veilleur
+        # Évènement suivant (> 30 s : hors throttle de carte) : prompt
+        # renvoyé (même id), veilleur rattaché AU worktree.
+        ft.prompt_status = None
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_040)
+        self.assertEqual(res.note, "updated")
+        self.assertIn(sid, cfg.watcher.watched())
+        # Outcome terminal -> DELETE du worktree (pas de repli partagé).
+        ft.session_outcomes[sid] = "succeeded"
+        cfg.watcher.step(now=1_000_060)
+        self.assertIn(wt, ft.worktree_deletes)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_resolve_project_id_cache_and_trailing_slash(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        oc = app.OpencodeClient(cfg, ft, "http://oc.test", "fake-pw")
+        pid = app.resolve_project_id(oc, cfg, "http://oc.test",
+                                     "/mnt/hdd/home/bruno/gitops/")
+        pid2 = app.resolve_project_id(oc, cfg, "http://oc.test",
+                                      "/mnt/hdd/home/bruno/gitops")
+        self.assertEqual(pid, "pid-ops-1")
+        self.assertEqual(pid, pid2)
+        gets = [u for m, u, _h, _d in ft.calls
+                if m == "GET" and u.endswith("/api/project")]
+        self.assertEqual(len(gets), 1)  # cache : un GET pour deux clés slash
+
+    def test_cleanup_worktree_missing_dir_is_noop(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ctx = {"ticket_key": "OPS-12",
+               "directory": "/mnt/hdd/home/bruno/gitops",
+               "base_url": "http://oc.test", "password": "fake-pw",
+               "cfg": cfg, "transport": ft, "project_id": "pid-ops-1"}
+        app.cleanup_worktree(ctx, app.LOG)  # pas de worktree_dir -> no-op
+        self.assertEqual(ft.calls, [])
+
+    def test_cleanup_worktree_transport_error_not_propagated(self):
+        cfg = self.make_cfg()
+
+        def boom(url, method, headers, data, timeout):
+            raise OSError("connection refused")
+
+        ctx = {"worktree_dir": "/srv/wt/OPS-12", "ticket_key": "OPS-12",
+               "directory": "/mnt/hdd/home/bruno/gitops",
+               "base_url": "http://oc.test", "password": "fake-pw",
+               "cfg": cfg, "transport": boom, "project_id": "pid-ops-1"}
+        app.cleanup_worktree(ctx, app.LOG)  # ne doit jamais lever
 
 
 if __name__ == "__main__":
