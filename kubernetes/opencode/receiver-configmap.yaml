@@ -109,6 +109,7 @@ data:
     # --------------------------------------------------------------------------- #
     WATCH_INTERVAL = 15.0  # s entre deux polls d'une même session
     WATCH_MAX_SECONDS = 21600.0  # 6 h : au-delà, la veille expire (retirée)
+    WATCH_MAX_EXTENSIONS = 2  # OPS-46 : prolongations bornées à l'expiration
     WATCH_MAX = 64  # nb max de sessions veillées simultanément
 
 
@@ -270,14 +271,52 @@ data:
                 except Exception as exc:  # noqa: BLE001 - une session ne bloque pas les autres
                     LOG.warning("watcher %s: %s", _short(sid), type(exc).__name__)
 
+        def _renew_or_abandon(self, ctx, sid, oc, now, raison):
+            """OPS-46 : prolongation bornée d'une veille expirée, puis abandon.
+
+            Factorise les chemins d'expiry NON destructifs (session vivante sans
+            outcome, état inconnu HTTP, descendance non terminale) : jamais de
+            cleanup_worktree ni de carte — le worktree est CONSERVÉ dans tous les
+            cas. Retourne True si la veille est prolongée, False si elle est
+            abandonnée (alors retirée du registre).
+            """
+            ext = int(ctx.get("extensions", 0))
+            if ext < WATCH_MAX_EXTENSIONS:
+                ctx["extensions"] = ext + 1
+                ctx["registered_at"] = now
+                LOG.warning("veille %s prolongée (%d/%d) — %s",
+                            _short(sid), ctx["extensions"], WATCH_MAX_EXTENSIONS,
+                            raison)
+                return True
+            # Cap atteint : escape hatch — on abandonne la veille SANS cleanup
+            # (worktree CONSERVÉ) et SANS toucher la carte (reste véridiquement
+            # « en cours »). Preuve best-effort, jamais fatale.
+            try:
+                hm = oc.has_messages(sid)
+            except Exception as exc:  # noqa: BLE001 - preuve best-effort
+                hm = None
+                LOG.warning("has_messages %s: %s", _short(sid), type(exc).__name__)
+            LOG.error("veille %s abandonnée après %d prolongations (cap %d) — %s "
+                      "(has_messages=%s), worktree %s CONSERVÉ (escape hatch "
+                      "documenté README)",
+                      _short(sid), ext, WATCH_MAX_EXTENSIONS, raison, hm,
+                      ctx.get("worktree_dir"))
+            self.remove(sid)
+            return False
+
         def _step_one(self, sid, ctx, cfg, now):
             cfg = cfg or ctx.get("cfg")
-            if (now - float(ctx.get("registered_at", now))) > WATCH_MAX_SECONDS:
-                LOG.warning("veille %s expirée (> %ss) -> retirée",
-                            _short(sid), int(WATCH_MAX_SECONDS))
-                self.remove(sid)
-                return
+            expired = (now - float(ctx.get("registered_at", now))) > WATCH_MAX_SECONDS
+            # OPS-46 : l'expiration ne préempte PLUS le probe — un dernier probe
+            # classifie la session (404 -> cleanup ; outcome terminal -> carte +
+            # cleanup ; vivante sans outcome -> prolongation bornée ou abandon).
+            # Seuls les appels sans cfg (aucun transport possible) gardent
+            # l'ancienne sémantique de retrait direct.
             if cfg is None:
+                if expired:
+                    LOG.warning("veille %s expirée (> %ss) -> retirée",
+                                _short(sid), int(WATCH_MAX_SECONDS))
+                    self.remove(sid)
                 return
             transport = ctx.get("transport") or http_transport
             password = ctx.get("password", "")
@@ -326,19 +365,52 @@ data:
                         LOG.warning("ledger sync worktree %s: %s", _short(sid),
                                     type(exc).__name__)
             if status == 404 or not isinstance(sess, dict):
-                LOG.info("session %s introuvable/illisible (HTTP %s) -> veille arrêtée",
-                         _short(sid), status)
+                # OPS-46 : le 404 est la PREUVE de mort de la session ; un corps
+                # illisible (status != 200, HTML ou JSON invalide) est un ÉTAT
+                # INCONNU (doctrine OPS-41 F2) — jamais destructif. À l'expiry :
+                # 404 -> cleanup conditionnel du worktree ; illisible ->
+                # prolongation bornée puis abandon (worktree CONSERVÉ). Hors
+                # expiry, comportement historique inchangé (retrait seul).
+                if expired:
+                    if status == 404:
+                        LOG.info("session %s morte (HTTP %s) à l'expiry -> "
+                                 "worktree nettoyé, veille arrêtée",
+                                 _short(sid), status)
+                        cleanup_worktree(ctx, LOG)
+                        self.remove(sid)
+                    else:
+                        self._renew_or_abandon(
+                            ctx, sid, oc, now,
+                            "état inconnu (HTTP %s) à l'expiry" % status)
+                    return
+                else:
+                    LOG.info("session %s introuvable/illisible (HTTP %s) -> veille "
+                             "arrêtée", _short(sid), status)
                 self.remove(sid)
                 return
             outcome = sess.get("outcome")
             if outcome is None:
-                return  # pas encore terminal : on continue de veiller, pas de PATCH
+                if not expired:
+                    return  # pas encore terminal : on continue de veiller
+                # OPS-46 : expiry d'une session VIVANTE sans outcome — jamais de
+                # cleanup à l'aveugle (la session l'utilise peut-être encore) :
+                # prolongation bornée, puis escape hatch documenté (README).
+                self._renew_or_abandon(ctx, sid, oc, now,
+                                       "session toujours vivante sans outcome")
+                return
             # OPS-42 : ne PAS clôturer (carte finale + cleanup worktree) tant que
             # la descendance (subagents via parentID) n'est pas elle aussi
             # terminée — défaut mesuré OPS-40/OPS-41 : worktree racé pendant que
             # les enfants tournaient encore, zéro commit atterri. Fail-safe :
-            # inconnu != terminal -> on veille encore (valve : WATCH_MAX_SECONDS).
+            # inconnu != terminal -> on veille encore (valve OPS-46 : prolongation
+            # bornée à l'expiry, plus de valve WATCH_MAX_SECONDS aveugle depuis la
+            # sonde finale).
             if not tree_all_terminal(oc, sid):
+                if expired:
+                    self._renew_or_abandon(ctx, sid, oc, now,
+                                           "outcome terminal, descendance non "
+                                           "terminale")
+                    return
                 LOG.info("session %s terminée (outcome=%s) mais descendance "
                          "active/inconnue -> on veille encore",
                          _short(sid), outcome)
