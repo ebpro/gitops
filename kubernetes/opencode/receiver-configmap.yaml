@@ -1077,7 +1077,7 @@ data:
         relisible — cf docstring — ce dict n'est que l'état « jamais vu » ; le
         ledger réel est le store en mémoire `Ledger`.)"""
         return {"plane_comment_uuid": None, "dispatches": [], "last_card": 0,
-                "prompted": False, "title": None}
+                "prompted": False, "title": None, "unknown_streak": 0}
 
 
     def _dispatches_in_window(meta, now) -> int:
@@ -1229,6 +1229,35 @@ data:
             self.note = note
 
 
+    # --------------------------------------------------------------------------- #
+    # OPS-45 : escalade d'observabilité — état inconnu persistant                   #
+    # --------------------------------------------------------------------------- #
+    UNKNOWN_STREAK_ESCALATE = 5  # >= N inconnus CONSÉCUTIFS -> ERROR + note distincte
+
+
+    def _ack_unknown(cfg, session_id, meta, now, reason) -> Result:
+        """Ack 202 d'un état INCONNU avec série d'inconnus consécutifs par session.
+
+        Le fail-closed OPS-41 est INTACT : toujours 202, jamais de suppression ni
+        de recréation de worktree/session. La série (tous modes d'inconnu
+        confondus : 5xx, exception transport, corps non-dict) vit dans le ledger
+        et n'est lue/modifiée QUE sous `_dispatch_lock` (appelé depuis
+        handle_event). Best-effort assumé : le bornage défensif >512 entrées du
+        ledger peut perdre la série — c'est de l'observabilité, pas du fail-closed.
+        L'escalade se déclenche sur CHAQUE évènement >= N (pas une seule fois).
+        Remise à 0 dès que l'état est connu de nouveau (cf. handle_event)."""
+        streak = int(meta.get("unknown_streak") or 0) + 1
+        cfg.ledger.put(session_id, dict(meta, unknown_streak=streak), now)
+        if streak >= UNKNOWN_STREAK_ESCALATE:
+            LOG.error("get_session %s -> %s : état inconnu %d fois de suite "
+                      "(>= %d) -> ack persistant",
+                      _short(session_id), reason, streak, UNKNOWN_STREAK_ESCALATE)
+            return Result(202, "session-state-unknown-persistent")
+        LOG.warning("get_session %s -> %s : état inconnu, série %d/%d -> ack",
+                    _short(session_id), reason, streak, UNKNOWN_STREAK_ESCALATE)
+        return Result(202, "session-state-unknown")
+
+
     def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result:
         """Chemin complet. `transport` injectable. Ne lève jamais vers le handler :
         toute anomalie devient un Result + log sans secret."""
@@ -1302,17 +1331,22 @@ data:
             try:
                 gstatus, session = oc.get_session(session_id)
             except Exception as exc:  # noqa: BLE001 - transport : état inconnu, on ack
-                LOG.warning("get_session %s -> exception %s : état inconnu, ack",
-                            _short(session_id), type(exc).__name__)
-                return Result(202, "session-state-unknown")
+                # OPS-45 : ack + série d'inconnus consécutifs (escalade visible).
+                return _ack_unknown(cfg, session_id, meta, now,
+                                    "exception " + type(exc).__name__)
             if gstatus == 404:
                 fresh = True  # le serveur l'a dit 404 : convergence replay autorisé
             elif gstatus == 200 and isinstance(session, dict):
                 fresh = False  # session existante : chemin update
             else:
-                LOG.warning("get_session %s -> HTTP %s : état inconnu, ack",
-                            _short(session_id), gstatus)
-                return Result(202, "session-state-unknown")
+                return _ack_unknown(cfg, session_id, meta, now,
+                                    "HTTP " + str(gstatus))
+            # OPS-45 : état CONNU -> la série d'inconnus repart à zéro, immédiat
+            # (avant tout retour anticipé : cap 429, 502, throttled). Le put final
+            # de succès, qui omet la clé, reste une seconde remise à zéro naturelle.
+            if meta.get("unknown_streak"):
+                meta = dict(meta, unknown_streak=0)
+                cfg.ledger.put(session_id, meta, now)
             existing_comment = meta.get("plane_comment_uuid")
             ledger_title = meta.get("title")
             prompted = bool(meta.get("prompted"))
