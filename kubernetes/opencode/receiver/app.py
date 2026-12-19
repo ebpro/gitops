@@ -279,12 +279,25 @@ class SessionWatcher:
                     server_dir = top
             if server_dir and server_dir != ctx.get("worktree_dir"):
                 ctx["worktree_dir"] = server_dir
+                # OPS-44 : le RMW ledger est sérialisé sous le verrou de
+                # session — le MÊME que handle_event — avec RELECTURE À
+                # L'INTÉRIEUR du verrou. Sans ça, un dispatch concurrent qui
+                # écrit entre notre get et notre put est ÉCRASÉ : la copie
+                # `dict(meta, ...)` repart d'un snapshot antérieur et perd
+                # prompted/title/plane_comment_uuid/last_card/dispatches
+                # (cap 3/h sous-compté, carte finale perdue). Ordre de
+                # verrouillage ABSOLU : _dispatch_lock AVANT
+                # SessionWatcher._lock, jamais l'inverse — step() relâche
+                # self._lock avant _step_one, donc on ne le détient pas ici.
+                # Best-effort conservé : exception loggée, jamais propagée.
                 try:
-                    meta = cfg.ledger.get(sid, now)
-                    if isinstance(meta, dict) and \
-                            meta.get("worktree_dir") != server_dir:
-                        cfg.ledger.put(sid, dict(meta, worktree_dir=server_dir),
-                                       now)
+                    with _dispatch_lock(sid):
+                        meta = cfg.ledger.get(sid, now)
+                        if isinstance(meta, dict) and \
+                                meta.get("worktree_dir") != server_dir:
+                            cfg.ledger.put(sid,
+                                           dict(meta, worktree_dir=server_dir),
+                                           now)
                 except Exception as exc:  # noqa: BLE001 - best-effort
                     LOG.warning("ledger sync worktree %s: %s", _short(sid),
                                 type(exc).__name__)
@@ -326,11 +339,22 @@ class SessionWatcher:
             plane, ctx.get("project_uuid"), ctx.get("wi_uuid"),
             meta.get("plane_comment_uuid"), card,
         )
-        cfg.ledger.put(
-            sid,
-            dict(meta, plane_comment_uuid=comment_uuid, last_card=now),
-            now,
-        )
+        # OPS-44 : chemin terminal — le CAS LE PLUS CRITIQUE (carte fraîche +
+        # dispatch concurrent). _ensure_card (HTTP Plane) reste HORS verrou ;
+        # seul le RMW final est sérialisé sous _dispatch_lock avec RELECTURE
+        # FRAÎCHE à l'intérieur : on ne merge que plane_comment_uuid +
+        # last_card, sans écraser le travail écrit entre-temps par
+        # handle_event (dispatches/prompted/title/worktree_dir/ticket_key).
+        # Une exception ledger remonte à step() qui la loggue (best-effort,
+        # jamais propagée au handler) — la session reste alors veillée et le
+        # RMW est réessayé au tour suivant.
+        with _dispatch_lock(sid):
+            cur = cfg.ledger.get(sid, now)
+            cfg.ledger.put(
+                sid,
+                dict(cur, plane_comment_uuid=comment_uuid, last_card=now),
+                now,
+            )
         LOG.info("session %s terminée (outcome=%s) -> carte mise à jour",
                  _short(sid), outcome)
         # OPS-26 : cleanup du worktree isolé (best-effort, AC-3).
@@ -1524,34 +1548,51 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
                              _short(session_id), tstatus)
                     ledger_title = title
 
-    # État courant pour la card.
-    has_perm = oc.pending_permissions(session_id)
-    _, sess_now = oc.get_session(session_id)
-    state = state_from(sess_now, has_perm)
-    card = render_card(machine, directory, state, cost_line(sess_now),
-                       public_link(cfg, machine, session_id), ticket_key,
-                       worktree_dir=worktree_dir)
+        # OPS-44 : le hold du verrou de session s'étend JUSQU'AU PUT FINAL —
+        # un seul hold continu. Ferme deux races :
+        # (a) sous-comptage du cap 3/h — un RMW du veilleur (resync worktree
+        #     ou carte terminale) qui écrit entre notre get et notre put
+        #     voyait sa fenêtre écrasée par le snapshot `meta` d'avant ;
+        # (b) lost-update inverse — notre put final écrasant de tels RMW.
+        # Les HTTP de card (pending_permissions/get_session/_ensure_card)
+        # sous verrou sont ACCEPTÉS : le hold existant contient déjà du HTTP
+        # (create_worktree/create_session/prompt), le verrou est PAR SESSION,
+        # pas de nouvelle classe de deadlock. Ordre absolu inchangé :
+        # _dispatch_lock AVANT SessionWatcher._lock, jamais l'inverse.
+        # État courant pour la card.
+        has_perm = oc.pending_permissions(session_id)
+        _, sess_now = oc.get_session(session_id)
+        state = state_from(sess_now, has_perm)
+        card = render_card(machine, directory, state, cost_line(sess_now),
+                           public_link(cfg, machine, session_id), ticket_key,
+                           worktree_dir=worktree_dir)
 
-    comment_uuid = _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
+        comment_uuid = _ensure_card(plane, project_uuid, wi_uuid,
+                                    existing_comment, card)
 
-    # Persistance des fenêtres en mémoire (liste bornée à la fenêtre glissante).
-    disp = [d for d in (meta.get("dispatches") or [])
-            if (now - float(d)) < DISPATCH_WINDOW]
-    if fresh or heal_dispatch:
-        disp.append(now)
-    cfg.ledger.put(
-        session_id,
-        {
-            "ticket_key": ticket_key,
-            "plane_comment_uuid": comment_uuid,
-            "dispatches": disp,
-            "last_card": now,
-            "title": ledger_title,
-            "prompted": prompted,
-            "worktree_dir": worktree_dir or meta.get("worktree_dir"),
-        },
-        now,
-    )
+        # Persistance des fenêtres en mémoire (liste bornée à la fenêtre
+        # glissante). OPS-44 : relecture FRAÎCHE sous verrou pour le merge —
+        # le jeu de clés écrit est INCHANGÉ ; seuls `dispatches` (filtrage de
+        # la fenêtre glissante) et le repli `worktree_dir` se source depuis
+        # cet état frais, jamais depuis le snapshot `meta` lu avant les HTTP.
+        cur = cfg.ledger.get(session_id, now)
+        disp = [d for d in (cur.get("dispatches") or [])
+                if (now - float(d)) < DISPATCH_WINDOW]
+        if fresh or heal_dispatch:
+            disp.append(now)
+        cfg.ledger.put(
+            session_id,
+            {
+                "ticket_key": ticket_key,
+                "plane_comment_uuid": comment_uuid,
+                "dispatches": disp,
+                "last_card": now,
+                "title": ledger_title,
+                "prompted": prompted,
+                "worktree_dir": worktree_dir or cur.get("worktree_dir"),
+            },
+            now,
+        )
     return Result(200, "ok" if fresh else "updated")
 
 
