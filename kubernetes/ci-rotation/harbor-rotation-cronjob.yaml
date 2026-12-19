@@ -1,6 +1,8 @@
-# PR-4 (DRAFT): bleu/vert Harbor robot — MERVEILLE D'ARGENT, non merge-ready par conception:
-# suspend: true + conditions de merge humaines listees dans la PR. Ne jamais activer sans
-# la validation sandbox (assertions listees au corps de PR).
+# PR-4: bleu/vert Harbor robot. Active par OPS-48 (suspend: false) apres Gate 1 sandbox
+# (5/5 assertions, Harbor v2.15.2). Rulings OPS-48: fan-out GitHub = branche A (manuel, ce
+# job n'appelle jamais GitHub); REVOKE_OLD=false (ancien robot conserve); verrou
+# secret/rotation/state-harbor ensemence hors-git (pattern PR-1); robot actif gha-ci (id=24,
+# project-level, duration=-1) resolu via ghaCiRobotId stocke dans secret/harbor.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -11,7 +13,7 @@ metadata:
     app.kubernetes.io/component: harbor-rotation
 spec:
   schedule: "17 5 * * 1"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3

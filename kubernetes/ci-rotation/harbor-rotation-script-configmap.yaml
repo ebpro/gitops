@@ -1,5 +1,5 @@
-# PR-4 (DRAFT, non merge-ready by design: cronjob ships suspend=true): script bleu/vert
-# Harbor robot. Semantique des routes verrouillee par la note G-A (spec du tag v2.15.2).
+# PR-4: script bleu/vert Harbor robot. Semantique des routes verrouillee par la note G-A
+# (spec du tag v2.15.2). Active par OPS-48 (suspend=false) apres Gate 1 sandbox (Harbor v2.15.2).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,13 +11,14 @@ metadata:
 data:
   rotate_harbor.py: |-
     #!/usr/bin/env python3
-    """ci-rotation / Harbor robot blue-green rotation (PR-4, DRAFT: merge is a human gate).
+    """ci-rotation / Harbor robot blue-green rotation (PR-4; activated by OPS-48).
 
     Sequence (blueprint D2, adapted to Harbor 2.15.2 per G-A note):
       1. Vault AppRole login (ci-rotation).
       2. Read secret/harbor: admin creds + active robot (ghaCiRobotName/ghaCiRobotSecret).
-      3. GET /api/v2.0/robots -> locate active robot id -> GET robot -> COPY permissions.
-      4. POST /api/v2.0/robots {name: robot$<target>-<ts>, level: project, duration: 90,
+      3. GET /api/v2.0/robots/{ghaCiRobotId} (id seeded in Vault; Harbor 2.15.2 list omits
+         project-level robots) -> COPY permissions from the fetched robot.
+      4. POST /api/v2.0/robots {name: <target>-<ts> (BARE, no robot$ prefix), level: project, duration: 90,
          permissions: copied} -> 201 returns the new raw secret ONCE (swagger RobotCreated).
       5. Vault RMW of the FULL secret/harbor map (W lesson): only ghaCiRobotName/
          ghaCiRobotSecret replaced; adminUsername/adminPassword and any unknown keys
@@ -47,6 +48,7 @@ data:
     HARBOR_SECRET_PATH = os.getenv("VAULT_HARBOR_PATH", "secret/data/harbor")
     NAME_KEY = os.getenv("ROBOT_NAME_KEY", "ghaCiRobotName")
     SEC_KEY = os.getenv("ROBOT_SECRET_KEY", "ghaCiRobotSecret")
+    ID_KEY = os.getenv("ROBOT_ID_KEY", "ghaCiRobotId")
     PREFIX = os.getenv("ROBOT_PREFIX", "ci")
     DURATION_DAYS = int(os.getenv("ROBOT_DURATION_DAYS", "90"))
     REVOKE = os.getenv("REVOKE_OLD", "false").lower() == "true"
@@ -168,20 +170,27 @@ data:
             admin_u = hmap.get("adminUsername") or "admin"
             hdrs = harbor_admin(admin_u, hmap["adminPassword"])
             active = hmap.get(NAME_KEY, "")
-
-            st, rl = http(HARBOR + "/api/v2.0/robots?page_size=100", "GET", hdrs)
-            robots = rl if isinstance(rl, list) else []
-            cur = next((r for r in robots if r.get("name") == active), None) if active else None
-            if cur is None:
-                log("ERROR", "ALERT ci-rotation active robot '" + str(active) + "' not found in Harbor")
+            active_id = hmap.get(ID_KEY, "")
+            if not active_id:
+                log("ERROR", "ALERT ci-rotation no " + ID_KEY + " in Vault -- cannot resolve active robot")
                 return 1
-            st, per = http(HARBOR + "/api/v2.0/robots/" + str(cur["id"]), "GET", hdrs)
-            permissions = per.get("permissions") or []
-            if st != 200 or not permissions:
-                log("ERROR", "ALERT ci-rotation cannot copy permissions from active robot http=" + str(st))
+            # Resolve the active robot by its Vault-stored id. Harbor 2.15.2's list endpoint
+            # (/api/v2.0/robots) omits project-level robots, so a name-based list lookup cannot
+            # find them; the stored id is the only reliable lookup (OPS-48 finding).
+            st, cur = http(HARBOR + "/api/v2.0/robots/" + str(active_id), "GET", hdrs)
+            if st != 200 or not isinstance(cur, dict):
+                log("ERROR", "ALERT ci-rotation active robot id=" + str(active_id) + " not found in Harbor http=" + str(st))
+                return 1
+            if active and cur.get("name") != active:
+                log("WARN", "ci-rotation stored " + NAME_KEY + " '" + str(active) + "' != Harbor name '" + str(cur.get("name")) + "' for id=" + str(active_id) + " (proceeding with id)")
+            permissions = cur.get("permissions") or []
+            if not permissions:
+                log("ERROR", "ALERT ci-rotation active robot id=" + str(active_id) + " has no permissions to copy")
                 return 1
 
-            target = "robot$" + PREFIX + "-alt-" + time.strftime("%Y%m%d%H%M", time.gmtime())
+            # Bare name (no "robot$" prefix): Harbor renders project-level robot names as
+            # robot$<project>+<name>; posting the rendered name is rejected with 400 (OPS-48).
+            target = PREFIX + "-alt-" + time.strftime("%Y%m%d%H%M", time.gmtime())
             st, created = http(HARBOR + "/api/v2.0/robots", "POST", hdrs, {
                 "name": target, "description": "ci-rotation PR-4 blue/green",
                 "level": cur.get("level", "project"), "duration": DURATION_DAYS,
@@ -189,6 +198,7 @@ data:
             })
             new_secret = created.get("secret") or ""
             new_name = created.get("name") or ""
+            new_id = created.get("id")
             if st not in (200, 201) or not new_secret or not new_name:
                 log("ERROR", "ALERT ci-rotation robot creation failed http=" + str(st))
                 return 1
@@ -197,6 +207,10 @@ data:
             newmap = dict(hmap)  # RMW full map: unknown keys preserved verbatim
             newmap[NAME_KEY] = new_name
             newmap[SEC_KEY] = new_secret
+            if new_id is not None:
+                newmap[ID_KEY] = str(new_id)  # keep the stored id in sync for the next rotation
+            else:
+                log("WARN", "ci-rotation Harbor create response omitted 'id' -- " + ID_KEY + " left stale (rotation succeeded; next run clones from the previous id)")
             okw, stw = kv_write(tok, HARBOR_SECRET_PATH, newmap)
             if not okw:
                 log("ERROR", "ALERT ci-rotation Vault RMW failed http=" + str(stw) + " -- robot " + new_name + " orphans (no revocation)")
