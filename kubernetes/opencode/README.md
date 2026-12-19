@@ -79,6 +79,7 @@ operations and are intentionally not managed by ArgoCD:
 | `deployment.yaml` | The `opencode web` server (Recreate strategy, RWO PVC) |
 | `service.yaml` | ClusterIP :4096 |
 | `ingress.yaml` | Traefik IngressRoute + oauth2-proxy ForwardAuth (SSO) |
+| `ingress-hosts.yaml` | Routes par hôte (lsis-1/lsis-2/pcgpu) — `opencode serve` par machine, routage Traefik par `Host()`, même fwd-auth SSO ; pair par hôte via `opencode pair --url https://<hote>.ebruno.fr` |
 
 ## Runbook migration V2 (2026-12)
 
@@ -134,6 +135,36 @@ repo GitHub privé `ebpro/opencode-config` (clone de référence hôte :
 - **S7 — Phase 2 (hors commit).** Worker arm64 `lima-k3s-agent` +
   NetworkPolicies egress.
 - **S8 — Soak 30 j** puis décommissionnement des services hôtes.
+
+### Statut d'avancement (2026-12-19)
+
+- **S1–S6 : TERMINÉS** (tout mesuré 2026-12-19). Pod `opencode-74798c586f-*`
+  Running depuis le 2026-12-14T21:08Z, 0 restart, image pinnée `46c451c`.
+  PVC `/data` = 8.8G ; DB adoptée : `session_v2` = 2795 + table legacy
+  `session` = 1997 (master hôte = 1494 ; écart cohérent adoption + import
+  lsis-1 + sessions créées par le receiver, non confirmé forensiquement).
+  `auth.json` + `mcp-auth.json` présents. ESO `opencode-secrets` Ready=True,
+  11 clés, **sans `qwenKey`**. SSO → 302 Keycloak. Auth serveur Basic
+  (`service.json`) → `/api/info` 200, version 2.5.1. Chaîne
+  receiver → pod (svc DNS + cred `opencode-dispatch/pod`) → 200 v2.5.1.
+  Provider `ouranos1` → litellm → SLURM : complétion réelle « PONG » en
+  0.37 s (32 tokens).
+- **S7 — phase 2 : DIFFÉRÉ structurellement.** Pas d'agent Woodpecker arm64 ;
+  builder kaniko amd64-only ; `github-mcp-server` de la config partagée est un
+  ELF x86-64. Le worker `lima-k3s-agent` n'entre en phase 2 qu'avec un image
+  multi-arch réel.
+- **S8 — REQUALIFIÉ « garder le pod chaud » (standby chaud), arbitrage humain
+  2026-12-19.** Le pod reste `replicas: 1` **sans route** : le modèle en
+  service est la flotte multi-machines de la lane receiver (OPS-12), dont
+  `routes.json` ne pointe nulle part vers `pod` (OPS → `lsis-2` serveur hôte
+  :4097 unité système, GPU → `pcgpu` relais). Le « décommissionnement des
+  services hôtes » n'a plus de sens tel que cadré : l'héberge `compute-lsis-2`
+  est devenu la machine `lsis-2` de la flotte. Une bascule de routage par
+  projet vers le pod reste possible à tout moment (edit `routes.json` +
+  push HITL) — la chaîne receiver → pod est prouvée de bout en bout.
+- **Annexes HITL ouvertes** : purge `qwenKey` de la feuille Vault
+  `secret/opencode` (côté K8s déjà prouvé propre) ; clé virtuelle litellm
+  scopée pour le laptop (jamais la master key).
 
 > **Note config V1/V2 :** la config V1 de `opencode-config` est lue telle
 > quelle par V2 (normalisation mémoire) ; une conversion native optionnelle
@@ -247,7 +278,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 66 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 94 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 | `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
@@ -467,7 +498,12 @@ Désormais chaque dispatch **fresh** crée un worktree git dédié :
 5. **Replay** : la fraîcheur ne se déclenche que sur un **404 EXPLICITE** du
    `GET /api/session/<id>` (OPS-41 F2) — tout autre état serveur (5xx, timeout,
    corps illisible) → ack `202 session-state-unknown`, l'ANCIEN worktree n'est
-   jamais supprimé, nouvel essai au prochain évènement. Sur 404 explicite,
+   jamais supprimé, nouvel essai au prochain évènement. OPS-45 : au-delà de
+   **5 évènements inconnus CONSÉCUTIFS** pour la même session (tous modes
+   confondus), l'ack devient `202 session-state-unknown-persistent` avec un
+   `LOG.error` — le fail-closed est inchangé (toujours ack 202, jamais de
+   DELETE/recréation), seule l'observabilité escalade ; la série repart à zéro
+   dès que l'état est connu de nouveau. Sur 404 explicite,
    l'ancien worktree (lu du ledger) est supprimé best-effort AVANT le POST de
    création — sinon le `-2` du serveur laisse l'ancien orphelin. Deux webhooks
    concurrents du même ticket sont sérialisés par un verrou de dispatch par
@@ -561,7 +597,7 @@ trou (`app.py` L82-203).
 ### Tests et génération
 
 ```bash
-# 76 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+# 94 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
 python3 kubernetes/opencode/receiver-tests.py
 
 # APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :
@@ -637,6 +673,8 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `watcher plein (64) -> session <ses> non veillée` | registre saturé |
 | `veille <ses> expirée (> 21600s) -> retirée` | plafond 6 h |
 | `session <ses> introuvable/illisible (HTTP 404) -> veille arrêtée` | session supprimée côté serveur |
+| `get_session <ses> -> <raison> : état inconnu, série n/5 -> ack` | ack `202 session-state-unknown` (OPS-45 : compteur de série consécutif par session, tous modes confondus) |
+| `get_session <ses> -> <raison> : état inconnu N fois de suite (>= 5) -> ack persistant` | ≥ 5 inconnus consécutifs (OPS-45) → ack `202 session-state-unknown-persistent`, re-déclenché à CHAQUE évènement au-delà de N ; la série se remet à 0 dès l'état connu |
 
 **401 en boucle** = `planeWebhookSecret` désaligné entre ses trois états : le
 webhook Plane (source de vérité), l'entrée gopass, la feuille Vault

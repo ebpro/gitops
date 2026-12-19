@@ -88,12 +88,98 @@ WATCH_MAX_SECONDS = 21600.0  # 6 h : au-delà, la veille expire (retirée)
 WATCH_MAX = 64  # nb max de sessions veillées simultanément
 
 
+def tree_all_terminal(client, session_id) -> bool:
+    """OPS-42 : TOUT l'arbre (session veillée + descendance via parentID)
+    est-il terminal ?
+
+    Défaut mesuré OPS-40/OPS-41 : la carte finale + le cleanup worktree
+    partaient dès l'outcome du PARENT, pendant que les subagents (sessions
+    enfants, parentID = id du parent) tournaient encore -> worktree racé
+    sous les pieds des enfants, zéro commit atterri.
+
+    FAIL-SAFE : inconnu != terminal. Énumération impossible (status != 200,
+    corps illisible), enfant illisible ou outcome invérifiable -> False :
+    on continue de veiller, jamais de reap ni de carte finale. Seule la
+    valve WATCH_MAX_SECONDS (expiry) peut retirer une veille bloquée.
+
+    SENTINEL RACINE : le serveur RETIENT prouvablement les sessions
+    terminales (le GET du parent vient de renvoyer 200 + outcome) ; une
+    liste SANS la racine est scopée/paginée/mal formée -> découverte de la
+    descendance non fiable -> False (sur-bloquer est la direction
+    sanctionnée, expiry est la valve). Forme live supposée (contrat SDK :
+    GET /session énumère TOUTES les sessions y compris terminales, chaque
+    Session porte parentID) — NON sondée sur le v2.5.1 déployé ; le
+    sentinel + les logs sont le mécanisme de détection en production.
+
+    Un enfant SANS clé "outcome" dans la liste rend la forme ambiguë :
+    GET /api/session/<id> fait alors autorité pour cet enfant. Même contrat
+    que state_from : outcome non-None => terminal. ENFANT 404 = DISPARU,
+    pas inconnu : une session élagagée/supprimée ne peut plus tourner ;
+    avant OPS-42 le 404 bloquait la veille jusqu'à la valve expiry, qui
+    retire SANS carte finale ni cleanup worktree (régression de cleanup).
+    404 est le seul statut signifiant « absence connue » -> traité
+    terminal, mais la descendance listée sous cet enfant est toujours
+    parcourue."""
+    status, sessions = client.list_sessions()
+    if status != 200 or not isinstance(sessions, list):
+        return False  # inconnu != terminal
+    # Sentinel racine : la session veillée DOIT figurer dans la liste.
+    root_present = any(isinstance(i, dict) and i.get("id") == session_id
+                       for i in sessions)
+    if not root_present:
+        LOG.warning("liste de sessions sans la session racine %s -> forme "
+                    "inattendue, fail-safe (on veille encore)",
+                    _short(session_id))
+        return False
+    children = {}
+    for item in sessions:
+        if isinstance(item, dict) and item.get("parentID"):
+            children.setdefault(item["parentID"], []).append(item)
+    seen = {session_id}  # cycle-safe : chaque id n'est traité qu'une fois
+    queue = list(children.get(session_id, []))  # BFS depuis la racine
+    while queue:
+        item = queue.pop(0)
+        if not isinstance(item, dict):
+            return False  # entrée illisible : outcome invérifiable
+        cid = item.get("id")
+        if not cid:
+            return False  # enfant sans id : GET autoritaire impossible
+        if cid in seen:
+            continue  # cycle (ex. parent <-> enfant) : déjà traité
+        seen.add(cid)
+        if "outcome" not in item:
+            # Forme de liste ambiguë pour cet enfant : le GET fait autorité.
+            gstatus, sess = client.get_session(cid)
+            if gstatus == 404:
+                # Session enfant DISPARUE (élagagée/supprimée) : absence
+                # connue, elle ne peut plus tourner -> traitée terminal.
+                # Mais ses propres enfants listés doivent encore être
+                # parcourus.
+                LOG.info("enfant %s 404 -> disparu, traité terminal",
+                         _short(cid))
+                queue.extend(children.get(cid, []))
+                continue
+            if gstatus != 200 or not isinstance(sess, dict) \
+                    or "outcome" not in sess:
+                return False  # inconnu != terminal
+            item = sess
+        if item.get("outcome") is None:
+            return False  # enfant encore actif : on veille encore
+        queue.extend(children.get(cid, []))
+    return True
+
+
 class SessionWatcher:
     """Veille fin-de-session : après un dispatch ACCEPTÉ (prompt 2xx), poll
     `GET /api/session/<id>` jusqu'à l'outcome terminal (succeeded/failed/
     interrupted) puis PATCH la carte Plane avec l'état final (état, coût,
     tokens, outcome) — le webhook Plane n'arrive plus après la fin, cf défaut
     mesuré sur OPS-21 (carte figée « en cours · coût 0.0$ · outcome - »).
+
+    OPS-42 : la carte finale et le cleanup worktree ne partent qu'une fois
+    TOUT l'arbre terminal (la session veillée ET sa descendance via parentID,
+    cf tree_all_terminal) ; arbre actif ou inconnu -> on veille jusqu'à
+    l'expiry WATCH_MAX_SECONDS.
 
     Un seul thread daemon, lancé UNIQUEMENT par serve() (jamais par Config ->
     aucun thread dans les tests unitaires ; les tests appellent step() en
@@ -193,12 +279,25 @@ class SessionWatcher:
                     server_dir = top
             if server_dir and server_dir != ctx.get("worktree_dir"):
                 ctx["worktree_dir"] = server_dir
+                # OPS-44 : le RMW ledger est sérialisé sous le verrou de
+                # session — le MÊME que handle_event — avec RELECTURE À
+                # L'INTÉRIEUR du verrou. Sans ça, un dispatch concurrent qui
+                # écrit entre notre get et notre put est ÉCRASÉ : la copie
+                # `dict(meta, ...)` repart d'un snapshot antérieur et perd
+                # prompted/title/plane_comment_uuid/last_card/dispatches
+                # (cap 3/h sous-compté, carte finale perdue). Ordre de
+                # verrouillage ABSOLU : _dispatch_lock AVANT
+                # SessionWatcher._lock, jamais l'inverse — step() relâche
+                # self._lock avant _step_one, donc on ne le détient pas ici.
+                # Best-effort conservé : exception loggée, jamais propagée.
                 try:
-                    meta = cfg.ledger.get(sid, now)
-                    if isinstance(meta, dict) and \
-                            meta.get("worktree_dir") != server_dir:
-                        cfg.ledger.put(sid, dict(meta, worktree_dir=server_dir),
-                                       now)
+                    with _dispatch_lock(sid):
+                        meta = cfg.ledger.get(sid, now)
+                        if isinstance(meta, dict) and \
+                                meta.get("worktree_dir") != server_dir:
+                            cfg.ledger.put(sid,
+                                           dict(meta, worktree_dir=server_dir),
+                                           now)
                 except Exception as exc:  # noqa: BLE001 - best-effort
                     LOG.warning("ledger sync worktree %s: %s", _short(sid),
                                 type(exc).__name__)
@@ -210,6 +309,16 @@ class SessionWatcher:
         outcome = sess.get("outcome")
         if outcome is None:
             return  # pas encore terminal : on continue de veiller, pas de PATCH
+        # OPS-42 : ne PAS clôturer (carte finale + cleanup worktree) tant que
+        # la descendance (subagents via parentID) n'est pas elle aussi
+        # terminée — défaut mesuré OPS-40/OPS-41 : worktree racé pendant que
+        # les enfants tournaient encore, zéro commit atterri. Fail-safe :
+        # inconnu != terminal -> on veille encore (valve : WATCH_MAX_SECONDS).
+        if not tree_all_terminal(oc, sid):
+            LOG.info("session %s terminée (outcome=%s) mais descendance "
+                     "active/inconnue -> on veille encore",
+                     _short(sid), outcome)
+            return
         # Session terminée : carte finale construite EXACTEMENT comme handle_event.
         token = read_bytes_file(cfg.plane_token_path)
         if not token:
@@ -230,11 +339,22 @@ class SessionWatcher:
             plane, ctx.get("project_uuid"), ctx.get("wi_uuid"),
             meta.get("plane_comment_uuid"), card,
         )
-        cfg.ledger.put(
-            sid,
-            dict(meta, plane_comment_uuid=comment_uuid, last_card=now),
-            now,
-        )
+        # OPS-44 : chemin terminal — le CAS LE PLUS CRITIQUE (carte fraîche +
+        # dispatch concurrent). _ensure_card (HTTP Plane) reste HORS verrou ;
+        # seul le RMW final est sérialisé sous _dispatch_lock avec RELECTURE
+        # FRAÎCHE à l'intérieur : on ne merge que plane_comment_uuid +
+        # last_card, sans écraser le travail écrit entre-temps par
+        # handle_event (dispatches/prompted/title/worktree_dir/ticket_key).
+        # Une exception ledger remonte à step() qui la loggue (best-effort,
+        # jamais propagée au handler) — la session reste alors veillée et le
+        # RMW est réessayé au tour suivant.
+        with _dispatch_lock(sid):
+            cur = cfg.ledger.get(sid, now)
+            cfg.ledger.put(
+                sid,
+                dict(cur, plane_comment_uuid=comment_uuid, last_card=now),
+                now,
+            )
         LOG.info("session %s terminée (outcome=%s) -> carte mise à jour",
                  _short(sid), outcome)
         # OPS-26 : cleanup du worktree isolé (best-effort, AC-3).
@@ -690,6 +810,26 @@ class OpencodeClient:
             return status, parsed["data"]
         return status, parsed
 
+    def list_sessions(self):
+        """GET /api/session (énumération). Forme du point d'entrée liste NON
+        sondée en live sur v2.5.1 : les DEUX formes sont tolérées — liste NUE
+        `[...]` ou enveloppe `{"data": [...]}` (défense maison, cf get_session
+        / list_projects). Secondes valeurs : `None` = INCONNU (status != 200,
+        corps illisible) — l'appelant doit le traiter comme « pas toutes
+        terminées » (fail-safe OPS-42), JAMAIS comme « aucune session »."""
+        status, body = self.t(
+            self.base_url + "/api/session", "GET", self._hdr(), None,
+            self.cfg.http_timeout,
+        )
+        if status != 200:
+            return status, None
+        parsed = _safe_json(body)
+        if isinstance(parsed, list):
+            return status, parsed
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+            return status, parsed["data"]
+        return status, None
+
     def create_session(self, session_id, directory, agent, model, metadata,
                        title=None):
         payload = {
@@ -969,7 +1109,7 @@ def _meta(session) -> dict:
     relisible — cf docstring — ce dict n'est que l'état « jamais vu » ; le
     ledger réel est le store en mémoire `Ledger`.)"""
     return {"plane_comment_uuid": None, "dispatches": [], "last_card": 0,
-            "prompted": False, "title": None}
+            "prompted": False, "title": None, "unknown_streak": 0}
 
 
 def _dispatches_in_window(meta, now) -> int:
@@ -1121,6 +1261,35 @@ class Result:
         self.note = note
 
 
+# --------------------------------------------------------------------------- #
+# OPS-45 : escalade d'observabilité — état inconnu persistant                   #
+# --------------------------------------------------------------------------- #
+UNKNOWN_STREAK_ESCALATE = 5  # >= N inconnus CONSÉCUTIFS -> ERROR + note distincte
+
+
+def _ack_unknown(cfg, session_id, meta, now, reason) -> Result:
+    """Ack 202 d'un état INCONNU avec série d'inconnus consécutifs par session.
+
+    Le fail-closed OPS-41 est INTACT : toujours 202, jamais de suppression ni
+    de recréation de worktree/session. La série (tous modes d'inconnu
+    confondus : 5xx, exception transport, corps non-dict) vit dans le ledger
+    et n'est lue/modifiée QUE sous `_dispatch_lock` (appelé depuis
+    handle_event). Best-effort assumé : le bornage défensif >512 entrées du
+    ledger peut perdre la série — c'est de l'observabilité, pas du fail-closed.
+    L'escalade se déclenche sur CHAQUE évènement >= N (pas une seule fois).
+    Remise à 0 dès que l'état est connu de nouveau (cf. handle_event)."""
+    streak = int(meta.get("unknown_streak") or 0) + 1
+    cfg.ledger.put(session_id, dict(meta, unknown_streak=streak), now)
+    if streak >= UNKNOWN_STREAK_ESCALATE:
+        LOG.error("get_session %s -> %s : état inconnu %d fois de suite "
+                  "(>= %d) -> ack persistant",
+                  _short(session_id), reason, streak, UNKNOWN_STREAK_ESCALATE)
+        return Result(202, "session-state-unknown-persistent")
+    LOG.warning("get_session %s -> %s : état inconnu, série %d/%d -> ack",
+                _short(session_id), reason, streak, UNKNOWN_STREAK_ESCALATE)
+    return Result(202, "session-state-unknown")
+
+
 def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result:
     """Chemin complet. `transport` injectable. Ne lève jamais vers le handler :
     toute anomalie devient un Result + log sans secret."""
@@ -1194,17 +1363,22 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
         try:
             gstatus, session = oc.get_session(session_id)
         except Exception as exc:  # noqa: BLE001 - transport : état inconnu, on ack
-            LOG.warning("get_session %s -> exception %s : état inconnu, ack",
-                        _short(session_id), type(exc).__name__)
-            return Result(202, "session-state-unknown")
+            # OPS-45 : ack + série d'inconnus consécutifs (escalade visible).
+            return _ack_unknown(cfg, session_id, meta, now,
+                                "exception " + type(exc).__name__)
         if gstatus == 404:
             fresh = True  # le serveur l'a dit 404 : convergence replay autorisé
         elif gstatus == 200 and isinstance(session, dict):
             fresh = False  # session existante : chemin update
         else:
-            LOG.warning("get_session %s -> HTTP %s : état inconnu, ack",
-                        _short(session_id), gstatus)
-            return Result(202, "session-state-unknown")
+            return _ack_unknown(cfg, session_id, meta, now,
+                                "HTTP " + str(gstatus))
+        # OPS-45 : état CONNU -> la série d'inconnus repart à zéro, immédiat
+        # (avant tout retour anticipé : cap 429, 502, throttled). Le put final
+        # de succès, qui omet la clé, reste une seconde remise à zéro naturelle.
+        if meta.get("unknown_streak"):
+            meta = dict(meta, unknown_streak=0)
+            cfg.ledger.put(session_id, meta, now)
         existing_comment = meta.get("plane_comment_uuid")
         ledger_title = meta.get("title")
         prompted = bool(meta.get("prompted"))
@@ -1374,34 +1548,51 @@ def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result
                              _short(session_id), tstatus)
                     ledger_title = title
 
-    # État courant pour la card.
-    has_perm = oc.pending_permissions(session_id)
-    _, sess_now = oc.get_session(session_id)
-    state = state_from(sess_now, has_perm)
-    card = render_card(machine, directory, state, cost_line(sess_now),
-                       public_link(cfg, machine, session_id), ticket_key,
-                       worktree_dir=worktree_dir)
+        # OPS-44 : le hold du verrou de session s'étend JUSQU'AU PUT FINAL —
+        # un seul hold continu. Ferme deux races :
+        # (a) sous-comptage du cap 3/h — un RMW du veilleur (resync worktree
+        #     ou carte terminale) qui écrit entre notre get et notre put
+        #     voyait sa fenêtre écrasée par le snapshot `meta` d'avant ;
+        # (b) lost-update inverse — notre put final écrasant de tels RMW.
+        # Les HTTP de card (pending_permissions/get_session/_ensure_card)
+        # sous verrou sont ACCEPTÉS : le hold existant contient déjà du HTTP
+        # (create_worktree/create_session/prompt), le verrou est PAR SESSION,
+        # pas de nouvelle classe de deadlock. Ordre absolu inchangé :
+        # _dispatch_lock AVANT SessionWatcher._lock, jamais l'inverse.
+        # État courant pour la card.
+        has_perm = oc.pending_permissions(session_id)
+        _, sess_now = oc.get_session(session_id)
+        state = state_from(sess_now, has_perm)
+        card = render_card(machine, directory, state, cost_line(sess_now),
+                           public_link(cfg, machine, session_id), ticket_key,
+                           worktree_dir=worktree_dir)
 
-    comment_uuid = _ensure_card(plane, project_uuid, wi_uuid, existing_comment, card)
+        comment_uuid = _ensure_card(plane, project_uuid, wi_uuid,
+                                    existing_comment, card)
 
-    # Persistance des fenêtres en mémoire (liste bornée à la fenêtre glissante).
-    disp = [d for d in (meta.get("dispatches") or [])
-            if (now - float(d)) < DISPATCH_WINDOW]
-    if fresh or heal_dispatch:
-        disp.append(now)
-    cfg.ledger.put(
-        session_id,
-        {
-            "ticket_key": ticket_key,
-            "plane_comment_uuid": comment_uuid,
-            "dispatches": disp,
-            "last_card": now,
-            "title": ledger_title,
-            "prompted": prompted,
-            "worktree_dir": worktree_dir or meta.get("worktree_dir"),
-        },
-        now,
-    )
+        # Persistance des fenêtres en mémoire (liste bornée à la fenêtre
+        # glissante). OPS-44 : relecture FRAÎCHE sous verrou pour le merge —
+        # le jeu de clés écrit est INCHANGÉ ; seuls `dispatches` (filtrage de
+        # la fenêtre glissante) et le repli `worktree_dir` se source depuis
+        # cet état frais, jamais depuis le snapshot `meta` lu avant les HTTP.
+        cur = cfg.ledger.get(session_id, now)
+        disp = [d for d in (cur.get("dispatches") or [])
+                if (now - float(d)) < DISPATCH_WINDOW]
+        if fresh or heal_dispatch:
+            disp.append(now)
+        cfg.ledger.put(
+            session_id,
+            {
+                "ticket_key": ticket_key,
+                "plane_comment_uuid": comment_uuid,
+                "dispatches": disp,
+                "last_card": now,
+                "title": ledger_title,
+                "prompted": prompted,
+                "worktree_dir": worktree_dir or cur.get("worktree_dir"),
+            },
+            now,
+        )
     return Result(200, "ok" if fresh else "updated")
 
 

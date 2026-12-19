@@ -54,6 +54,13 @@ class FakeTransport:
         self.session_titles = {}  # sid -> titre (PATCH/POST /api/session)
         self.session_outcomes = {}  # sid -> outcome (GET session)
         self.session_times = {}  # sid -> time dict (GET session)
+        # OPS-42 : GET /api/session (liste) — descendance + hooks de panne
+        self.session_parents = {}  # sid -> parentID (entrée de liste)
+        self.session_list_status = 200  # override statut (simulation panne)
+        self.session_list_omits_outcome = set()  # sids SANS clé "outcome"
+        # OPS-42 review : hooks de panne pour tree_all_terminal
+        self.session_missing = set()  # sids -> 404 sur leur propre GET
+        self.session_list_drop_ids = set()  # sids OMITTED de la liste
         self.permissions = {}  # sid -> liste de permissions en attente
         self.messages = {}  # sid -> liste de messages (GET /message, enveloppé)
         self.prompt_status = None  # si posé, statut renvoyé par POST /prompt
@@ -93,6 +100,9 @@ class FakeTransport:
                     self.session_titles[sid] = body["title"]
                 return 200, json.dumps({"id": sid}).encode()
             if method == "GET":  # retrieve session
+                if sid in self.session_missing:
+                    # OPS-42 review : session GONE (404) sur son propre GET.
+                    return 404, json.dumps({"error": "not found"}).encode()
                 if sid in self.sessions:
                     sess = {"id": sid, "cost": 0.0123, "tokens": {"total": 42},
                             "outcome": self.session_outcomes.get(sid),
@@ -115,6 +125,24 @@ class FakeTransport:
                 if isinstance(body, dict) and body.get("title"):
                     self.session_titles[sid] = body["title"]
             return 201, json.dumps({"id": sid}).encode()
+
+        if url.endswith("/api/session") and method == "GET":
+            # OPS-42 : liste NUE (forme tolérée par list_sessions) ; la
+            # descendance se simule via session_parents.
+            if self.session_list_status != 200:
+                return self.session_list_status, json.dumps(
+                    {"error": "simulated"}).encode()
+            listing = []
+            for sid in sorted(self.sessions | self.session_outcomes.keys()):
+                if sid in self.session_list_drop_ids:
+                    continue  # sentinel OPS-42 : id OMITTED de la liste
+                entry = {"id": sid}
+                if sid in self.session_parents:
+                    entry["parentID"] = self.session_parents[sid]
+                if sid not in self.session_list_omits_outcome:
+                    entry["outcome"] = self.session_outcomes.get(sid)
+                listing.append(entry)
+            return 200, json.dumps(listing).encode()
 
         # --- opencode : projets + worktrees (OPS-26) ------------------------ #
         if url.endswith("/api/project") and method == "GET":
@@ -1369,6 +1397,207 @@ class WorktreeIsolationTests(CfgFixture):
 
 
 # --------------------------------------------------------------------------- #
+# OPS-42 : veilleur — carte finale + cleanup worktree différés tant que la      #
+# descendance (parentID) n'est pas terminal (défaut mesuré OPS-40/OPS-41)        #
+# --------------------------------------------------------------------------- #
+class TreeTerminalTests(CfgFixture):
+    """Régression OPS-42 : la session dispatchée pouvait être terminée
+    pendant que ses subagents (parentID = id du parent) tournaient encore ->
+    worktree racé, zéro commit atterri. Le veilleur ne clôt (carte finale +
+    DELETE worktree + retrait du registre) que si TOUT l'arbre est terminal.
+    Fail-safe : inconnu != terminal."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"name": "In Progress"}}}
+
+    def _dispatched(self):
+        """Dispatch fresh (worktree créé, veilleur enregistré) avec le
+        PARENT terminal -> (cfg, ft, sid, wt)."""
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual(res.note, "ok")
+        sid = app.derive_session_id("OPS-12")
+        self.assertIn(sid, cfg.watcher.watched())
+        wt = ft.worktrees["OPS-12"]
+        ft.session_outcomes[sid] = "succeeded"  # parent terminal
+        return cfg, ft, sid, wt
+
+    # (a) enfant actif -> ni carte finale, ni DELETE, veille maintenue ------ #
+    def test_active_child_blocks_final_card_and_reap(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid  # outcome None -> actif
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # pas de cleanup
+        self.assertEqual(ft.comment_patch_targets(), [])  # pas de carte finale
+        # seule la carte de dispatch (POST) existe : aucune carte finale
+        self.assertEqual(len(ft.plane_comment_bodies()), 1)
+        self.assertIn(sid, cfg.watcher.watched())
+
+    # (b) puis enfant terminal -> le reap proceed ---------------------------- #
+    def test_child_terminal_then_reap_proceeds(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # toujours bloqué
+        ft.session_outcomes["ses_child"] = "completed"
+        cfg.watcher.step(now=1_000_030)
+        self.assertIn(wt, ft.worktree_deletes)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        htmls = ft.comment_patch_htmls()  # carte finale écrite cette fois
+        self.assertEqual(len(htmls), 1)
+        self.assertIn("terminé", htmls[0])
+
+    # (c) énumération impossible -> fail-safe, jamais de reap ---------------- #
+    def test_list_failure_failsafe_keeps_watching(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.session_list_status = 500
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.comment_patch_targets(), [])
+        self.assertIn(sid, cfg.watcher.watched())
+
+    # (d) petit-enfant actif -> bloqué même si l'enfant est terminal --------- #
+    def test_nested_grandchild_blocks_until_terminal(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        ft.sessions.add("ses_grandchild")
+        ft.session_parents["ses_grandchild"] = "ses_child"
+        ft.session_outcomes["ses_child"] = "succeeded"  # enfant terminal
+        # petit-enfant actif (outcome None)
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertIn(sid, cfg.watcher.watched())
+        ft.session_outcomes["ses_grandchild"] = "succeeded"
+        cfg.watcher.step(now=1_000_030)
+        self.assertIn(wt, ft.worktree_deletes)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    # (e) liste SANS clé outcome pour l'enfant -> GET autoritaire ------------ #
+    def test_list_omitting_outcome_falls_back_to_get_session(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        ft.session_list_omits_outcome.add("ses_child")
+        # enfant actif : c'est le GET /api/session/ses_child qui décide
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertIn(sid, cfg.watcher.watched())
+        child_gets = [u for m, u, _h, _d in ft.calls
+                      if m == "GET" and u.endswith("/api/session/ses_child")]
+        self.assertTrue(child_gets)  # le fallback GET a bien eu lieu
+        ft.session_outcomes["ses_child"] = "completed"
+        cfg.watcher.step(now=1_000_030)
+        self.assertIn(wt, ft.worktree_deletes)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    # (f) sessions sans rapport (autres parents / actives) ne bloquent pas --- #
+    def test_unrelated_sessions_do_not_block_reap(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_other")  # active, SANS parentID
+        ft.sessions.add("ses_elsewhere")  # active, rattachée à un AUTRE parent
+        ft.session_parents["ses_elsewhere"] = "ses_stranger"
+        cfg.watcher.step(now=1_000_015)
+        self.assertIn(wt, ft.worktree_deletes)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    # (g) cycle parentID -> step() termine toujours (vu par `seen`) ---------- #
+    def test_parentid_cycle_terminates(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid  # enfant du parent veillé
+        ft.session_parents[sid] = "ses_child"  # ...et le parent aussi enfant
+        # boucle sid <-> ses_child dans la liste : le set `seen` du BFS
+        # coupe le cycle ; step() est synchrone, il ne doit jamais hanger.
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # enfant actif -> bloqué
+        self.assertIn(sid, cfg.watcher.watched())
+        ft.session_outcomes["ses_child"] = "succeeded"
+        cfg.watcher.step(now=1_000_030)  # cycle coupé par `seen` -> reap
+        self.assertIn(wt, ft.worktree_deletes)
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    # (h) enfant 404 -> DISPARU (pas inconnu) : son sous-arbre listé est      #
+    # quand même marché ; le reap n'arrive que si tout est terminal ---------- #
+    def test_child_404_gone_reap_proceeds(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        # Sans clé "outcome" dans la liste -> GET /api/session/ses_child
+        # fait autorité, et session_missing le renvoie 404 : enfant élagagé,
+        # absence connue -> terminal, MAIS sa descendance listée est marchée.
+        ft.session_list_omits_outcome.add("ses_child")
+        ft.session_missing.add("ses_child")
+        # Petit-enfant listé SOUS l'enfant 404, ACTIF : clé "outcome" PRÉSENTE
+        # (valeur None -> autoritaire, aucun GET pour lui). TUE le mutant qui
+        # supprimerait queue.extend dans la branche 404 : sans ce parcours,
+        # ses_grand serait invisible et le reap prématuré passerait.
+        ft.sessions.add("ses_grand")
+        ft.session_parents["ses_grand"] = "ses_child"
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # petit-enfant actif -> bloqué
+        self.assertEqual(ft.comment_patch_targets(), [])  # pas de carte finale
+        self.assertIn(sid, cfg.watcher.watched())
+        # Puis le petit-enfant devient terminal. Mécanisme : la liste factice
+        # est reconstruite À CHAQUE appel depuis session_outcomes (pas de
+        # cache) et ses_grand n'est PAS dans session_list_omits_outcome ->
+        # sa clé "outcome" suit le dict en place, pas de GET nécessaire.
+        ft.session_outcomes["ses_grand"] = "completed"
+        cfg.watcher.step(now=1_000_030)
+        self.assertIn(wt, ft.worktree_deletes)  # cleanup émis
+        self.assertNotIn(sid, cfg.watcher.watched())  # retiré du registre
+        htmls = ft.comment_patch_htmls()  # carte finale écrite
+        self.assertEqual(len(htmls), 1)
+
+    # (i) racine absente de la liste -> sentinel fail-safe : bloqué ---------- #
+    def test_root_absent_from_list_blocks(self):
+        cfg, ft, sid, wt = self._dispatched()
+        ft.sessions.add("ses_child")
+        ft.session_parents["ses_child"] = sid
+        # Le parent reste joignable (GET -> 200 + outcome succeeded) mais
+        # est OMITTED de la liste : forme scopée/paginée/mal formée ->
+        # découverte de la descendance non fiable -> on veille encore.
+        ft.session_list_drop_ids.add(sid)
+        cfg.watcher.step(now=1_000_015)
+        self.assertEqual(ft.worktree_deletes, [])  # pas de cleanup
+        self.assertEqual(ft.comment_patch_targets(), [])  # pas de carte finale
+        self.assertIn(sid, cfg.watcher.watched())
+
+    # (bonus) list_sessions : les DEUX formes + None = INCONNU --------------- #
+    def test_list_sessions_shapes_and_unknown(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.sessions.add("ses_a")
+        oc = app.OpencodeClient(cfg, ft, "http://oc.test", "fake-pw")
+        status, sessions = oc.list_sessions()  # forme NUE (fake par défaut)
+        self.assertEqual(status, 200)
+        self.assertEqual(sessions, [{"id": "ses_a", "outcome": None}])
+        ft.session_list_status = 503  # panne -> None = INCONNU (pas [] !)
+        self.assertEqual(oc.list_sessions(), (503, None))
+        ft.session_list_status = 200
+
+        def wrapped(url, method, headers, data, timeout):
+            status, body = ft(url, method, headers, data, timeout)
+            if status == 200 and method == "GET" \
+                    and url.endswith("/api/session"):
+                body = json.dumps(
+                    {"data": json.loads(body.decode("utf-8"))}).encode()
+            return status, body
+
+        oc2 = app.OpencodeClient(cfg, wrapped, "http://oc.test", "fake-pw")
+        status, sessions = oc2.list_sessions()  # forme ENVELOPPÉE tolérée
+        self.assertEqual(status, 200)
+        self.assertEqual(sessions, [{"id": "ses_a", "outcome": None}])
+
+
+# --------------------------------------------------------------------------- #
 # L. Régressions OPS-41 : F1 verrou, F2 état inconnu, F3 veille, F4 dossier     #
 # --------------------------------------------------------------------------- #
 class Ops41RegressionTests(CfgFixture):
@@ -1594,6 +1823,126 @@ class Ops41RegressionTests(CfgFixture):
         self.assertEqual(
             cfg.ledger.get(sid, 1_000_010).get("worktree_dir"), "/real/wt")
         self.assertNotIn(sid, cfg.watcher.watched())
+
+
+# --------------------------------------------------------------------------- #
+# M. OPS-45 : escalade observabilité — série d'états inconnus consécutifs        #
+# --------------------------------------------------------------------------- #
+class Ops45StreakEscalationTests(CfgFixture):
+    """T1-T3 : OPS-45. Une série d'états inconnus CONSÉCUTIFS par session
+    (tous modes confondus) escalade au 5e évènement : LOG.error + note d'ack
+    distincte `session-state-unknown-persistent`, déclenchée sur CHAQUE
+    évènement >= N. Le fail-closed OPS-41 reste absolu (A4) : ack 202, aucun
+    DELETE/recréation de worktree ni de session. Déterministes : epochs
+    fictifs (+60 s), FakeTransport, aucun sleep."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": "pj-uuid-1",
+                         "project_identifier": "OPS", "sequence_id": 12}}
+
+    @staticmethod
+    def _wrapper(ft, mode):
+        """GET /api/session piloté : mode INCONNU (500, exception transport,
+        200 non-dict) ou `pass` = délégation au FakeTransport (404 par
+        défaut pour un sid inconnu)."""
+        def wrapped(url, method, headers, data, timeout):
+            if method == "GET" and "/api/session/" in url \
+                    and not url.endswith("/permission") \
+                    and not url.endswith("/message"):
+                if mode == "http-500":
+                    return 500, json.dumps({"error": "boom"}).encode()
+                if mode == "transport-error":
+                    raise OSError("connection refused (fake)")
+                if mode == "http-200-non-dict":
+                    return 200, json.dumps("not-a-dict").encode()
+            return ft(url, method, headers, data, timeout)
+        return wrapped
+
+    # -- T1 (A1+A4) : 5 inconnus consécutifs -> escalade, zéro destructif ------ #
+    def test_t1_five_consecutive_unknowns_escalate(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        wrapper = self._wrapper(ft, "http-500")
+        with self.assertLogs("opencode-receiver", level="WARNING") as cm:
+            for i in range(6):
+                res = app.handle_event(cfg, self._payload(),
+                                       transport=wrapper,
+                                       now=1_000_000 + 60 * i)
+                expected = ("session-state-unknown" if i < 4
+                            else "session-state-unknown-persistent")
+                self.assertEqual((res.status, res.note), (202, expected),
+                                 f"événement {i + 1}")
+        # A4 : l'escalade n'a déclenché AUCUNE opération destructive.
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        # Journalisation : 4 WARNING (série 1..4) puis ERROR sur CHAQUE
+        # évènement >= 5 (pas une seule fois — le 6e re-déclenche).
+        inconnu = [line for line in cm.output if "état inconnu" in line]
+        self.assertEqual(len(inconnu), 6)
+        self.assertTrue(all(line.startswith("WARNING:")
+                            for line in inconnu[:4]), inconnu[:4])
+        self.assertTrue(all(line.startswith("ERROR:")
+                            for line in inconnu[4:]), inconnu[4:])
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 6)
+
+    # -- T2 (A2) : modes d'inconnu MIXTÉS -> une seule série partagée ---------- #
+    def test_t2_mixed_unknown_modes_share_one_streak(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        modes = ["http-500", "transport-error", "http-200-non-dict",
+                 "http-500", "transport-error"]
+        notes = []
+        for i, mode in enumerate(modes):
+            res = app.handle_event(cfg, self._payload(),
+                                   transport=self._wrapper(ft, mode),
+                                   now=1_000_000 + 60 * i)
+            self.assertEqual(res.status, 202, f"mode {mode}")
+            notes.append(res.note)
+        self.assertEqual(notes[:4], ["session-state-unknown"] * 4)
+        self.assertEqual(notes[4], "session-state-unknown-persistent")
+        # UNE SEULE série, quel que soit le mode d'inconnu.
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_240).get("unknown_streak"), 5)
+        self.assertEqual(ft.worktree_deletes, [])
+
+    # -- T3 (A3) : état CONNU -> la série repart à zéro ------------------------ #
+    def test_t3_known_state_resets_streak(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id("OPS-12")
+        # 4 inconnus -> série 4.
+        for i in range(4):
+            res = app.handle_event(cfg, self._payload(),
+                                   transport=self._wrapper(ft, "http-500"),
+                                   now=1_000_000 + 60 * i)
+            self.assertEqual((res.status, res.note),
+                             (202, "session-state-unknown"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_180).get("unknown_streak"), 4)
+        # État CONNU (404 -> fresh) mais cap 3/h déjà atteint -> retour
+        # ANTICIPÉ 429 : la remise à zéro de la série doit avoir été persistée
+        # AVANT le retour (c'est le chemin que le mutant « reset neuté » casse).
+        meta = dict(cfg.ledger.get(sid, 1_000_240))
+        meta["dispatches"] = [1_000_230, 1_000_235, 1_000_240]
+        cfg.ledger.put(sid, meta, 1_000_240)
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_240)
+        self.assertEqual((res.status, res.note), (429, "dispatch-cap"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_240).get("unknown_streak"), 0)
+        # Prochain inconnu : la série repart de 1, PAS de 5 (pas d'escalade).
+        res = app.handle_event(cfg, self._payload(),
+                               transport=self._wrapper(ft, "http-500"),
+                               now=1_000_300)
+        self.assertEqual((res.status, res.note),
+                         (202, "session-state-unknown"))
+        self.assertEqual(
+            cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 1)
 
 
 if __name__ == "__main__":
