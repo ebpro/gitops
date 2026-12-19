@@ -112,12 +112,66 @@ data:
     WATCH_MAX = 64  # nb max de sessions veillées simultanément
 
 
+    def tree_all_terminal(client, session_id) -> bool:
+        """OPS-42 : TOUT l'arbre (session veillée + descendance via parentID)
+        est-il terminal ?
+
+        Défaut mesuré OPS-40/OPS-41 : la carte finale + le cleanup worktree
+        partaient dès l'outcome du PARENT, pendant que les subagents (sessions
+        enfants, parentID = id du parent) tournaient encore -> worktree racé
+        sous les pieds des enfants, zéro commit atterri.
+
+        FAIL-SAFE : inconnu != terminal. Énumération impossible (status != 200,
+        corps illisible), enfant illisible ou outcome invérifiable -> False :
+        on continue de veiller, jamais de reap ni de carte finale. Seule la
+        valve WATCH_MAX_SECONDS (expiry) peut retirer une veille bloquée.
+
+        Un enfant SANS clé "outcome" dans la liste rend la forme ambiguë :
+        GET /api/session/<id> fait alors autorité pour cet enfant. Même contrat
+        que state_from : outcome non-None => terminal."""
+        status, sessions = client.list_sessions()
+        if status != 200 or not isinstance(sessions, list):
+            return False  # inconnu != terminal
+        children = {}
+        for item in sessions:
+            if isinstance(item, dict) and item.get("parentID"):
+                children.setdefault(item["parentID"], []).append(item)
+        seen = {session_id}  # cycle-safe : chaque id n'est traité qu'une fois
+        queue = list(children.get(session_id, []))  # BFS depuis la racine
+        while queue:
+            item = queue.pop(0)
+            if not isinstance(item, dict):
+                return False  # entrée illisible : outcome invérifiable
+            cid = item.get("id")
+            if not cid:
+                return False  # enfant sans id : GET autoritaire impossible
+            if cid in seen:
+                continue  # cycle (ex. parent <-> enfant) : déjà traité
+            seen.add(cid)
+            if "outcome" not in item:
+                # Forme de liste ambiguë pour cet enfant : le GET fait autorité.
+                gstatus, sess = client.get_session(cid)
+                if gstatus != 200 or not isinstance(sess, dict) \
+                        or "outcome" not in sess:
+                    return False  # inconnu != terminal
+                item = sess
+            if item.get("outcome") is None:
+                return False  # enfant encore actif : on veille encore
+            queue.extend(children.get(cid, []))
+        return True
+
+
     class SessionWatcher:
         """Veille fin-de-session : après un dispatch ACCEPTÉ (prompt 2xx), poll
         `GET /api/session/<id>` jusqu'à l'outcome terminal (succeeded/failed/
         interrupted) puis PATCH la carte Plane avec l'état final (état, coût,
         tokens, outcome) — le webhook Plane n'arrive plus après la fin, cf défaut
         mesuré sur OPS-21 (carte figée « en cours · coût 0.0$ · outcome - »).
+
+        OPS-42 : la carte finale et le cleanup worktree n'intiennent qu'une fois
+        TOUT l'arbre terminal (la session veillée ET sa descendance via parentID,
+        cf tree_all_terminal) ; arbre actif ou inconnu -> on veille jusqu'à
+        l'expiry WATCH_MAX_SECONDS.
 
         Un seul thread daemon, lancé UNIQUEMENT par serve() (jamais par Config ->
         aucun thread dans les tests unitaires ; les tests appellent step() en
@@ -234,6 +288,16 @@ data:
             outcome = sess.get("outcome")
             if outcome is None:
                 return  # pas encore terminal : on continue de veiller, pas de PATCH
+            # OPS-42 : ne PAS clôturer (carte finale + cleanup worktree) tant que
+            # la descendance (subagents via parentID) n'est pas elle aussi
+            # terminée — défaut mesuré OPS-40/OPS-41 : worktree racé pendant que
+            # les enfants tournaient encore, zéro commit atterri. Fail-safe :
+            # inconnu != terminal -> on veille encore (valve : WATCH_MAX_SECONDS).
+            if not tree_all_terminal(oc, sid):
+                LOG.info("session %s terminée (outcome=%s) mais descendance "
+                         "active/inconnue -> on veille encore",
+                         _short(sid), outcome)
+                return
             # Session terminée : carte finale construite EXACTEMENT comme handle_event.
             token = read_bytes_file(cfg.plane_token_path)
             if not token:
@@ -713,6 +777,26 @@ data:
                     and isinstance(parsed.get("data"), dict):
                 return status, parsed["data"]
             return status, parsed
+
+        def list_sessions(self):
+            """GET /api/session (énumération). Forme du point d'entrée liste NON
+            sondée en live sur v2.5.1 : les DEUX formes sont tolérées — liste NUE
+            `[...]` ou enveloppe `{"data": [...]}` (défense maison, cf get_session
+            / list_projects). Secondes valeurs : `None` = INCONNU (status != 200,
+            corps illisible) — l'appelant doit le traiter comme « pas toutes
+            terminées » (fail-safe OPS-42), JAMAIS comme « aucune session »."""
+            status, body = self.t(
+                self.base_url + "/api/session", "GET", self._hdr(), None,
+                self.cfg.http_timeout,
+            )
+            if status != 200:
+                return status, None
+            parsed = _safe_json(body)
+            if isinstance(parsed, list):
+                return status, parsed
+            if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+                return status, parsed["data"]
+            return status, None
 
         def create_session(self, session_id, directory, agent, model, metadata,
                            title=None):
