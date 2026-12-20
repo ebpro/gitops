@@ -2015,7 +2015,9 @@ class PromptGateTests(CfgFixture):
 class RoutesTableTests(unittest.TestCase):
     """OPS-39 DoD #7 (FIX 4) : la table gravée de gen.py — clefs uuid SEULES
     (aucune clef d'identifier résiduelle « OPS »/« GPU ») et agent OpenCode
-    présent sur chaque route."""
+    présent sur chaque route. Étendue aa061fb (2026-12-20) : 6 routes projets
+    (OPS, GPU-test, DOT, QMS, QMP, TCH) ; TCH = seule exception d'agent
+    (teaching/lead, cf. commentaire ROUTES dans gen.py)."""
 
     @classmethod
     def setUpClass(cls):
@@ -2031,12 +2033,17 @@ class RoutesTableTests(unittest.TestCase):
     def test_graved_routes_uuid_only_with_agent(self):
         routes = self.gen.ROUTES
         uuids = [k for k in routes if not k.startswith("_")]
-        self.assertEqual(len(uuids), 2)
+        # aa061fb (2026-12-20) : +4 routes projets DOT/QMS/QMP/TCH -> 6
+        self.assertEqual(len(uuids), 6)
         pattern = (r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
                    r"[0-9a-f]{4}-[0-9a-f]{12}$")
+        # TCH = seule exception au lead par défaut (aa061fb : teaching/lead)
+        tch = "f4c2fbf3-2fe6-4cef-93b2-2462240b5f16"
         for key in uuids:
             self.assertRegex(key, pattern)
-            self.assertEqual(routes[key]["agent"], "orchestration/lead")
+            expected = ("teaching/lead" if key == tch
+                        else "orchestration/lead")
+            self.assertEqual(routes[key]["agent"], expected)
         self.assertNotIn("OPS", routes)
         self.assertNotIn("GPU", routes)
 # OPS-42 : veilleur — carte finale + cleanup worktree différés tant que la      #
