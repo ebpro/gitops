@@ -1,0 +1,58 @@
+# Alerte sur le sentinel racine du SessionWatcher du receiver opencode (OPS-49).
+#
+# Sentinel : quand le GET /api/session de l'opencode server ne liste PAS la
+# session racine veillée, le receiver loggue (kubernetes/opencode/receiver/app.py,
+# LOG.warning de descendants_complete) :
+#   « liste de sessions sans la session racine <id> -> forme inattendue,
+#     fail-safe (on veille encore) »
+# Son sens : l'énumération est scopée/paginée/mal formée -> découverte de la
+# descendance non fiable -> le watcher reste en fail-safe et la chaîne OPS-42
+# (reap + carte finale + cleanup worktree) ne se complétera jamais. La forme
+# live supposée n'a JAMAIS été sondée sur le v2.5.1 déployé : cette ligne de
+# log est le mécanisme de détection en production — jusque-là silencieux.
+#
+# MÉCANISME : ruler Loki (in-process en SingleBinary), PAS une PrometheusRule —
+# PromQL ne sait pas lire Loki, et l'ancien pattern Alloy stage.metrics a été
+# rétrogradé en syntaxe invalide (f4fea49 ; règles mortes supprimées 349d7b7 —
+# ne jamais committer une règle qui ne peut pas tirer).
+#
+# Câblage (helm/releases/loki/values.yaml, chart loki 6.55.0) :
+#   - ce ConfigMap porte le label loki_rule → watché par le sidecar
+#     k8s-sidecar (conteneur loki-sc-rules du STS loki) grâce à
+#     sidecar.rules.searchNamespace: ["kube-prometheus"] (RBAC déjà
+#     cluster-wide : ClusterRole loki-clusterrole, défaut chart
+#     rbac.namespaced=false, templates/backend/clusterrole.yaml) ;
+#   - le sidecar écrit dans FOLDER=/rules/fake (emptyDir sc-rules-volume
+#     monté sur /rules) ;
+#   - le ruler lit <local.directory>/<tenant>/*.yaml avec
+#     loki.rulerConfig.storage.local.directory=/rules ; auth_enabled:false ⇒
+#     tenant `fake` → le dossier /rules/fake aligne les deux côtés ;
+#   - loki.rulerConfig.alertmanager_url → Alertmanager kube-prometheus
+#     (routage severity=warning → receiver famille-matrix).
+# Intervalle d'évaluation : 1m (défaut Loki). Pas de `for` : le sentinel est
+# rare et significatif — tir à la première évaluation qui le voit.
+# Angle mort connu (revue indépendante OPS-49, P2) : si le pipeline
+# receiver→Loki casse ou si le label service_name dérive, count_over_time ne
+# matche plus rien → vecteur vide → l'alerte devient silencieusement aveugle.
+# Le flux receiver émet des lignes prouvées toutes les ~3-7 s (healthz/readyz) ;
+# un compagnon absent()-style sur ce flux est le remède (suivi dédié, hors
+# périmètre OPS-49).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opencode-receiver-sentinel-rules
+  namespace: kube-prometheus
+  labels:
+    loki_rule: "true"
+data:
+  opencode-receiver-sentinel.yaml: |
+    groups:
+      - name: platform/opencode-receiver-sentinel
+        rules:
+          - alert: OpenCodeReceiverSessionShapeDrift
+            expr: sum(count_over_time({namespace="opencode", service_name="opencode-receiver"} |= "liste de sessions sans la session racine" [5m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "opencode receiver : sentinel racine du SessionWatcher déclenché"
+              description: "Le receiver opencode loggue le sentinel racine : la liste GET /api/session ne contient PAS la session veillée -> forme inattendue (scoping/pagination/champ manquant sur le v2.5.1 déployé ?). Le watcher reste en fail-safe (veille continue) mais la chaîne OPS-42 (reap + carte finale + cleanup worktree) ne se complétera pas. Vérifier : logs du pod receiver (namespace opencode), forme live de GET /api/session, version opencode déployée. dashboard_url: https://grafana.ebruno.fr"

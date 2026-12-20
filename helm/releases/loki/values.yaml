@@ -32,6 +32,22 @@ loki:
     max_query_series: 50000
     split_queries_by_interval: 0
     volume_enabled: true
+  # Ruler Loki (OPS-49) — le ruler in-process (SingleBinary) lit
+  # <local.directory>/<tenant>/*.yaml ; auth_enabled:false ⇒ tenant `fake`.
+  # Le sidecar k8s-sidecar (conteneur loki-sc-rules, défaut chart) écrit les
+  # ConfigMaps labelés loki_rule dans sidecar.rules.folder ; folder=/rules/fake
+  # + local.directory=/rules alignent les deux côtés (emptyDir sc-rules-volume
+  # monté sur /rules). searchNamespace kube-prometheus capte
+  # kubernetes/observability/opencode-receiver-sentinel-alerts.yaml (RBAC déjà
+  # cluster-wide : ClusterRole loki-clusterrole, défaut rbac.namespaced=false).
+  # alertmanager_url : défaut '' (vide) = les alertes tirées ne partent
+  # nulle part ; routage severity=warning → receiver famille-matrix
+  # (helm/releases/kube-prometheus/values.yaml).
+  rulerConfig:
+    storage:
+      local:
+        directory: /rules
+    alertmanager_url: http://kube-prometheus-kube-prome-alertmanager.kube-prometheus.svc.cluster.local:9093
 
 deploymentMode: SingleBinary
 
@@ -50,6 +66,17 @@ singleBinary:
       memory: 2Gi
   extraArgs:
     - -config.expand-env=true
+
+sidecar:
+  rules:
+    # OPS-49 : watch des ConfigMaps labelés loki_rule dans kube-prometheus
+    # (défaut chart : namespace loki uniquement). RBAC déjà cluster-wide.
+    searchNamespace:
+      - kube-prometheus
+    # Alignement tenant : le ruler lit /rules/fake/*.yaml (tenant `fake`,
+    # auth_enabled:false) ; le sidecar écrit ici. Clés des ConfigMaps à
+    # garder uniques entre ConfigMaps du même namespace.
+    folder: /rules/fake
 
 backend:
   replicas: 0
