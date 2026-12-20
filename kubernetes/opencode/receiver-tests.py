@@ -1947,6 +1947,14 @@ class RoutesTableTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        try:
+            import yaml  # noqa: F401 — gen.py en dépend (non déclaré) ; image CI stdlib-only
+        except ImportError:
+            raise unittest.SkipTest(
+                "PyYAML absent (image CI python:3.12-slim stdlib-only) — "
+                "RoutesTableTests skippé ; dépendance non déclarée d'OPS-39, "
+                "voir PR #71"
+            )
         gen_path = os.path.join(HERE, "receiver", "gen.py")
         spec = importlib.util.spec_from_file_location("ocreceiver_gen",
                                                       gen_path)
@@ -2527,3 +2535,253 @@ class Ops45StreakEscalationTests(CfgFixture):
             cfg.ledger.get(sid, 1_000_300).get("unknown_streak"), 1)
 
 
+# --------------------------------------------------------------------------- #
+# N. OPS-44 : non-régressions lost-update veilleur/dispatch (T1 + T2)          #
+#                                                                              #
+# MUTANT-KILL : sous le mutant `_dispatch_lock` -> `nullcontext` (app.py),     #
+# T1 et T2 deviennent ROUGES de façon déterministe : (1) l'assert de           #
+# sérialisation echoue (le dispatch n'est plus bloqué sur le verrou détenu     #
+# par le veilleur gate), et (2) le snapshot STALE du veilleur (relecture       #
+# antérieure à son put gate) atterrit en dernier et écrase les écritures du     #
+# dispatch (ticket_key/prompted perdus en T1 ; ticket_key perdu en T2).        #
+# --------------------------------------------------------------------------- #
+class Ops44RegressionTests(CfgFixture):
+    """T1-T2 : non-régressions OPS-44 — le RMW ledger du veilleur et le
+    dispatch `handle_event` sont sérialisés par le MÊME `_dispatch_lock`,
+    avec relecture fraîche À L'INTÉRIEUR du verrou. Déterministe : aucun
+    sleep — uniquement des threading.Event et des waits/joins BORNÉS
+    (échec explicite au timeout, jamais un hang silencieux).
+
+    Lock order ticket->session : `handle_event` prend `cfg.ticket_lock`
+    PUIS `_dispatch_lock` ; le `step()` du veilleur prend `_dispatch_lock`
+    DIRECTEMENT (jamais `ticket_lock`). La sérialisation testée est donc
+    bien celle de `_dispatch_lock` — pas absorbée par le verrou externe."""
+
+    def _payload(self):
+        # Shape EXACT post-state-gate (cf. ClaimLeaseTests/Ops41) :
+        # sequence_id non-None ET state.group == "unstarted".
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
+
+    def _ctx(self, cfg, transport, sid, worktree_dir="/old/wt"):
+        """Ctx de veille de forme locale (cf. app._watch_ctx). `project_id`
+        OBLIGATOIRE : cleanup_worktree n'émet le DELETE que s'il est présent."""
+        return {
+            "session_id": sid,
+            "machine": "lsis-2",
+            "directory": "/mnt/hdd/home/bruno/gitops",
+            "ticket_key": "OPS-12",
+            "project_uuid": "pj-uuid-1",
+            "wi_uuid": "wi-uuid-1",
+            "base_url": "http://oc.test",
+            "password": "fake-pw",
+            "cfg": cfg,
+            "transport": transport,
+            "registered_at": 1_000_000,
+            "project_id": "pid-ops-1",
+            "worktree_dir": worktree_dir,
+        }
+
+    def _gate(self, cfg):
+        """Wrapper d'INSTANCE de `cfg.ledger.put` (shadow d'attribut ;
+        `original_put` capturé d'abord) : ne gate que le PREMIER put émis
+        par le thread nommé `OPS44-W` — set `w_put`, puis bloc borné
+        `w_release.wait(timeout=10)` en enregistrant un flag de timeout
+        (asserté vide par le main). Tous les autres threads passent sans
+        gate. Sûr : le veilleur appelle put sous `_dispatch_lock` mais le
+        gate ne tient JAMAIS `Ledger._lock` — c'est précisément le
+        verrou de dispatch qu'on teste, pas l'implémentation du ledger."""
+        original_put = cfg.ledger.put
+        state = {"armed": True}
+        w_put = threading.Event()
+        w_release = threading.Event()
+        timeouts = []
+
+        def gated_put(session_id, meta, now):
+            if state["armed"] \
+                    and threading.current_thread().name == "OPS44-W":
+                state["armed"] = False
+                w_put.set()
+                if not w_release.wait(timeout=10):
+                    timeouts.append(now)
+            return original_put(session_id, meta, now)
+
+        cfg.ledger.put = gated_put
+        return w_put, w_release, timeouts
+
+    # -- T1 : chemin terminal du veilleur vs dispatch concurrent ------------- #
+    def test_t1_terminal_watcher_put_serialized_with_dispatch(self):
+        # OPS-44 : le chemin terminal (carte finale) fait un RMW ledger sous
+        # `_dispatch_lock` avec relecture fraîche. Le dispatch concurrent doit
+        # être BLOQUÉ sur ce verrou jusqu'au put du veilleur ; sans ça, le
+        # snapshot stale du veilleur écrase ticket_key/prompted écrits après.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ticket_key = f"{LIVE_PROJECT_UUID}-12"
+        sid = app.derive_session_id(ticket_key)
+
+        # Seed : PAS de ticket_key, prompted=False.
+        cfg.ledger.put(sid, dict(app._meta(None), worktree_dir="/old/wt"),
+                       1_000_000)
+        w_put, w_release, timeouts = self._gate(cfg)
+
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = "succeeded"
+        self.assertTrue(cfg.watcher.register(self._ctx(cfg, ft, sid)))
+
+        w_errs = []
+        d_errs = []
+        d_done = threading.Event()
+        result = {}
+
+        def run_watcher():
+            try:
+                # Trace FIXÉ : meta lue, _ensure_card (POST -> 201), puis sous
+                # lock relecture fraîche + put gate (last_card=1_000_600) ;
+                # après le put : cleanup_worktree (DELETE 204) + remove(sid).
+                cfg.watcher.step(now=1_000_600)
+            except Exception as exc:  # noqa: BLE001
+                w_errs.append(exc)
+
+        def run_dispatch():
+            try:
+                result["res"] = app.handle_event(
+                    cfg, self._payload(), transport=ft, now=1_000_640)
+            except Exception as exc:  # noqa: BLE001
+                d_errs.append(exc)
+            finally:
+                d_done.set()
+
+        w_thread = threading.Thread(target=run_watcher, name="OPS44-W")
+        w_thread.start()
+        self.assertTrue(w_put.wait(timeout=10),
+                        "le put terminal du veilleur n'a jamais atteint le "
+                        "gate")
+
+        d_thread = threading.Thread(target=run_dispatch, name="OPS44-D")
+        d_thread.start()
+        # Sous le code fixé : le dispatch est bloqué sur `_dispatch_lock`
+        # détenu par le veilleur gate => non terminé après 2 s. PREUVE de
+        # sérialisation (sous le mutant il complète => assertion ROUGE).
+        self.assertFalse(
+            d_done.wait(timeout=2),
+            "dispatch terminé alors que le veilleur détenait le verrou : "
+            "_dispatch_lock ne sérialise pas (mutant)")
+
+        w_release.set()
+        d_thread.join(timeout=15)
+        w_thread.join(timeout=15)
+        self.assertFalse(d_thread.is_alive(), "thread dispatch bloqué")
+        self.assertFalse(w_thread.is_alive(), "thread veilleur bloqué")
+        self.assertEqual(timeouts, [], "bloc gate en timeout (10 s)")
+        self.assertEqual(w_errs, [], f"veilleur a levé : {w_errs!r}")
+        self.assertEqual(d_errs, [], f"dispatch a levé : {d_errs!r}")
+
+        res = result["res"]
+        self.assertEqual(res.status, 200)
+        meta = cfg.ledger.get(sid, 1_000_640)
+        self.assertEqual(meta.get("ticket_key"), ticket_key)
+        self.assertIs(meta.get("prompted"), True)
+
+    # -- T2 : resync F4 (dossier serveur) vs dispatch concurrent ------------- #
+    def test_t2_f4_resync_put_serialized_with_dispatch(self):
+        # OPS-44 / F4 : le RMW ledger déclenché par la resync
+        # `location.directory` (serveur autoritaire) se fait sous
+        # `_dispatch_lock` avec relecture fraîche. Le dispatch concurrent
+        # (throttle 30 s dépassé => chemin complet, prompted=True => pas de
+        # heal) doit être sérialisé ; sans ça le merge F4 stale (relecture
+        # nécessairement ANTÉRIEURE à son put gate) atterrit en dernier et
+        # perd ticket_key.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ticket_key = f"{LIVE_PROJECT_UUID}-12"
+        sid = app.derive_session_id(ticket_key)
+
+        # Seed SANS ticket_key ; PAS de session_outcomes => outcome
+        # non-terminal => le put F4 est le SEUL put du veilleur.
+        cfg.ledger.put(
+            sid,
+            dict(app._meta(None), prompted=True, worktree_dir="/orig/wt",
+                 last_card=1_000_000, dispatches=[1_000_000]),
+            1_000_000)
+        w_put, w_release, timeouts = self._gate(cfg)
+
+        def wrapper(url, method, headers, data, timeout):
+            status, body = ft(url, method, headers, data, timeout)
+            if method == "GET" and status == 200 and "/api/session/" in url \
+                    and not url.endswith("/permission") \
+                    and not url.endswith("/message"):
+                try:
+                    parsed = json.loads(body.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    parsed = None
+                if isinstance(parsed, dict) \
+                        and isinstance(parsed.get("data"), dict):
+                    # Forme enveloppée réelle {"data": {...}} : on injecte
+                    # location.directory comme le ferait le serveur.
+                    parsed["data"]["location"] = {"directory": "/real/wt"}
+                    body = json.dumps(parsed).encode("utf-8")
+            return status, body
+
+        ft.sessions.add(sid)
+        self.assertTrue(cfg.watcher.register(
+            self._ctx(cfg, wrapper, sid, worktree_dir="/orig/wt")))
+
+        w_errs = []
+        d_errs = []
+        d_done = threading.Event()
+        result = {}
+
+        def run_watcher():
+            try:
+                # Bloc F4 : premier put du veilleur, gate sous lock avec
+                # relecture fraîche, put dict(fresh, worktree_dir="/real/wt").
+                cfg.watcher.step(now=1_000_030)
+            except Exception as exc:  # noqa: BLE001
+                w_errs.append(exc)
+
+        def run_dispatch():
+            try:
+                # Throttle dépassé : should_update_card(1_000_000,
+                # 1_000_060) -> 60 >= 30 => chemin complet ; prompted=True
+                # => pas de heal ; put final écrit ticket_key ET préserve
+                # worktree_dir via `worktree_dir or cur.get(...)`.
+                result["res"] = app.handle_event(
+                    cfg, self._payload(), transport=wrapper, now=1_000_060)
+            except Exception as exc:  # noqa: BLE001
+                d_errs.append(exc)
+            finally:
+                d_done.set()
+
+        w_thread = threading.Thread(target=run_watcher, name="OPS44-W")
+        w_thread.start()
+        self.assertTrue(w_put.wait(timeout=10),
+                        "le put F4 du veilleur n'a jamais atteint le gate")
+
+        d_thread = threading.Thread(target=run_dispatch, name="OPS44-D")
+        d_thread.start()
+        # Sous le code fixé : dispatch bloqué sur le verrou détenu par le
+        # gate F4 => non terminé après 2 s. PREUVE de sérialisation.
+        self.assertFalse(
+            d_done.wait(timeout=2),
+            "dispatch terminé alors que le veilleur détenait le verrou F4 : "
+            "_dispatch_lock ne sérialise pas (mutant)")
+
+        w_release.set()
+        d_thread.join(timeout=15)
+        w_thread.join(timeout=15)
+        self.assertFalse(d_thread.is_alive(), "thread dispatch bloqué")
+        self.assertFalse(w_thread.is_alive(), "thread veilleur bloqué")
+        self.assertEqual(timeouts, [], "bloc gate en timeout (10 s)")
+        self.assertEqual(w_errs, [], f"veilleur a levé : {w_errs!r}")
+        self.assertEqual(d_errs, [], f"dispatch a levé : {d_errs!r}")
+
+        meta = cfg.ledger.get(sid, 1_000_060)
+        self.assertEqual(meta.get("ticket_key"), ticket_key)
+        self.assertEqual(meta.get("worktree_dir"), "/real/wt")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
