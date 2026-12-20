@@ -31,12 +31,14 @@
 #     (routage severity=warning → receiver famille-matrix).
 # Intervalle d'évaluation : 1m (défaut Loki). Pas de `for` : le sentinel est
 # rare et significatif — tir à la première évaluation qui le voit.
-# Angle mort connu (revue indépendante OPS-49, P2) : si le pipeline
-# receiver→Loki casse ou si le label service_name dérive, count_over_time ne
-# matche plus rien → vecteur vide → l'alerte devient silencieusement aveugle.
-# Le flux receiver émet des lignes prouvées toutes les ~3-7 s (healthz/readyz) ;
-# un compagnon absent()-style sur ce flux est le remède (suivi dédié, hors
-# périmètre OPS-49).
+# Angle mort documenté par la revue indépendante OPS-49 (finding P2-1) : si le
+# pipeline receiver→Loki casse ou si le label service_name dérive,
+# count_over_time ne matche plus rien → vecteur vide → l'alerte sentinel
+# devient silencieusement aveugle. Ce trou est fermé par OPS-52 : la règle
+# compagnon OpenCodeReceiverStreamSilent (même groupe) repose sur
+# absent_over_time(log-range), idiom documenté de Loki v3.6.x (metric_queries,
+# « Log range aggregations ») ; un vecteur vide ne tirant jamais (vide ≠ zéro),
+# le remède matérialise la valeur 1 pendant le silence du flux.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -56,3 +58,11 @@ data:
             annotations:
               summary: "opencode receiver : sentinel racine du SessionWatcher déclenché"
               description: "Le receiver opencode loggue le sentinel racine : la liste GET /api/session ne contient PAS la session veillée -> forme inattendue (scoping/pagination/champ manquant sur le v2.5.1 déployé ?). Le watcher reste en fail-safe (veille continue) mais la chaîne OPS-42 (reap + carte finale + cleanup worktree) ne se complétera pas. Vérifier : logs du pod receiver (namespace opencode), forme live de GET /api/session, version opencode déployée. dashboard_url: https://grafana.ebruno.fr"
+          - alert: OpenCodeReceiverStreamSilent
+            expr: absent_over_time({namespace="opencode", service_name="opencode-receiver"}[15m])
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "opencode receiver : flux Loki silencieux — la règle sentinel est aveugle (anti-silence OPS-52)"
+              description: "absent_over_time retourne 1 quand le flux receiver n'a émis AUCUNE ligne sur 15m (le receiver loggue prouvé toutes les ~3-7 s : healthz/readyz) : le pipeline receiver→Loki est cassé ou le label service_name a dérivé, et OpenCodeReceiverSessionShapeDrift ne peut plus jamais tirer. Vérifier : pod receiver (namespace opencode), labels Loki du flux, ruler Loki. dashboard_url: https://grafana.ebruno.fr"
