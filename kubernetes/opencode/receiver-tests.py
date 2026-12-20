@@ -2773,3 +2773,7 @@ class Ops44RegressionTests(CfgFixture):
         meta = cfg.ledger.get(sid, 1_000_060)
         self.assertEqual(meta.get("ticket_key"), ticket_key)
         self.assertEqual(meta.get("worktree_dir"), "/real/wt")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
