@@ -63,6 +63,32 @@ ROUTES = {
         "directory": "/home/bruno/gitops",
         "agent": "orchestration/lead",
     },
+    # Projet Plane « DOT » (dotfiles) -> clone DÉDIÉ sur lsis-2 (jamais le
+    # .dotfiles vivant de la session hôte).
+    "39fe9910-9922-4ee2-880e-8a62e35bd93c": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/Documents/GitHub/dotfiles",
+        "agent": "orchestration/lead",
+    },
+    # Projet Plane « QMS » (quarkus-microservices-starter) -> clone lsis-2.
+    "c649f1d0-9da8-48e2-9040-79dc8c2a1dbc": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/Documents/GitHub/starter-quarkus-microservices",
+        "agent": "orchestration/lead",
+    },
+    # Projet Plane « QMP » (quarkus-ms-platform, libs amont de QMS) -> clone lsis-2.
+    "58669bc8-4d80-4b7e-b0d1-a893f90989e5": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/Documents/GitHub/quarkus-ms-platform",
+        "agent": "orchestration/lead",
+    },
+    # Projet Plane « TCH » (teaching, gouvernance du corpus) -> lsis-1 ; agent
+    # enseignement (seule exception au lead par défaut).
+    "f4c2fbf3-2fe6-4cef-93b2-2462240b5f16": {
+        "machine": "lsis-1",
+        "directory": "/Users/bruno/Documents/Teaching",
+        "agent": "teaching/lead",
+    },
     "_default": None,
 }
 
