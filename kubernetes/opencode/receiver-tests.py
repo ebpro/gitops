@@ -1947,6 +1947,14 @@ class RoutesTableTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        try:
+            import yaml  # noqa: F401 — gen.py en dépend (non déclaré) ; image CI stdlib-only
+        except ImportError:
+            raise unittest.SkipTest(
+                "PyYAML absent (image CI python:3.12-slim stdlib-only) — "
+                "RoutesTableTests skippé ; dépendance non déclarée d'OPS-39, "
+                "voir PR #71"
+            )
         gen_path = os.path.join(HERE, "receiver", "gen.py")
         spec = importlib.util.spec_from_file_location("ocreceiver_gen",
                                                       gen_path)
