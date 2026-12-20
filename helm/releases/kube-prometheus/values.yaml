@@ -56,8 +56,12 @@ alertmanager:
         # donc il traverserait ce point) est exclu explicitement, et le filtre
         # severity écarte aussi InfoInhibitor + severity=info (squashés par la
         # null-route de fin de liste, donc eux aussi traversant ce point) : la
-        # famille ne reçoit que les alertes VRAIES — exactement celles qui
-        # partent déjà vers ebpro.
+        # famille ne reçoit que les alertes VRAIES. (2026-12-20 : la
+        # formulation d'origine « exactement celles qui partent déjà vers
+        # ebpro » est périmée — le receiver ebpro a été retiré au prune
+        # 2026-12-04 ; famille-matrix est aujourd'hui le SEUL receiver vivant
+        # du routage, et aussi le receiver de la route racine ; les seules
+        # autres cibles sont les null-routes de squash.)
         - receiver: famille-matrix
           matchers:
             - severity =~ "critical|warning"
