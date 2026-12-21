@@ -14,3 +14,24 @@ data:
   API_BASE_URL: "http://cache-server.ci.svc:3000"
   CACHE_CLEANUP_OLDER_THAN_DAYS: "90"
   ENABLE_DIRECT_DOWNLOADS: "false"
+  # OPS-62 (2026-12-21) — OIDC issuer pin + hard cache cap.
+  # ACTIONS_TOKEN_ISSUER: pin the GitHub Actions token issuer explicitly.
+  # It equals the falcondev cache-server vendor default, so behavior is
+  # unchanged today; the pin turns an implicit vendor assumption into a
+  # reviewed git fact and survives a future upstream default drift.
+  # CACHE_MAX_SIZE_BYTES: 10 GiB (10 * 1024^3) = 50% of the 20Gi Garage
+  # data bucket (actions-cache). Hard cap on finalized cache payloads;
+  # LRU eviction runs down to 90% of the budget after each finalize.
+  # Unset on the S3 driver the cap is UNLIMITED — unbounded growth would
+  # risk data loss on the shared 20Gi Garage PVC.
+  # DELIBERATE ABSENCE — ACTIONS_TOKEN_AUDIENCE + ACTIONS_TOKEN_JWKS_URL:
+  # the audience check is skipped when unset; pinning an audience without
+  # empirical verification of the real `aud` claim risks rejecting ALL
+  # tokens (total cache outage) — wrong-audience risk is asymmetric vs
+  # zero current benefit for a cluster-internal-only server behind
+  # NetPol. JWKS keys are discovered from the issuer URL, so no pin is
+  # needed there. The fork-PR isolation test (OPS-62 DoD-b) empirically
+  # verifies token validation before DoD-a(2) closure; an audience
+  # mismatch would surface as 401 "Invalid token".
+  ACTIONS_TOKEN_ISSUER: "https://token.actions.githubusercontent.com"
+  CACHE_MAX_SIZE_BYTES: "10737418240"

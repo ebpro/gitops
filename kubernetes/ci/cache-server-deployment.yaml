@@ -16,6 +16,17 @@ spec:
       app.kubernetes.io/instance: cache-server
   template:
     metadata:
+      annotations:
+        checksum/config: "434240b675a7"
+        # OPS-62 (2026-12-21) — restart trigger for the ConfigMap change
+        # (OIDC issuer pin + CACHE_MAX_SIZE_BYTES cap). The cache-server
+        # consumes its config via envFrom at pod start only; an ArgoCD-synced
+        # ConfigMap edit does NOT restart running pods, so bumping the
+        # pod-template hash forces the rollout. Strategy is Recreate
+        # (single replica): expect seconds-to-minutes downtime. Currently
+        # inert — the actions-cache bucket holds 0 objects — so zero user
+        # impact. Value = sha256 of cache-server-configmap.yaml, first 12
+        # hex (llm-gateway convention); recompute on every ConfigMap edit.
       labels:
         app.kubernetes.io/name: cache-server
         app.kubernetes.io/instance: cache-server
