@@ -72,6 +72,15 @@ env:
 
 external_secrets:
   app_env_existingSecret: plane-app-secrets
+  # OPS-17 — Les défauts du chart pour env.secret_key / env.live_server_secret_key sont des
+  # CONSTANTES PUBLIQUES : `requireExplicitSecrets: true` n'échoue que sur valeur vide
+  # (_helpers.tpl L190-197), ne se déclenche donc jamais — racine OPS-9. Pointer
+  # app_keys_existingSecret sur le Secret ESO `plane-app-secrets` : le chart n'émet aucune des
+  # deux clés (garde live-env.yaml L11-13) et l'ajoute en DERNIÈRE entrée envFrom
+  # (later-source-wins) sur live/api/worker/beat-worker/migrator. Mesuré 2026-12-21 sur plane
+  # v1.5.1 : clé INERTE (zod apps/live, requireSecretKey non câblé, auth WS cookie) → impact
+  # nul ; expose latente fermée (fallback 34c sha12 e240a293b0f5 vs Vault 48c sha12 a9741539c2b6).
+  app_keys_existingSecret: plane-app-secrets
   # Doc-store credentials now come from Vault via ExternalSecret
   # (kubernetes/postgresql/plane-doc-store-external-secret.yaml).
   # The chart-rendered secret shipped MINIO default admin/password.
