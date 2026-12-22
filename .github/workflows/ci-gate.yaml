@@ -8,7 +8,7 @@
 #   kubeconform ghcr.io/yannh/kubeconform:v0.8.0 (entrypoint /kubeconform) — multi-arch {amd64, arm64}: runs NATIVE, no pin
 #   helm        alpine/helm:3.22.1              (entrypoint helm; v3 == ArgoCD v3.5.1 renderer) — multi-arch {amd64, arm64}: runs NATIVE, no pin
 #   gitleaks    zricethezav/gitleaks:v8.30.1    (entrypoint gitleaks) — multi-arch {amd64, arm64}: runs NATIVE, no pin
-#   python      python:3.12-slim               (interpreter python3; image ships CMD python3, NO ENTRYPOINT — pass "python3 <script>" as the container command) — multi-arch {amd64, arm64}: runs NATIVE, no pin
+#   python      python:3.12-slim               (interpreter python3; image ships CMD python3, NO ENTRYPOINT — pass "python3 <script>" as the container command) — multi-arch {amd64, arm64}: runs NATIVE, no pin; receiver-tests suite command installs git in-container (OPS-58 rescue-guard tests build real git repos)
 # Why native: Go binaries emulated under qemu-user CRASH on arm64 runners —
 # run #3 (2026-11-29, ARC runner arm) died "runtime: lfstack.push invalid
 # packing" before the scan started. The 4 multi-arch jobs therefore carry no
@@ -170,12 +170,18 @@ jobs:
       - name: Run receiver suite + mutant-kill harness
         run: |
           # OPS-47: non-vacuity proof of the OPS-41 F1 regression protection.
-          # The receiver suite is stdlib-unittest and fully offline (FakeTransport,
-          # no sockets, no cluster), so it runs in python:3.12-slim directly.
+          # The receiver suite is stdlib-unittest and offline (FakeTransport,
+          # no sockets, no cluster), BUT it is no longer stdlib-only: the
+          # OPS-58 rescue-guard tests build REAL git repositories offline
+          # (git init/diff/status/ls-files). python:3.12-slim ships no git
+          # binary, so the suite command installs it inside the container
+          # (apt-get is the only non-offline step, and it lives inside the
+          # container command — the mutant-kill command stays unchanged).
           # python:3.12-slim is multi-arch {amd64, arm64}: runs NATIVE, no
           # --platform pin and no binfmt step (same policy as kubeconform /
           # helm / gitleaks above). The image ships CMD python3 with no
-          # ENTRYPOINT, so the container command is "python3 <script>".
+          # ENTRYPOINT, so the container command is "python3 <script>"
+          # (here wrapped in sh -c for the git install).
           # Two commands, both mandatory (rc accumulator, gitleaks pattern —
           # a bare "|| true" would make this job tautologically green):
           #   1. full offline suite — must stay green.
@@ -189,7 +195,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -w "$GITHUB_WORKSPACE" \
             python:3.12-slim \
-            python3 kubernetes/opencode/receiver-tests.py || rc=1
+            sh -c 'apt-get update -qq && apt-get install -y -qq git >/dev/null && python3 kubernetes/opencode/receiver-tests.py' || rc=1
           docker run --rm \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -w "$GITHUB_WORKSPACE" \
