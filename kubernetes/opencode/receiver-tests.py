@@ -15,6 +15,9 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -74,6 +77,9 @@ class FakeTransport:
         self.worktrees = {}  # leaf -> directory (état serveur simulé)
         self.worktree_status = None  # si posé, statut renvoyé par POST worktree
         self.worktree_deletes = []  # directories DELETE (dans l'ordre)
+        # OPS-58 : POST /api/session/<sid>/synthetic (notice de cleanup)
+        self.synthetics = []  # liste de (sid, payload dict)
+        self.synthetic_status = None  # si posé, statut renvoyé par /synthetic
         # OPS-39 FIX 1 : latence SIMULÉE par appel (secondes) ; 0 par défaut
         # (aucun autre test ne ralentit). Rend le test de concurrence SENSIBLE
         # AU VERROU : sans cfg.ticket_lock, les deux threads se marchent
@@ -104,6 +110,15 @@ class FakeTransport:
                     "data": self.messages.get(sid, []),
                     "cursor": {},
                 }).encode()
+            if method == "POST" and url.endswith("/synthetic"):
+                # OPS-58 L3 : message synthétique (resume=false attendu).
+                if self.synthetic_status is not None:
+                    return self.synthetic_status, json.dumps(
+                        {"error": "synthetic refused"}).encode()
+                self.synthetics.append(
+                    (sid, body if isinstance(body, dict) else {}))
+                return 200, json.dumps(
+                    {"id": (body or {}).get("id")}).encode()
             if method == "PATCH":
                 if isinstance(body, dict) and "title" in body and sid:
                     self.session_titles[sid] = body["title"]
@@ -239,6 +254,10 @@ class FakeTransport:
                 except Exception:  # noqa: BLE001
                     pass
         return out
+
+    def synthetic_payloads(self):
+        """OPS-58 : liste des (sid, payload) POSTés sur /synthetic."""
+        return list(self.synthetics)
 
     def prompt_payloads(self):
         out = []
@@ -2855,6 +2874,253 @@ class Ops44RegressionTests(CfgFixture):
         meta = cfg.ledger.get(sid, 1_000_060)
         self.assertEqual(meta.get("ticket_key"), ticket_key)
         self.assertEqual(meta.get("worktree_dir"), "/real/wt")
+
+
+# --------------------------------------------------------------------------- #
+# OPS-58 — garde de sauvetage des worktrees + notice de cleanup + prompt      #
+# --------------------------------------------------------------------------- #
+class Ops58CleanupHardeningTests(CfgFixture):
+    """OPS-58 : L1 garde de sauvetage (bundle 0700/0600, skip si échec),
+    L2 contrat de commits incrémentaux dans le prompt, L3 notification
+    synthétique (resume=false) dans la session à CHAQUE issue."""
+
+    def _git_env(self):
+        env = dict(os.environ)
+        env.update({
+            "GIT_AUTHOR_NAME": "recv-test",
+            "GIT_AUTHOR_EMAIL": "recv-test@example.invalid",
+            "GIT_COMMITTER_NAME": "recv-test",
+            "GIT_COMMITTER_EMAIL": "recv-test@example.invalid",
+        })
+        return env
+
+    def _git(self, args, cwd=None):
+        proc = subprocess.run(
+            ["git"] + list(args), cwd=cwd or None, env=self._git_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        return proc.stdout
+
+    def _make_git_dir(self):
+        d = tempfile.mkdtemp(prefix="ocrecv-wt-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self._git(["init", "-q", d])
+        with open(os.path.join(d, "tracked.txt"), "w", encoding="utf-8") as fh:
+            fh.write("one\\n")
+        self._git(["-C", d, "add", "tracked.txt"])
+        self._git(["-C", d, "-c", "commit.gpgsign=false", "commit", "-q",
+                   "-m", "init"])
+        return d
+
+    def _fake_home(self):
+        h = tempfile.mkdtemp(prefix="ocrecv-home-")
+        self.addCleanup(shutil.rmtree, h, ignore_errors=True)
+        prev = os.environ.get("HOME")
+        os.environ["HOME"] = h
+        if prev is None:
+            self.addCleanup(os.environ.pop, "HOME", None)
+        else:
+            self.addCleanup(os.environ.__setitem__, "HOME", prev)
+        return h
+
+    @staticmethod
+    def _rescue_base(home):
+        return os.path.join(home, ".local", "share", "opencode",
+                            "worktree-rescue")
+
+    def _ctx(self, cfg, transport, wt, sid="ses_ops58", code="OPS-58"):
+        return {
+            "session_id": sid,
+            "machine": "lsis-2",
+            "directory": "/mnt/hdd/home/bruno/gitops",
+            "ticket_key": "OPS-58",
+            "project_uuid": "pj-uuid-1",
+            "wi_uuid": "wi-uuid-1",
+            "base_url": "http://oc.test",
+            "password": "fake-pw",
+            "cfg": cfg,
+            "transport": transport,
+            "project_id": "pid-ops-1",
+            "worktree_dir": wt,
+            "code": code,
+        }
+
+    @staticmethod
+    def _synthetic_calls(ft):
+        out = []
+        for method, url, _headers, data in ft.calls:
+            if method == "POST" and url.endswith("/synthetic"):
+                try:
+                    payload = json.loads(data.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    payload = None
+                out.append((url, payload))
+        return out
+
+    # (a) worktree SALE -> bundle 3 fichiers 0700/0600 puis DELETE + notice -- #
+    def test_a_dirty_worktree_rescued_then_deleted_and_notified(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        home = self._fake_home()
+        wt = self._make_git_dir()
+        with open(os.path.join(wt, "tracked.txt"), "w", encoding="utf-8") as fh:
+            fh.write("one\\nmodified\\n")
+        with open(os.path.join(wt, "notes.txt"), "w", encoding="utf-8") as fh:
+            fh.write("untracked\\n")
+        app.cleanup_worktree(self._ctx(cfg, ft, wt), app.LOG)
+        # suppression émise
+        self.assertEqual(ft.worktree_deletes, [wt])
+        # bundle de secours : 1 dossier OPS-58-<UTCts>, 3 fichiers, modes
+        base = self._rescue_base(home)
+        bundles = os.listdir(base)
+        self.assertEqual(len(bundles), 1)
+        self.assertTrue(bundles[0].startswith("OPS-58-"), bundles)
+        bundle = os.path.join(base, bundles[0])
+        self.assertEqual(stat.S_IMODE(os.stat(bundle).st_mode), 0o700)
+        self.assertEqual(sorted(os.listdir(bundle)),
+                         ["diff.patch", "status.txt", "untracked.txt"])
+        for name in ("diff.patch", "status.txt", "untracked.txt"):
+            mode = stat.S_IMODE(os.stat(os.path.join(bundle, name)).st_mode)
+            self.assertEqual(mode, 0o600, name)
+        with open(os.path.join(bundle, "status.txt"), encoding="utf-8") as fh:
+            self.assertIn("tracked.txt", fh.read())
+        with open(os.path.join(bundle, "untracked.txt"), encoding="utf-8") as fh:
+            untracked_txt = fh.read()
+        self.assertIn("notes.txt", untracked_txt)
+        with open(os.path.join(bundle, "diff.patch"), encoding="utf-8") as fh:
+            diff_txt = fh.read()
+        self.assertIn("+one", diff_txt)
+        self.assertIn("modified", diff_txt)
+        # notice synthétique : path /api/session/<sid>/synthetic, resume=false
+        syn = self._synthetic_calls(ft)
+        self.assertEqual(len(syn), 1)
+        url, payload = syn[0]
+        self.assertTrue(url.endswith("/api/session/ses_ops58/synthetic"), url)
+        self.assertIs(payload.get("resume"), False)
+        self.assertTrue(str(payload.get("id", "")).startswith("msg_"))
+        self.assertIn(wt, payload.get("text", ""))
+        self.assertIn("supprimé", payload.get("text", ""))
+        self.assertIn(bundle, payload.get("text", ""))
+
+    # (b) worktree PROPRE -> aucun bundle, DELETE + notice ------------------- #
+    def test_b_clean_worktree_deleted_without_bundle_and_notified(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        home = self._fake_home()
+        wt = self._make_git_dir()
+        app.cleanup_worktree(self._ctx(cfg, ft, wt), app.LOG)
+        self.assertEqual(ft.worktree_deletes, [wt])
+        self.assertFalse(os.path.exists(self._rescue_base(home)))
+        syn = self._synthetic_calls(ft)
+        self.assertEqual(len(syn), 1)
+        _url, payload = syn[0]
+        self.assertIs(payload.get("resume"), False)
+        self.assertIn(wt, payload.get("text", ""))
+        self.assertIn("supprimé", payload.get("text", ""))
+        self.assertNotIn("Bundle de secours", payload.get("text", ""))
+
+    # (c) SALE + export du bundle en échec -> DELETE SKIPPÉ + commentaire ---- #
+    def test_c_rescue_export_failure_skips_deletion_and_comments_plane(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        home = self._fake_home()
+        # `.local` est un FICHIER -> makedirs du bundle échoue (export KO)
+        with open(os.path.join(home, ".local"), "w", encoding="utf-8") as fh:
+            fh.write("blocker\\n")
+        wt = self._make_git_dir()
+        with open(os.path.join(wt, "tracked.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\\n")
+        app.cleanup_worktree(self._ctx(cfg, ft, wt), app.LOG)
+        self.assertEqual(ft.worktree_deletes, [])  # suppression SKIPPÉE
+        bodies = [b.decode("utf-8", "replace")
+                  for b in ft.plane_comment_bodies()]
+        self.assertTrue(
+            any("worktree preserved at" in b and wt in b for b in bodies),
+            bodies)
+        syn = self._synthetic_calls(ft)
+        self.assertEqual(len(syn), 1)
+        _url, payload = syn[0]
+        self.assertIn(wt, payload.get("text", ""))
+        self.assertIn("conservé", payload.get("text", ""))
+
+    # (d) dossier worktree ABSENT -> DELETE comme avant, sans rescue --------- #
+    def test_d_missing_worktree_dir_deletes_without_rescue(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        home = self._fake_home()
+        holder = tempfile.mkdtemp(prefix="ocrecv-nodir-")
+        self.addCleanup(shutil.rmtree, holder, ignore_errors=True)
+        wt = os.path.join(holder, "gone")
+        app.cleanup_worktree(self._ctx(cfg, ft, wt), app.LOG)
+        self.assertEqual(ft.worktree_deletes, [wt])
+        self.assertFalse(os.path.exists(self._rescue_base(home)))
+        self.assertEqual(len(self._synthetic_calls(ft)), 1)
+
+    # (e) git status rc != 0 -> suppression SKIPPÉE + commentaire + notice --- #
+    def test_e_git_status_failure_skips_deletion_and_notifies(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        self._fake_home()
+        wt = tempfile.mkdtemp(prefix="ocrecv-nogit-")  # PAS un dépôt git
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        app.cleanup_worktree(self._ctx(cfg, ft, wt), app.LOG)
+        self.assertEqual(ft.worktree_deletes, [])
+        bodies = [b.decode("utf-8", "replace")
+                  for b in ft.plane_comment_bodies()]
+        self.assertTrue(
+            any("worktree preserved at" in b and wt in b for b in bodies),
+            bodies)
+        syn = self._synthetic_calls(ft)
+        self.assertEqual(len(syn), 1)
+        _url, payload = syn[0]
+        self.assertIn(wt, payload.get("text", ""))
+        self.assertIn("conservé", payload.get("text", ""))
+
+    # (f) L2 : le prompt de dispatch exige les commits incrémentaux ---------- #
+    def test_f_dispatch_prompt_requires_incremental_commits(self):
+        ev = app.Event({"event": "issue", "data": {"state": {"name": "Backlog"}}})
+        text = app._dispatch_prompt("OPS-58", "/repo", {}, ev, code="OPS-58")
+        self.assertIn("committe après chaque étape significative", text)
+        self.assertIn(
+            "Si tu atteins une limite (nombre d'étapes ou de temps)", text)
+        self.assertIn("committe ton travail AVANT de t'arrêter", text)
+
+    # (g) échec transport de la notice synthétique -> jamais propagé --------- #
+    def test_g_synthetic_failure_never_propagates(self):
+        class SyntheticBoomTransport(FakeTransport):
+            def __call__(self, url, method, headers, data, timeout):
+                if method == "POST" and url.endswith("/synthetic"):
+                    raise OSError("connection refused")
+                return super().__call__(url, method, headers, data, timeout)
+
+        cfg = self.make_cfg()
+        ft = SyntheticBoomTransport()
+        self._fake_home()
+        wt = self._make_git_dir()
+        app.cleanup_worktree(self._ctx(cfg, ft, wt), app.LOG)  # ne lève pas
+        self.assertEqual(ft.worktree_deletes, [wt])
+        self.assertEqual(self._synthetic_calls(ft), [])
+
+    # (h) _write_private : gros payload écrit EN TOTALITÉ + mode 0600 -------- #
+    def test_h_write_private_large_payload_full_and_0600(self):
+        d = tempfile.mkdtemp(prefix="ocrecv-wp-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "bundle.bin")
+        payload = bytes(range(256)) * (2 * 1024 * 1024 // 256)
+        self.assertEqual(len(payload), 2 * 1024 * 1024)
+        prev_umask = os.umask(0o022)
+        try:
+            app._write_private(path, payload)
+        finally:
+            os.umask(prev_umask)
+        with open(path, "rb") as fh:
+            got = fh.read()
+        self.assertEqual(len(got), len(payload))
+        self.assertEqual(got, payload)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
 
 if __name__ == "__main__":
