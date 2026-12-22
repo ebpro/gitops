@@ -87,10 +87,12 @@ data:
     import base64
     import hashlib
     import hmac
+    import html
     import json
     import logging
     import os
     import re
+    import subprocess
     import threading
     import time
     import urllib.error
@@ -461,8 +463,206 @@ data:
             self.remove(sid)
 
 
+    # --------------------------------------------------------------------------- #
+    # OPS-58 : garde de sauvetage + transparence du cleanup worktree               #
+    # --------------------------------------------------------------------------- #
+    GIT_TIMEOUT_SECONDS = 30
+    RESCUE_SUBDIR = os.path.join(".local", "share", "opencode", "worktree-rescue")
+
+
+    def _run_git(args, cwd, logger):
+        """Exécute une commande git avec timeout EXPLICITE (OPS-58).
+
+        Retourne (returncode, stdout_bytes). Les erreurs d'OS ou le timeout
+        remontent à l'appelant (qui décide : rescue -> skip de la suppression).
+        Jamais de contenu git loggé : rc + args + chemin seulement."""
+        proc = subprocess.run(
+            ["git"] + list(args),
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if proc.returncode != 0:
+            logger.warning("git %s (cwd %s) -> rc=%s", " ".join(args), cwd,
+                           proc.returncode)
+        return proc.returncode, proc.stdout
+
+
+    def _write_private(path, data: bytes) -> None:
+        """Écrit un fichier en 0600 (le mode de os.open est filtré par umask ->
+        chmod explicite après écriture). Boucle d'écriture complète puis fsync :
+        un os.write unique peut être partiel (review P2) et le bundle doit être
+        durable AVANT la suppression du worktree."""
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("écriture partielle de %s" % path)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(path, 0o600)
+
+
+    def _rescue_key(ctx: dict, worktree_dir) -> str:
+        """Nom de bundle : code humain du ticket (ctx `code`), sinon `ticket_key`,
+        sinon le nom du dossier du worktree, sinon « unknown ». Assaini pour un
+        chemin sûr (aucun séparateur ni traversal)."""
+        raw = ctx.get("code") or ctx.get("ticket_key")
+        if not raw and worktree_dir:
+            raw = os.path.basename(os.path.normpath(worktree_dir))
+        if not raw:
+            raw = "unknown"
+        key = re.sub(r"[^A-Za-z0-9._-]", "_", str(raw)).strip("._")
+        return key or "unknown"
+
+
+    def _export_rescue_bundle(ctx: dict, worktree_dir, status_bytes: bytes,
+                              logger) -> str:
+        """Crée ~/.local/share/opencode/worktree-rescue/<KEY>-<UTCts>/ (0700) avec
+        diff.patch, status.txt, untracked.txt (0600). Lève sur tout échec (git
+        rc != 0, timeout, OS) : l'appelant SKIPPE alors la suppression. Le contenu
+        des fichiers n'est JAMAIS loggé (chemin du bundle seulement)."""
+        ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        base = os.path.join(os.path.expanduser("~"), RESCUE_SUBDIR)
+        bundle = os.path.join(base, f"{_rescue_key(ctx, worktree_dir)}-{ts}")
+        os.makedirs(bundle, mode=0o700, exist_ok=True)
+        os.chmod(bundle, 0o700)
+        rc, diff_out = _run_git(["diff", "HEAD"], worktree_dir, logger)
+        if rc != 0:
+            raise RuntimeError(f"git diff HEAD rc={rc}")
+        rc, untracked_out = _run_git(
+            ["ls-files", "--others", "--exclude-standard"], worktree_dir, logger
+        )
+        if rc != 0:
+            raise RuntimeError(f"git ls-files rc={rc}")
+        _write_private(os.path.join(bundle, "diff.patch"), diff_out)
+        _write_private(os.path.join(bundle, "status.txt"), status_bytes)
+        _write_private(os.path.join(bundle, "untracked.txt"), untracked_out)
+        return bundle
+
+
+    def _notify_plane_preserved(ctx: dict, logger, worktree_dir,
+                                reason: str) -> None:
+        """OPS-58 L1 : commentaire Plane best-effort quand la suppression est
+        SKIPPÉE (garde). Le commentaire DOIT contenir le littéral « worktree
+        preserved at » + le chemin. Fallback log-only si le token Plane est absent
+        ou le contexte incomplet ; jamais de raise."""
+        ticket_key = ctx.get("ticket_key")
+        try:
+            cfg = ctx.get("cfg")
+            transport = ctx.get("transport")
+            project_uuid = ctx.get("project_uuid")
+            wi_uuid = ctx.get("wi_uuid")
+            token = read_bytes_file(cfg.plane_token_path) if cfg else None
+            if not (cfg and transport and project_uuid and wi_uuid and token):
+                logger.warning(
+                    "worktree preserved at %s (ticket %s) — %s ; commentaire "
+                    "Plane non posté (contexte/token absent)",
+                    worktree_dir, ticket_key, reason,
+                )
+                return
+            plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+            html_body = (
+                "<p>Worktree préservé (garde OPS-58) — worktree preserved at "
+                f"<code>{html.escape(str(worktree_dir))}</code> "
+                f"({html.escape(str(reason))})</p>"
+            )
+            status, _ = plane.create_comment(project_uuid, wi_uuid, html_body)
+            logger.info("worktree preserved at %s (ticket %s) -> commentaire "
+                        "Plane HTTP %s", worktree_dir, ticket_key, status)
+        except Exception as exc:  # noqa: BLE001 — best-effort, jamais fatal
+            logger.warning("worktree preserved at %s (ticket %s) — commentaire "
+                           "Plane échoué: %s: %s", worktree_dir, ticket_key,
+                           type(exc).__name__, exc)
+
+
+    def _build_cleanup_notice(ctx: dict, worktree_dir, branch, deleted: bool,
+                              rescue_bundle=None, reason=None) -> str:
+        """Texte français factuel et court de la notification de cleanup."""
+        ticket = branch or "unknown"
+        repo = str(ctx.get("directory") or "<repo>")
+        recreate = f"git -C {repo} worktree add {worktree_dir} agent/{ticket}"
+        if deleted:
+            text = (
+                f"⚠️ Worktree {worktree_dir} supprimé par le receiver "
+                f"(ticket {ticket} terminé). Branche git agent/{ticket} conservée "
+                f"— recréer le workspace : {recreate}."
+            )
+        else:
+            why = f", {reason}" if reason else ""
+            text = (
+                f"⚠️ Worktree {worktree_dir} conservé par le receiver "
+                f"(ticket {ticket}{why}). Branche git agent/{ticket} conservée "
+                f"— recréer le workspace : {recreate}."
+            )
+        if rescue_bundle:
+            text += f" Bundle de secours : {rescue_bundle}."
+        return text
+
+
+    def _notify_session_cleanup(ctx: dict, logger, worktree_dir, branch,
+                                deleted: bool, rescue_bundle=None,
+                                reason=None) -> None:
+        """OPS-58 L3 : prévient l'HUMAIN DANS LA SESSION via l'API de message
+        synthétique (resume=false -> ne démarre PAS l'agent), à CHAQUE issue du
+        cleanup. Best-effort absolu : toute erreur (transport, 404 session morte)
+        est loggée, jamais propagée."""
+        session_id = ctx.get("session_id")
+        if not session_id:
+            return
+        try:
+            cfg = ctx.get("cfg")
+            transport = ctx.get("transport")
+            base_url = ctx.get("base_url")
+            password = ctx.get("password")
+            if not (cfg and transport and base_url):
+                logger.warning("cleanup notice %s non envoyée (contexte incomplet)",
+                               worktree_dir)
+                return
+            if isinstance(password, bytes):
+                password = password.decode("utf-8", "replace")
+            text = _build_cleanup_notice(ctx, worktree_dir, branch, deleted,
+                                         rescue_bundle, reason)
+            oc = OpencodeClient(cfg, transport, base_url, password or "")
+            status, _ = oc.add_synthetic(
+                session_id,
+                text,
+                description="Nettoyage worktree",
+                resume=False,
+                id=cleanup_notice_identity(ctx.get("ticket_key") or branch,
+                                           session_id),
+            )
+            if status in PROMPT_OK_STATUS:
+                logger.info("cleanup notice session %s -> HTTP %s",
+                            _short(session_id), status)
+            else:
+                logger.warning("cleanup notice session %s refusée HTTP %s",
+                               _short(session_id), status)
+        except Exception as exc:  # noqa: BLE001 — best-effort, jamais fatal
+            logger.warning("cleanup notice session %s échouée: %s: %s",
+                           _short(session_id), type(exc).__name__, exc)
+
+
     def cleanup_worktree(ctx: dict, logger) -> None:
-        """OPS-26 : supprime le worktree isolé d'un ticket terminé (AC-3).
+        """OPS-26 + OPS-58 : supprime le worktree isolé d'un ticket terminé (AC-3).
+
+        OPS-58 L1 — garde de sauvetage (ruling humain 2026-12-22 : une fuite de
+        worktree est acceptable, une perte de données non) : dossier absent ->
+        DELETE comme avant ; dossier présent -> `git status --porcelain` (timeout
+        explicite) : propre -> DELETE ; sale -> bundle de secours
+        ~/.local/share/opencode/worktree-rescue/<KEY>-<UTCts>/ (0700/0600 :
+        diff.patch, status.txt, untracked.txt) puis DELETE. Tout échec (rc != 0,
+        timeout, export) -> suppression SKIPPÉE + commentaire Plane « worktree
+        preserved at <chemin> » best-effort.
+
+        OPS-58 L3 — à CHAQUE issue (supprimé / conservé), notification
+        synthétique dans la session humaine (best-effort, jamais fatale).
 
         Best-effort : DELETE force=true (mesuré : supprime même un worktree sale).
         La BRANCHE git `agent/<KEY>` survit volontairement (l'API ne sait pas
@@ -477,30 +677,67 @@ data:
         # worker via `git switch -c agent/<code>`, OPS-39 DoD #8) — jamais un
         # fragment d'uuid projet.
         branch = ctx.get("code") or ctx.get("ticket_key")
+        ticket_key = ctx.get("ticket_key")
         pid = ctx.get("project_id")
-        if not pid:
+        preserved_reason = None
+        rescue_bundle = None
+        deleted = False
+
+        # --- OPS-58 L1 : garde de sauvetage AVANT toute suppression ------------ #
+        if os.path.isdir(wt):
+            try:
+                rc, status_out = _run_git(["status", "--porcelain"], wt, logger)
+            except Exception as exc:  # noqa: BLE001 — timeout/OS -> skip
+                logger.warning("worktree dirty-check error for %s: %s: %s",
+                               wt, type(exc).__name__, exc)
+                preserved_reason = "git status impossible"
+            else:
+                if rc != 0:
+                    preserved_reason = f"git status rc={rc}"
+                elif status_out.strip():
+                    try:
+                        rescue_bundle = _export_rescue_bundle(
+                            ctx, wt, status_out, logger)
+                        logger.warning("worktree %s SALE -> bundle de secours: %s",
+                                       wt, rescue_bundle)
+                    except Exception as exc:  # noqa: BLE001 — skip la suppression
+                        logger.warning("rescue bundle export failed for %s: %s: %s",
+                                       wt, type(exc).__name__, exc)
+                        preserved_reason = "export du bundle de secours échoué"
+        # Dossier absent -> DELETE comme avant, sans rescue (gate isdir).
+
+        # --- Suppression (ou skip si la garde a mordu) -------------------------- #
+        if preserved_reason is not None:
+            logger.warning("worktree deletion SKIPPED for %s (ticket %s): %s",
+                           wt, ticket_key, preserved_reason)
+            _notify_plane_preserved(ctx, logger, wt, preserved_reason)
+        elif not pid:
             logger.warning("worktree %s (ticket %s) sans projectID résolvable "
                            "-> DELETE impossible, cleanup manuel requis",
-                           wt, ctx.get("ticket_key"))
+                           wt, ticket_key)
         else:
             client = OpencodeClient(ctx["cfg"], ctx["transport"], ctx["base_url"],
                                     ctx["password"])
             try:
                 status = client.remove_worktree(pid, wt)
                 if status in (200, 204):
-                    logger.info("worktree removed %s (ticket %s)", wt,
-                                ctx.get("ticket_key"))
+                    logger.info("worktree removed %s (ticket %s)", wt, ticket_key)
+                    deleted = True
                 else:
                     logger.warning("worktree removal status=%s for %s (ticket %s)",
-                                   status, wt, ctx.get("ticket_key"))
+                                   status, wt, ticket_key)
             except Exception as exc:  # noqa: BLE001 — veille best-effort
                 logger.warning("worktree removal error for %s: %s: %s", wt,
                                type(exc).__name__, exc)
         # Cleanup git restant (manuel, documenté README §Isolation par ticket) :
         logger.info("manual git cleanup for ticket %s: git -C %s branch -D agent/%s"
                     " && git -C %s worktree prune",
-                    ctx.get("ticket_key"), ctx["directory"], branch,
-                    ctx["directory"])
+                    ticket_key, ctx.get("directory", ""), branch,
+                    ctx.get("directory", ""))
+        # --- OPS-58 L3 : transparence — notification dans la session ----------- #
+        _notify_session_cleanup(ctx, logger, wt, branch, deleted,
+                                rescue_bundle=rescue_bundle,
+                                reason=preserved_reason)
 
 
     # --------------------------------------------------------------------------- #
@@ -1004,6 +1241,30 @@ data:
                 + "/api/session/"
                 + urllib.parse.quote(session_id)
                 + "/prompt",
+                "POST",
+                {**self._hdr(), "Content-Type": "application/json"},
+                json.dumps(payload).encode("utf-8"),
+                self.cfg.http_timeout,
+            )
+            return status, _safe_json(body)
+
+        def add_synthetic(self, session_id, text, description=None, resume=False,
+                          id=None):
+            """OPS-58 L3 : POST /api/session/{id}/synthetic — ajoute un message
+            que le modèle lit comme entrée utilisateur, mais que l'utilisateur
+            n'a pas tapé (notification). `resume=false` : ne DÉMARRE PAS l'agent.
+            Documenté openapi 2026-12-22 : {"text" requis, "description" label
+            court du transcript, "resume", "id" idempotent msg_...}."""
+            payload = {"text": text, "resume": bool(resume)}
+            if description is not None:
+                payload["description"] = description
+            if id is not None:
+                payload["id"] = id
+            status, body = self.t(
+                self.base_url
+                + "/api/session/"
+                + urllib.parse.quote(session_id)
+                + "/synthetic",
                 "POST",
                 {**self._hdr(), "Content-Type": "application/json"},
                 json.dumps(payload).encode("utf-8"),
@@ -1890,6 +2151,17 @@ data:
         return "msg_" + digest[:24]
 
 
+    def cleanup_notice_identity(ticket_key: str, session_id: str) -> str:
+        """OPS-58 L3 : id idempotent du message synthétique de cleanup, préfixé
+        `msg_` (exigence API opencode v2.5.1, cf. prompt_identity). Stable pour
+        un couple (ticket, session) : un rejeu du cleanup réutilise le même id."""
+        digest = hashlib.sha256(
+            ("ops58:" + str(ticket_key or "") + ":cleanup:"
+             + str(session_id or "")).encode("utf-8")
+        ).hexdigest()
+        return "msg_" + digest[:24]
+
+
     PROMPT_OK_STATUS = (200, 201, 202, 204)
 
 
@@ -1932,7 +2204,13 @@ data:
             f"git fetch origin main && if git show-ref --verify --quiet "
             f"refs/heads/agent/{code}; then git switch agent/{code}; "
             f"else git switch -c agent/{code} origin/main; fi. "
-            f"Ne committe jamais sur la branche d'un autre ticket."
+            f"Ne committe jamais sur la branche d'un autre ticket. "
+            f"Commits incrémentaux (OPS-58) : committe après chaque étape "
+            f"significative (petit commit atomique à chaque jalon, jamais "
+            f"d'accumulation non commitée). Si tu atteins une limite (nombre "
+            f"d'étapes ou de temps), committe ton travail AVANT de t'arrêter — "
+            f"aucune modification ne doit être abandonnée non commitée dans le "
+            f"worktree."
         )
 
 
