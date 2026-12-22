@@ -2400,5 +2400,10 @@ data:
         "directory": "/Users/bruno/Documents/Teaching",
         "agent": "teaching/lead"
       },
+      "005e7df2-0072-41e2-91c5-fb9598afa3ee": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/coder-spike",
+        "agent": "orchestration/lead"
+      },
       "_default": null
     }
