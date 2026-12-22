@@ -89,6 +89,13 @@ ROUTES = {
         "directory": "/Users/bruno/Documents/Teaching",
         "agent": "teaching/lead",
     },
+    # Projet Plane « CDE » (Coder Spike — évaluation Coder v2/devcontainer) ->
+    # repo dédié lsis-2 (scaffold aa52520, remote à créer) ; agent lead par défaut.
+    "005e7df2-0072-41e2-91c5-fb9598afa3ee": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/coder-spike",
+        "agent": "orchestration/lead",
+    },
     "_default": None,
 }
 
