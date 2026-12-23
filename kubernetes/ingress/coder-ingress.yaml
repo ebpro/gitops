@@ -1,0 +1,42 @@
+# CDE-3 — IngressRoute Traefik du serveur Coder (coder.ebruno.fr).
+#
+# TLS : ACME Traefik DNS-01 OVH (certResolver letsencrypt-ovh), JAMAIS
+# cert-manager (loi repo — le TLS *.ebruno.fr servi vient de /data/acme.json
+# de Traefik, les Certificate cert-manager sont bruit non-servi).
+#
+# Minimal par décision blueprint : PAS de middleware security-headers, PAS de
+# middleware LAN — l'SSO Keycloak est le gate.
+#
+# ORDERING : l'app `ingress` (AppSet manifests, wave 11) est appliquée AVANT
+# app-coder (wave 20) → backend `coder` introuvable au 1er passage =
+# « backend not found » Traefik transitoire, cosmétique (résolu dès que wave
+# 20 crée le Service coder).
+#
+# Prérequis HITL hors git : enregistrement DNS A `coder.ebruno.fr` (IP LAN
+# 10.2.248.31). Mesuré prêt côté humain 2026-12-22 (zone OVH, dig) — vérifier
+# l'existence/le wildcard avant le merge : sans DNS le matcher Host ne reçoit
+# aucun trafic et l'ACME DNS-01 échoue.
+#
+# Backend : Service `coder` (ClusterIP, port name "http", port 80 — prouvé au
+# render C1 helm template, helm/releases/coder/values.yaml) → port: http.
+#
+# Accès depuis le VLAN utilisateurs (10.2.251.0/24) : :80/:443 filtrés côté
+# campus → tunnel SSH `ssh -L 8443:127.0.0.1:443 <nœud>` + resolve/hosts,
+# cf. docs/coder.md §5(g).
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: coder-ingress
+  namespace: coder
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`coder.ebruno.fr`)
+      services:
+        - name: coder
+          namespace: coder
+          port: http
+  tls:
+    certResolver: letsencrypt-ovh
