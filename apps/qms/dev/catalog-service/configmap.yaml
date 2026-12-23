@@ -1,0 +1,38 @@
+# ADR-024 D6 — per-env non-secret configuration for catalog-service dev (OPS-67).
+#
+# - DB coordinates use the in-cluster CNPG DNS name (NEVER a Compose hostname
+#   such as `catalog-db` without namespace, `kafka`, `jaeger`).
+# - HIBERNATE_GENERATION=validate (ADR-024: Flyway owns schema DDL).
+# - OTel: NATIVE Quarkus OTel env config (catalog-service ships native
+#   quarkus.otel). No opentelemetry.io Instrumentation CR is created on
+#   purpose: a javaagent injection would DOUBLE-instrument the Quarkus app.
+#   Endpoint = platform Alloy OTLP HTTP receiver 4318 (mirrors
+#   kubernetes/observability/instrumentation-link-shortener.yaml). Quarkus
+#   OTLP protocol http/protobuf matches port 4318 (grpc would need 4317).
+# - KAFKA_BOOTSTRAP_SERVERS is intentionally NOT set: no broker exists in this
+#   cell and the Kafka connector is lazy (outbox no-ops). Setting a Compose
+#   hostname like `kafka:9092` here would be wrong and forbidden.
+# - KEYCLOAK_* is intentionally NOT set: the qms Keycloak realm/client does not
+#   exist yet (ADR-024 O1 follow-up). Quarkus OIDC is lazy, so the pod stays
+#   healthy and serves /q/health without it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: catalog-service-config
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-service
+    app.kubernetes.io/part-of: qms
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+data:
+  QMS_ENV: dev
+  HOST_HTTP_PORT: "8080"
+  CATALOG_DB_HOST: catalog-db-rw.qms-dev.svc.cluster.local
+  CATALOG_DB_PORT: "5432"
+  CATALOG_DB_NAME: catalog_db
+  HIBERNATE_GENERATION: validate
+  OTEL_ENABLED: "true"
+  OTEL_SERVICE_NAME: catalog-service
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy.alloy.svc.cluster.local:4318
+  QUARKUS_OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
