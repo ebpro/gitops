@@ -1,0 +1,87 @@
+# CDE-3 (jalon C2) — CNPG cluster coder-db (ns coder) pour le serveur Coder.
+# Pattern: mirrors link-shortener-db.yaml (same image pin, same barman->garage
+# layout, same conservative shape). Backup INCLUDED: fleet convention = barman
+# ->garage destination for every CNPG cluster (consistency wins).
+#
+# Consumers (proven at C1 helm render): CODER_PG_CONNECTION_URL reads Secret
+# coder-db-credentials key url (coder-db-external-secret.yaml), and the
+# DatabaseRole coder (coder-dbrole.yaml) reads the same secret via passwordSecret.
+# Roles are NOT declared inline here (managed.roles absent) — the separate
+# DatabaseRole object is the repo pattern.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  annotations:
+    argocd.argoproj.io/compare-options: IgnoreExtrinsics
+  name: coder-db
+  namespace: coder
+spec:
+  affinity:
+    podAntiAffinityType: preferred
+  backup:
+    retentionPolicy: "14d"
+    barmanObjectStore:
+      destinationPath: s3://backups/coder-db
+      endpointURL: http://garage.garage.svc:3900
+      s3Credentials:
+        accessKeyId:
+          name: coder-db-backup-s3
+          key: AWS_ACCESS_KEY_ID
+        secretAccessKey:
+          name: coder-db-backup-s3
+          key: AWS_SECRET_ACCESS_KEY
+        region:
+          name: coder-db-backup-s3
+          key: AWS_REGION
+  bootstrap:
+    initdb:
+      database: coder
+      encoding: UTF8
+      localeCType: C
+      localeCollate: C
+      owner: coder
+  enablePDB: false
+  enableSuperuserAccess: true
+  failoverDelay: 0
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie
+  instances: 1
+  logLevel: info
+  maxSyncReplicas: 0
+  minSyncReplicas: 0
+  postgresGID: 26
+  postgresUID: 26
+  postgresql:
+    parameters:
+      max_connections: '200'
+      max_worker_processes: '16'
+      shared_preload_libraries: ''
+  primaryUpdateMethod: restart
+  primaryUpdateStrategy: unsupervised
+  probes:
+    liveness:
+      isolationCheck:
+        connectionTimeout: 1000
+        enabled: true
+        requestTimeout: 1000
+  replicationSlots:
+    highAvailability:
+      enabled: true
+      slotPrefix: _cnpg_
+    synchronizeReplicas:
+      enabled: true
+    updateInterval: 30
+  resources:
+    limits:
+      cpu: 500m
+      memory: 1Gi
+    requests:
+      cpu: 250m
+      memory: 512Mi
+  smartShutdownTimeout: 180
+  startDelay: 3600
+  stopDelay: 1800
+  storage:
+    resizeInUseVolumes: true
+    size: 5Gi
+    storageClass: local-path
+  switchoverDelay: 3600

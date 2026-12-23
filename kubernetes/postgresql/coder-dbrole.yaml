@@ -1,0 +1,23 @@
+# CDE-3 (jalon C2) — DatabaseRole coder on cluster coder-db (ns coder).
+# passwordSecret <- ESO target coder-db-credentials
+# (coder-db-external-secret.yaml).
+#
+# Caveat (measured, operator 1.30.0, AGENTS.md): ensure:present never ALTERs an
+# EXISTING role's password. Fresh cluster + fresh role here, so the controller
+# creates the role with the secret's password — verify with a boolean auth test
+# after deploy anyway; sanctioned fallback = ALTER ROLE via stdin psql.
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: coder
+  namespace: coder
+spec:
+  cluster:
+    name: coder-db
+  comment: coder application role
+  connectionLimit: -1
+  name: coder
+  ensure: present
+  login: true
+  passwordSecret:
+    name: coder-db-credentials

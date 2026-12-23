@@ -1,0 +1,14 @@
+# CDE-3 (jalon C2) — Namespace coder déclaré explicitement en git parce que
+# l'app postgresql-manifests (bootstrap/app-postgresql.yaml) s'appuie sur
+# `CreateNamespace=true` avec un spec.destination.namespace VIDE, ce qui ne
+# crée PAS le namespace sur ArgoCD v3.5.1. sync-wave "-1" garantit sa création
+# avant les resources wave 0 du même app (Cluster CNPG, DatabaseRole, ESO, ...).
+# Pattern: mirrors kubernetes/llm-gateway/namespace.yaml.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: coder
+  labels:
+    app.kubernetes.io/name: coder
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
