@@ -4,13 +4,23 @@
 # cert-manager (loi repo — le TLS *.ebruno.fr servi vient de /data/acme.json
 # de Traefik, les Certificate cert-manager sont bruit non-servi).
 #
-# Minimal par décision blueprint : PAS de middleware security-headers, PAS de
-# middleware LAN — l'SSO Keycloak est le gate.
+# Minimal par décision blueprint : PAS de middleware LAN — l'SSO Keycloak est
+# le gate (décision blueprint inchangée). Middleware security-headers AJOUTÉ
+# (alignement sur le comparable open-webui-ingress.yaml, durcissement
+# HSTS/sslRedirect, décision revue CDE-3).
 #
-# ORDERING : l'app `ingress` (AppSet manifests, wave 11) est appliquée AVANT
-# app-coder (wave 20) → backend `coder` introuvable au 1er passage =
+# ORDERING : l'AppSet `kubernetes-manifests` (wave 11,
+# bootstrap/appset-manifests.yaml:7) sync kubernetes/ingress AVANT l'App
+# `postgresql-manifests` (wave 15, bootstrap/app-postgresql.yaml:8) qui crée
+# le namespace `coder` via kubernetes/postgresql/coder-namespace.yaml
+# (sync-wave -1) → au 1er passage l'apply du Middleware ET de l'IngressRoute
+# (tous deux ns `coder`) peut échouer « namespaces "coder" not found » —
+# transitoire couvert par le retry limit 10 de l'AppSet
+# (bootstrap/appset-manifests.yaml:69-74) + auto-sync/selfHeal, résolu dès
+# wave 15. Ensuite backend `coder` introuvable jusqu'à app-coder (wave 20) =
 # « backend not found » Traefik transitoire, cosmétique (résolu dès que wave
-# 20 crée le Service coder).
+# 20 crée le Service coder). Même classe que le précédent
+# kubernetes/ingress/plane-ingress.yaml (ns plane, app-plane wave 20).
 #
 # Prérequis HITL hors git : enregistrement DNS A `coder.ebruno.fr` (IP LAN
 # 10.2.248.31). Mesuré prêt côté humain 2026-12-22 (zone OVH, dig) — vérifier
@@ -24,6 +34,19 @@
 # campus → tunnel SSH `ssh -L 8443:127.0.0.1:443 <nœud>` + resolve/hosts,
 # cf. docs/coder.md §5(g).
 apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: security-headers
+  namespace: coder
+spec:
+  headers:
+    sslRedirect: true
+    sslHost: coder.ebruno.fr
+    stsSeconds: 63072000
+    stsIncludeSubdomains: true
+    stsPreload: true
+---
+apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
   name: coder-ingress
@@ -34,6 +57,8 @@ spec:
   routes:
     - kind: Rule
       match: Host(`coder.ebruno.fr`)
+      middlewares:
+        - name: security-headers
       services:
         - name: coder
           namespace: coder
