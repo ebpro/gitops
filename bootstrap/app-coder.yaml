@@ -1,0 +1,50 @@
+# CDE-3 — Application ArgoCD du serveur Coder (jalon C1). Clone structurel de
+# bootstrap/app-microcks.yaml (chart vendorisé + App standalone), retry repris de
+# bootstrap/app-postgresql.yaml.
+#
+# Provenance chart : coder 2.39.7 vendorisé verbatim dans helm/vendor/coder/
+# (asset GitHub coder_helm_2.39.7.tgz, sha256 80ce2834… — helm/vendor/coder/PROVENANCE.md).
+# Values : helm/releases/coder/values.yaml (bumper ?v=N à chaque édition — cache ArgoCD).
+#
+# Pas d'ignoreDifferences Secret : le chart n'en rend aucun (prouvé par le render
+# helm template — ServiceAccount, Role, RoleBinding, Service, Deployment seulement).
+# Les Secrets du ns coder sont créés par ESO sous app-postgresql, hors tracking de
+# cette App.
+#
+# finalizers : cascade contrôlée (aligné app-plane / app-vault et les templates des
+# AppSets). La DB CNPG coder-db est une App séparée (jalon C2) → supprimer app-coder
+# ne touche pas coder-db.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: coder
+  namespace: argocd
+  finalizers:
+  - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: '20'
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/ebpro/gitops.git
+    path: helm/vendor/coder
+    targetRevision: main
+    helm:
+      releaseName: coder
+      valueFiles:
+      - https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/coder/values.yaml?v=1
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: coder
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 10
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 1m
+    syncOptions:
+    - CreateNamespace=true
