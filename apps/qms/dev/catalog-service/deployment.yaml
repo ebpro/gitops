@@ -1,0 +1,112 @@
+# ADR-024 D6 runtime contract — catalog-service dev Deployment (OPS-67).
+#
+# ORDERING: sync-wave "2" (after wave 0 infra and wave 1 Flyway Job).
+# NOTE on wave gating: ArgoCD applies waves in order and gates on resource
+# health where an assessment exists. A CNPG Cluster CR has no built-in health
+# assessment, so wave 1 (the Flyway Job) may start before postgres accepts
+# connections — the Job's own retry (backoffLimit + flyway -connectRetries)
+# absorbs that. Even if wave 1 does not gate wave 2, the startupProbe +
+# CrashLoopBackOff backoff lets the pod converge once migrations have run.
+#
+# INTERMEDIATE HITL STATE: the image is a PLACEHOLDER digest. The pod will be
+# ImagePullBackOff (Application Synced, NOT Healthy) until the human replaces
+# the digest via the promotion bump (OPS-67 DoD). This is expected, not a bug.
+#
+# D6 runtime contract: runAsNonRoot 1001, readOnlyRootFilesystem, no priv
+# escalation, ALL caps dropped, emptyDir /tmp, startup+liveness+readiness
+# probes on /q/health*, explicit resources, terminationGracePeriodSeconds,
+# replicas 1, harbor-pull imagePullSecret, envFrom ConfigMap + secretKeyRef
+# for DB user/password (username/password NEVER inline).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-service
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-service
+    app.kubernetes.io/part-of: qms
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: catalog-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: catalog-service
+        app.kubernetes.io/part-of: qms
+    spec:
+      terminationGracePeriodSeconds: 30
+      imagePullSecrets:
+        - name: harbor-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: catalog-service
+          # PLACEHOLDER — replace via promotion digest bump (OPS-67 DoD; human step)
+          image: harbor.ebruno.fr/quarkus-microservices/ms-catalog-service@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: catalog-service-config
+          env:
+            - name: CATALOG_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: catalog-db-credentials
+                  key: username
+            - name: CATALOG_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: catalog-db-credentials
+                  key: password
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /q/health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /q/health/live
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /q/health/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}

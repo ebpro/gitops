@@ -1,0 +1,224 @@
+# ADR-024 D6 network isolation for the qms-dev cell (OPS-67).
+# Mirrors kubernetes/cilium/ci-network-policies.yaml + cache-server-netpol.yaml
+# (endpointSelector, explicit toEndpoints/ports, kube-dns DNS, FQDN allowlists).
+#
+# Policies (4 docs):
+#   1. qms-dev-default-deny      — isolates every pod in the namespace
+#                                  (empty ingress/egress lists = deny all).
+#   2. qms-dev-catalog-db        — CNPG instance pods: DNS + apiserver,
+#                                  ingress 5432 from catalog-service / flyway.
+#   3. qms-dev-catalog-service   — app pod: DNS, catalog-db 5432, alloy 4318
+#                                  (OTLP HTTP), keycloak 443 (OIDC, lazy),
+#                                  ingress for kubelet probes + Prometheus scrape.
+#   4. qms-dev-catalog-flyway    — Flyway Job pod: DNS + catalog-db 5432 only.
+#
+# PITFALL ACCOUNTED FOR: kubelet health probes originate from the node
+# (entities host/remote-node — precedent cache-server-netpol.yaml) and the
+# Prometheus scrape originates from the kube-prometheus namespace — both are
+# explicitly allowed on :8080 so default-deny cannot strand the probes or the
+# ServiceMonitor scrape.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: qms-dev-default-deny
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: qms
+    app.kubernetes.io/component: network-policy
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  description: >-
+    Default-deny baseline for the qms-dev tenant namespace (ADR-024 D6).
+    All pods are isolated for ingress and egress; the cell policies below
+    open only the flows the catalog-service cell needs.
+  endpointSelector:
+    matchLabels: {}
+  ingress: []
+  egress: []
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: qms-dev-catalog-db
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-db
+    app.kubernetes.io/component: network-policy
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  description: >-
+    Allow the catalog-db CNPG instance pods to resolve DNS, reach the API
+    server if required, and accept PostgreSQL connections from the
+    catalog-service app and Flyway Job pods.
+  endpointSelector:
+    matchLabels:
+      cnpg.io/cluster: catalog-db
+      k8s:io.kubernetes.pod.namespace: qms-dev
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: qms-dev
+            app.kubernetes.io/name: catalog-service
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: qms-dev
+            app.kubernetes.io/name: catalog-service-flyway
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+  egress:
+    - toEntities:
+        - kube-apiserver
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: qms-dev-catalog-service
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-service
+    app.kubernetes.io/component: network-policy
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  description: >-
+    Explicit allow rules for the catalog-service pod under the qms-dev
+    default-deny: DNS, catalog-db PostgreSQL, Alloy OTLP HTTP, Keycloak OIDC,
+    plus ingress for kubelet probes and the Prometheus ServiceMonitor scrape.
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: qms-dev
+      app.kubernetes.io/name: catalog-service
+  ingress:
+    # Prometheus scrape (ServiceMonitor catalog-service -> /q/metrics :8080).
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-prometheus
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    # kubelet startup/liveness/readiness probes (node-originated).
+    - fromEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+  egress:
+    # DNS via kube-dns.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # PostgreSQL (CNPG catalog-db-rw).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: qms-dev
+            cnpg.io/cluster: catalog-db
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+    # OTLP HTTP traces/metrics -> platform Alloy (4318 = HTTP/protobuf).
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: alloy
+            app.kubernetes.io/name: alloy
+      toPorts:
+        - ports:
+            - port: "4318"
+              protocol: TCP
+    # Keycloak OIDC (lazy; qms realm/client is the ADR-024 O1 follow-up).
+    - toFQDNs:
+        - matchPattern: keycloak.ebruno.fr
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: qms-dev-catalog-flyway
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-service-flyway
+    app.kubernetes.io/component: network-policy
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  description: >-
+    Egress for the one-shot catalog-service Flyway migration Job: DNS and
+    PostgreSQL to catalog-db only.
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: qms-dev
+      app.kubernetes.io/name: catalog-service-flyway
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: qms-dev
+            cnpg.io/cluster: catalog-db
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP

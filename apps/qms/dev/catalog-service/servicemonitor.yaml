@@ -1,0 +1,27 @@
+# ServiceMonitor for catalog-service (OPS-67).
+# Mirrors kubernetes/open-webui/servicemonitor.yaml: the `release: kube-prometheus`
+# label is MANDATORY — the Prometheus probeSelector ignores any ServiceMonitor
+# without it. catalog-service exposes Quarkus Micrometer metrics at /q/metrics
+# on HTTP port 8080.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: catalog-service
+  namespace: qms-dev
+  labels:
+    release: kube-prometheus
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  jobLabel: app.kubernetes.io/name
+  namespaceSelector:
+    matchNames:
+      - qms-dev
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: catalog-service
+  endpoints:
+    - port: http
+      path: /q/metrics
+      interval: 30s
+      scrapeTimeout: 10s
