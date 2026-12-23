@@ -1,0 +1,34 @@
+# CDE-3 (jalon C2) — ESO: the shared garage key (Vault secret/garage/backup-creds,
+# lowercase keys) -> K8s Secret coder-db-backup-s3 (ns coder) with the AWS_* keys
+# the coder-db Cluster barmanObjectStore consumes (coder-db.yaml).
+# Pattern: mirrors litellm-db-backup-s3.yaml (themselves mirroring
+# traefik-acme-backup-s3) — explicit data mapping, no target.template, 1h
+# refresh (static shared key, no rotation campaign on this path). Git-managed
+# way to give a ns its own backup creds (no manual-secret debt).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: coder-db-backup-s3
+  namespace: coder
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  refreshInterval: 1h
+  target:
+    name: coder-db-backup-s3
+    creationPolicy: Owner
+    deletionPolicy: Retain
+  data:
+  - secretKey: AWS_ACCESS_KEY_ID
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_access_key_id
+  - secretKey: AWS_SECRET_ACCESS_KEY
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_secret_access_key
+  - secretKey: AWS_REGION
+    remoteRef:
+      key: garage/backup-creds
+      property: aws_region
