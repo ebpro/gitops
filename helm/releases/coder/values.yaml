@@ -1,0 +1,84 @@
+# Coder — valeurs Helm pour l'Application ArgoCD `coder` (bootstrap/app-coder.yaml)
+#
+# Provenance : chart `coder` 2.39.7 (appVersion 2.39.7), vendorisé verbatim dans
+# helm/vendor/coder/ depuis l'asset de release GitHub coder_helm_2.39.7.tgz
+# (URL, sha256, date : helm/vendor/coder/PROVENANCE.md). Ne jamais fetcher
+# helm.coder.com (index abandonné).
+#
+# Variables INTERDITES dans coder.env — le chart les rend lui-même
+# (templates/_coder.tpl, charts/libcoder/templates/_helpers.tpl) ; les
+# redéclarer crée un doublon/conflit :
+#   - CODER_HTTP_ADDRESS          (0.0.0.0:8080)
+#   - CODER_DERP_SERVER_RELAY_URL (http://$(KUBE_POD_IP):8080)
+#   - CODER_CLUSTER_HOST          (status.podIP)
+#   - KUBE_POD_IP                 (status.podIP)
+#   - CODER_TLS_ENABLE / CODER_TLS_ADDRESS / CODER_TLS_CERT_FILE / CODER_TLS_KEY_FILE
+#     (rendues seulement si coder.tls.secretNames est non vide — ici [] : TLS
+#      est terminée par Traefik ACME, loi repo)
+# Variables chart à défauts SURCHARGEABLES, laissées au chart :
+#   - CODER_PROMETHEUS_ADDRESS (0.0.0.0:2112), CODER_PPROF_ADDRESS (0.0.0.0:6060)
+#   - CODER_ACCESS_URL : le chart ne l'ajoute QUE si absent de coder.env ET
+#     coder.envUseClusterAccessURL=true (défaut) → posée ci-dessous, le chart
+#     se tait ; envUseClusterAccessURL reste à sa valeur par défaut.
+#
+# Nom/port du Service rendu : `coder` (ClusterIP) port 80 → targetPort `http` (8080).
+# Ingress : désactivé dans le chart ; IngressRoute Traefik gérée hors chart (jalon C3).
+# Base de données : CNPG `coder-db` (jalon C2). Ce chart n'embarque AUCUN serveur
+# DB (Chart.yaml : seule dépendance = libcoder, library chart) — il n'y a donc
+# aucune clé à désactiver pour le bundlage PostgreSQL.
+# CODER_DISABLE_PASSWORD_AUTH (ou variante) : ABSENT du tarball (grep
+# DISABLE_PASSWORD|PASSWORD_SIGNIN|PASSWORD_AUTH = 0 occurrence) → omis
+# volontairement ; à confirmer contre la doc Coder v2.39.7 avant ajout.
+
+coder:
+  image:
+    # Clé du chart : `coder.image.repo` (pas `repository`).
+    repo: ghcr.io/coder/coder
+    # Le helper `coder.image` rend `repo:{{ tag | default (printf "v%v" appVersion) }}`
+    # → le tag rendu par défaut est v2.39.7 (avec préfixe `v`). On fige ce tag.
+    tag: "v2.39.7"
+
+  env:
+    - name: CODER_ACCESS_URL
+      value: "https://coder.ebruno.fr"
+    - name: CODER_PG_CONNECTION_URL
+      valueFrom:
+        secretKeyRef:
+          name: coder-db-credentials
+          key: url
+    - name: CODER_OIDC_ISSUER_URL
+      value: "https://keycloak.ebruno.fr/realms/platform"
+    - name: CODER_OIDC_CLIENT_ID
+      value: "coder"
+    - name: CODER_OIDC_CLIENT_SECRET
+      valueFrom:
+        secretKeyRef:
+          name: coder-oidc
+          key: clientSecret
+    - name: CODER_OIDC_SCOPES
+      value: "openid,profile,email,offline_access"
+    - name: CODER_OIDC_AUTH_URL_PARAMS
+      value: '{"access_type":"offline"}'
+
+  # Défaut du chart = LoadBalancer → INTERDIT ici (k3s sans LB cloud ;
+  # exposition via IngressRoute Traefik, jalon C3).
+  service:
+    type: ClusterIP
+
+  # Ingress géré hors chart (IngressRoute Traefik, jalon C3).
+  ingress:
+    enable: false
+
+  # TLS terminée par Traefik ACME (loi repo) — aucun secret TLS monté dans le pod,
+  # donc aucune variable CODER_TLS_* rendue par le chart.
+  tls:
+    secretNames: []
+
+  # Placement : le chart passe coder.nodeSelector au pod spec
+  # (charts/libcoder/templates/_coder.yaml). compute-lsis-2 uniquement
+  # (lima-k3s-agent est arm64 tainted).
+  nodeSelector:
+    kubernetes.io/hostname: compute-lsis-2
+
+  # Resources : défauts du chart conservés (libcoder : requests+limits 2000m / 4096Mi
+  # quand coder.resources est vide) — pas de sur-optimisation (gate capacité GO).
