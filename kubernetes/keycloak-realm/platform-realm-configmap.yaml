@@ -1501,6 +1501,30 @@ data:
           ]
         },
         {
+          "clientId": "coder",
+          "enabled": true,
+          "publicClient": false,
+          "standardFlowEnabled": true,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "redirectUris": [
+            "https://coder.ebruno.fr/api/v2/users/oidc/callback"
+          ],
+          "webOrigins": [
+            "https://coder.ebruno.fr"
+          ],
+          "frontchannelLogout": true,
+          "defaultClientScopes": [
+            "web-origins",
+            "acr",
+            "roles",
+            "profile",
+            "groups",
+            "email",
+            "offline_access"
+          ]
+        },
+        {
           "clientId": "plane",
           "surrogateAuthRequired": false,
           "enabled": true,

@@ -31,6 +31,7 @@
 | link-shortener | https://link.ebruno.fr | Keycloak (OIDC) | raccourcisseur de liens interne |
 | Open WebUI | https://openwebui.ebruno.fr | Keycloak OIDC **natif dans l'app** — **SSO-only** depuis 2026-12-10 (`ENABLE_LOGIN_FORM=false` : formulaire local masqué, `ENABLE_SIGNUP=false`, merge de compte par email → l'admin existant garde son rôle) | interface LLM v0.14.0 — worker arm64 `lima-k3s-agent` ; backend LiteLLM `llm-gateway` **réactivé 2026-12-10** (A100 ouranos auto-enregistrée — `kubernetes/llm-gateway/slurm/`) |
 | Apicurio | https://apicurio.ebruno.fr | fwd-auth motif B (depuis 2026-12-04, SERVI prouvé 302+canari vert ; avant : route nue mesurée) — middlewares `apicurio-middleware.yaml` + annotation `router.middlewares` sur l'Ingress + bypass `/oauth2/` (IngressRoute priority 20, précédent reposilite) | registre de schémas d'API — humains via Keycloak (client `proxy`) |
+| Coder | https://coder.ebruno.fr | Keycloak OIDC natif dans l'app — password auth DÉSACTIVÉ (`CODER_DISABLE_PASSWORD_AUTH=true`) | cloud de devcontainers — workspaces envbuilder (pas de Docker in-workspace) ; chart 2.39.7 vendorisé, DB CNPG coder-db, docs/coder.md |
 
 ## 2. Fiches services
 
@@ -95,6 +96,17 @@ un compte Keycloak. Ré-émission de tokens bot (exceptionnelle) : `kubernetes/m
 **Grafana** `grafana.ebruno.fr` : point d'entrée normal (dashboards, Explore pour logs et traces), SSO natif, rôles par
 groups. **Prometheus** et **Alloy** : UI expertes **restreintes au LAN** (IpAllowList 10.2/16, 10.42/16, 10.43/16 —
 décision 2026-11-29 ; le DNS résout partout, c'est la route qui filtre). **Loki / Tempo / Alertmanager** : pas de route publique.
+
+### Coder
+Compte Keycloak suffit (provisioning OIDC natif au premier login ; `CODER_DISABLE_PASSWORD_AUTH=true` — pas de
+formulaire local). Admin initial = runbook `docs/coder.md` §5(f). Accès depuis le VLAN utilisateurs via tunnel SSH
+(:80/:443 filtrés côté campus — `docs/coder.md` §5(g)). Références git : `bootstrap/app-coder.yaml` (App wave 20,
+chart vendoré `helm/vendor/coder/` 2.39.7), `helm/releases/coder/values.yaml`, `kubernetes/postgresql/coder-*.yaml` (DB
+CNPG `coder-db` 5Gi + ESO `coder-db-credentials`), `kubernetes/postgresql/coder-oidc-external-secret.yaml` (Secret
+`coder-oidc` ← Vault `secret/keycloak#clientSecretCoder`), `kubernetes/ingress/coder-ingress.yaml` (ACME Traefik
+DNS-01 OVH), canari `sso-canary-coder` (`kubernetes/observability/sso-canary-probes.yaml`), client Keycloak `coder`
+dans les deux sources (`bootstrap/keycloak-reconciler/configmap.yaml` + `kubernetes/keycloak-realm/platform-realm-configmap.yaml`),
+runbook complet `docs/coder.md` §5.
 
 ### Backstage · Microcks · opencode · link-shortener
 Backstage : portail + catalogue (`kubernetes/backstage-catalog/`), SSO. Microcks : mocking d'API, clients `microcks*`, gRPC sur
