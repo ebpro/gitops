@@ -26,9 +26,17 @@
 # Base de données : CNPG `coder-db` (jalon C2). Ce chart n'embarque AUCUN serveur
 # DB (Chart.yaml : seule dépendance = libcoder, library chart) — il n'y a donc
 # aucune clé à désactiver pour le bundlage PostgreSQL.
-# CODER_DISABLE_PASSWORD_AUTH (ou variante) : ABSENT du tarball (grep
-# DISABLE_PASSWORD|PASSWORD_SIGNIN|PASSWORD_AUTH = 0 occurrence) → omis
-# volontairement ; à confirmer contre la doc Coder v2.39.7 avant ajout.
+# CODER_DISABLE_PASSWORD_AUTH=true : variable applicative (jamais rendue par le
+# chart — son absence du tarball est attendue et non probante), orthographe
+# prouvée par la doc officielle tag v2.39.7 — docs/admin/setup/configuration-reference.md,
+# section « Disable password authentication » (l.1347-1358) :
+#   Type: bool | Env: CODER_DISABLE_PASSWORD_AUTH | CLI: --disable-password-auth
+#   YAML: networking.http.disablePasswordAuth
+# Source : https://raw.githubusercontent.com/coder/coder/v2.39.7/docs/admin/setup/configuration-reference.md
+# PRÉREQUIS OPS : désactive l'auth mot de passe pour TOUS les users (owners
+# inclus) → vérifier qu'un owner peut signer via Keycloak (realm platform, users
+# réels) AVANT d'activer. Recovery si verrouillage : retirer la variable puis
+# `coder server create-admin-user` (cf. doc).
 
 coder:
   image:
@@ -59,6 +67,8 @@ coder:
       value: "openid,profile,email,offline_access"
     - name: CODER_OIDC_AUTH_URL_PARAMS
       value: '{"access_type":"offline"}'
+    - name: CODER_DISABLE_PASSWORD_AUTH
+      value: "true"
 
   # Défaut du chart = LoadBalancer → INTERDIT ici (k3s sans LB cloud ;
   # exposition via IngressRoute Traefik, jalon C3).
