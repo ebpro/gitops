@@ -35,7 +35,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: "sha256-8eb744bff9a109a3.c2e3421e8f1664a3"
+        checksum/config: "sha256-8eb744bff9a109a3.55c224209d6f91f9"
       labels:
         app.kubernetes.io/name: opencode-receiver
         app.kubernetes.io/component: dispatcher

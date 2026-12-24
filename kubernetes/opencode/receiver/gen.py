@@ -103,6 +103,13 @@ ROUTES = {
         "directory": "/mnt/hdd/home/bruno/.config/opencode",
         "agent": "orchestration/lead",
     },
+    # Projet Plane « CPS » (CompuScope — pipeline vidéo HITL bpy/rendu headless)
+    # -> clone lsis-2 du dépôt ebpro/compuscope (seed main, premier push CPS-1).
+    "a31aa0fa-ce51-4c83-922c-9d54574f0cf6": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/compuscope",
+        "agent": "orchestration/lead",
+    },
     "_default": None,
 }
 
