@@ -2405,5 +2405,10 @@ data:
         "directory": "/mnt/hdd/home/bruno/coder-spike",
         "agent": "orchestration/lead"
       },
+      "32a162eb-04b2-473a-be87-b9d6f8a7a5cf": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/.config/opencode",
+        "agent": "orchestration/lead"
+      },
       "_default": null
     }

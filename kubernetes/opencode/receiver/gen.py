@@ -96,6 +96,13 @@ ROUTES = {
         "directory": "/mnt/hdd/home/bruno/coder-spike",
         "agent": "orchestration/lead",
     },
+    # Projet Plane « OCP » (opencode config — docs, agents, opencode.json) ->
+    # clone lsis-2 de la config (dépôt ebpro/opencode-config).
+    "32a162eb-04b2-473a-be87-b9d6f8a7a5cf": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/.config/opencode",
+        "agent": "orchestration/lead",
+    },
     "_default": None,
 }
 
