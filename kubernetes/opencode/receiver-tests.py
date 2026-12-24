@@ -3165,5 +3165,220 @@ class Ops58CleanupHardeningTests(CfgFixture):
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
 
+# --------------------------------------------------------------------------- #
+# OPS-70. Preuve de complétion : l'état du work item Plane est le SEUL critère  #
+# --------------------------------------------------------------------------- #
+class Ops70CompletionProofTests(CfgFixture):
+    """Régression OPS-70 / QMS-48 : « session idle + outcome succeeded » NE
+    prouve PAS la complétion. Le receiver ne marque « terminé » et ne
+    supprime le worktree que si le work item Plane est dans {In Review,
+    Done} ; sinon carte « complétion non prouvée » + worktree CONSERVÉ
+    (reproduction live : agent ayant épuisé son budget, ticket encore
+    In Progress, zéro commit, pas de PR -> worktree détruit)."""
+
+    def _ctx(self, cfg, ft, sid, registered_at=1_000_000):
+        return {
+            "session_id": sid,
+            "machine": "lsis-2",
+            "directory": "/mnt/hdd/home/bruno/gitops",
+            "ticket_key": "OPS-12",
+            "project_uuid": "pj-uuid-1",
+            "wi_uuid": "wi-uuid-1",
+            "project_id": "pid-ops-1",
+            "worktree_dir": "/tmp/wt-70",
+            "base_url": "http://oc.test",
+            "password": "fake-pw",
+            "cfg": cfg,
+            "transport": ft,
+            "registered_at": registered_at,
+        }
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
+
+    def _seed_ledger(self, cfg, sid, comment_uuid="card-uuid"):
+        cfg.ledger.put(sid, dict(app._meta(None),
+                                 plane_comment_uuid=comment_uuid), 1_000_000)
+
+    def _card_html(self, ft):
+        bodies = ft.plane_comment_bodies()
+        self.assertTrue(bodies)
+        return json.loads(bodies[-1].decode("utf-8"))["comment_html"]
+
+    def _watched_terminal(self, outcome, state_name, state_status=200):
+        """Scénario veilleur : session terminée + état work item hooké.
+        state_name=None -> PAS de hook (réponse sans clé state)."""
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_state_status = state_status
+        if state_name is not None:
+            ft.workitem_states["wi-uuid-1"] = state_name
+        sid = "ses_" + outcome
+        ft.sessions.add(sid)
+        ft.session_outcomes[sid] = outcome
+        self._seed_ledger(cfg, sid)
+        cfg.watcher.register(self._ctx(cfg, ft, sid))
+        cfg.watcher.step(now=1_000_010)
+        return cfg, ft, sid
+
+    # -- RÉGRESSION Cœur : QMS-48 / OPS-70 (succeeded sans preuve) ---------- #
+    def test_qms48_regression_succeeded_in_progress_keeps_worktree(self):
+        # Reproduction live QMS-48 puis OPS-70 : subagent ayant épuisé son
+        # budget -> outcome succeeded, ticket ENCORE In Progress, zéro
+        # commit, pas de PR. L'ancien receiver markait « terminé » et
+        # SUPPRIMAIT le worktree ; le nouveau doit tout conserver.
+        cfg, ft, sid = self._watched_terminal("succeeded", "In Progress")
+        self.assertEqual(ft.worktree_deletes, [])  # CONSERVATION
+        htmls = ft.comment_patch_htmls()
+        self.assertEqual(len(htmls), 1)
+        self.assertIn("complétion non prouvée", htmls[0])
+        self.assertNotIn("terminé", htmls[0])
+        self.assertNotIn(sid, cfg.watcher.watched())  # la veille s'arrête
+
+    def test_non_completion_states_keep_worktree(self):
+        for state_name in ("Todo", "Backlog", "Canceled"):
+            with self.subTest(state=state_name):
+                cfg, ft, sid = self._watched_terminal("succeeded", state_name)
+                self.assertEqual(ft.worktree_deletes, [])
+                htmls = ft.comment_patch_htmls()
+                self.assertEqual(len(htmls), 1)
+                self.assertIn("complétion non prouvée", htmls[0])
+                self.assertNotIn("terminé", htmls[0])
+
+    # -- Positifs : preuve accordée -> « terminé » + cleanup ----------------- #
+    def test_in_review_proof_allows_terminé_and_cleanup(self):
+        cfg, ft, sid = self._watched_terminal("succeeded", "In Review")
+        self.assertEqual(ft.worktree_deletes, ["/tmp/wt-70"])
+        htmls = ft.comment_patch_htmls()
+        self.assertEqual(len(htmls), 1)
+        self.assertIn("terminé", htmls[0])
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_done_proof_allows_cleanup(self):
+        cfg, ft, sid = self._watched_terminal("succeeded", "Done")
+        self.assertEqual(ft.worktree_deletes, ["/tmp/wt-70"])
+        self.assertIn("terminé", ft.comment_patch_htmls()[0])
+
+    def test_proof_matching_case_and_whitespace_insensitive(self):
+        # Matching par nom stripé + lower() : « In Progress » et « In Review »
+        # sont tous deux groupe `started` (mesuré) -> le nom fait foi, sa
+        # casse/non-casse non.
+        for state_name in ("in review", "DONE", " Done "):
+            with self.subTest(state=state_name):
+                cfg, ft, sid = self._watched_terminal("succeeded", state_name)
+                self.assertEqual(ft.worktree_deletes, ["/tmp/wt-70"])
+
+    # -- Fail-safe : toute incertitude conserve ------------------------------ #
+    def test_plane_down_keeps_worktree(self):
+        # Plane indisponible (500 sur le GET work-item) -> PAS DE PREUVE ->
+        # conservation. L'incertitude ne supprime jamais le worktree.
+        cfg, ft, sid = self._watched_terminal("succeeded", None,
+                                              state_status=500)
+        self.assertEqual(ft.worktree_deletes, [])
+        htmls = ft.comment_patch_htmls()
+        self.assertEqual(len(htmls), 1)
+        self.assertIn("complétion non prouvée", htmls[0])
+
+    def test_missing_state_key_keeps_worktree(self):
+        # FakeTransport par défaut : la réponse work-item n'a PAS de clé
+        # `state` (= retrieve réelle sans ?expand=state : state = UUID nu).
+        # Pas de nom lisible -> PAS DE PREUVE -> conservation.
+        cfg, ft, sid = self._watched_terminal("succeeded", None)
+        self.assertEqual(ft.worktree_deletes, [])
+        self.assertIn("complétion non prouvée",
+                      ft.comment_patch_htmls()[0])
+
+    # -- Chemin 404-à-l'expiry : la mort d'une session n'est PAS une preuve -- #
+    def test_expiry_404_in_progress_keeps_worktree(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Progress"
+        sid = "ses_gone70"  # absent de ft.sessions -> GET 404
+        cfg.watcher.register(self._ctx(cfg, ft, sid, registered_at=0))
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.worktree_deletes, [])  # CONSERVATION
+        self.assertEqual(ft.comment_patch_htmls(), [])  # aucun PATCH (OPS-46)
+
+    def test_expiry_404_plane_down_keeps_worktree(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_state_status = 500
+        sid = "ses_gone70b"
+        cfg.watcher.register(self._ctx(cfg, ft, sid, registered_at=0))
+        cfg.watcher.step(now=app.WATCH_MAX_SECONDS + 1)
+        self.assertNotIn(sid, cfg.watcher.watched())
+        self.assertEqual(ft.worktree_deletes, [])
+
+    # -- Outcomes failed/interrupted : carte factuelle, cleanup gateé -------- #
+    def test_failed_in_progress_card_echec_no_cleanup(self):
+        # Le gate ne réécrit QUE « terminé » : la carte reste factuelle
+        # (« échec »), mais aucun cleanup sans preuve.
+        cfg, ft, sid = self._watched_terminal("failed", "In Progress")
+        self.assertEqual(ft.worktree_deletes, [])
+        htmls = ft.comment_patch_htmls()
+        self.assertEqual(len(htmls), 1)
+        self.assertIn("échec", htmls[0])
+        self.assertNotIn("complétion non prouvée", htmls[0])
+        self.assertNotIn(sid, cfg.watcher.watched())
+
+    def test_failed_in_review_cleans_worktree(self):
+        # La preuve gate le cleanup INDÉPENDAMMENT de l'issue : failed +
+        # In Review -> cleanup ; carte factuelle « échec ».
+        cfg, ft, sid = self._watched_terminal("failed", "In Review")
+        self.assertEqual(ft.worktree_deletes, ["/tmp/wt-70"])
+        self.assertIn("échec", ft.comment_patch_htmls()[0])
+
+    # -- Carte handle_event : même gate -------------------------------------- #
+    def test_handle_event_card_gate_no_proof(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        ft.session_outcomes[sid] = "completed"
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        html = self._card_html(ft)
+        self.assertIn("complétion non prouvée", html)
+        self.assertNotIn("terminé", html)
+
+    def test_handle_event_card_gate_with_proof(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+        ft.sessions.add(sid)
+        ft.session_titles[sid] = "T"
+        ft.session_outcomes[sid] = "completed"
+        app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
+        self.assertIn("terminé", self._card_html(ft))
+
+    # -- Contrat défensif unitaire de completion_proof ----------------------- #
+    def test_completion_proof_unit_contract(self):
+        # Toute incertitude = PAS DE PREUVE (conservation), jamais l'inverse.
+        self.assertEqual(app.completion_proof(None, "pj", "wi"), (False, None))
+
+        class _PReview:
+            def get_workitem_state_name(self, p, w):
+                return "In Review"
+
+        self.assertEqual(app.completion_proof(_PReview(), None, "wi"),
+                         (False, None))
+        self.assertEqual(app.completion_proof(_PReview(), "pj", None),
+                         (False, None))
+        self.assertEqual(app.completion_proof(_PReview(), "pj", "wi"),
+                         (True, "In Review"))
+
+        class _PDown:
+            def get_workitem_state_name(self, p, w):
+                return None  # Plane HS / réponse illisible
+
+        self.assertEqual(app.completion_proof(_PDown(), "pj", "wi"),
+                         (False, None))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

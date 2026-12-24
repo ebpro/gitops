@@ -515,19 +515,33 @@ Désormais chaque dispatch **fresh** crée un worktree git dédié :
    chevauchent ; c'est prouvé déterministement par
    `test_concurrent_distinct_tickets_dispatch_in_parallel` (les deux threads
    atteignent simultanément leur POST worktree, sans aucun `sleep`).
-6. **Cleanup terminal (AC-3)** : à l'`outcome` terminal (watcher),
-   `DELETE /api/worktree {projectID, directory, force: true}` — mesuré :
-   supprime même un worktree sale, mais **ne supprime JAMAIS la branche git**.
-   Le chemin self-heal d'une session antérieure à OPS-26 (pas de `worktree_dir`
-   au ledger) skippe le cleanup. OPS-41 (F3) : le veilleur d'un dispatch fresh
-   est enregistré dès la création de la session, **quelle que soit l'issue du
-   prompt** — un prompt refusé (HTTP 400) ne laisse plus d'orphelin ; le
-   rattachement au renvoi du prompt (self-heal) ne reste qu'un filet pour les
-   sessions antérieures. Le `DELETE` vise le dossier **renvoyé par le serveur**
-   (`location.directory` du GET session) quand il diffère du ctx enregistré :
-   ctx muté + ledger resynchronisé best-effort (F4). OPS-46 referme la fuite
-   bornée de worktrees à l'expiry : une veille expirée finit désormais en
-   cleanup (session morte prouvée) ou en abandon documenté avec worktree
+6. **Cleanup terminal (AC-3, gate preuve OPS-70)** : à l'`outcome` terminal
+   (watcher), `DELETE /api/worktree {projectID, directory, force: true}` —
+   **uniquement sur preuve de complétion** : work item Plane ∈ {In Review,
+   Done} (`COMPLETION_PROOF_STATES` ; matching par nom, insensible à la casse
+   et aux espaces — « In Progress » et « In Review » appartiennent tous deux
+   au groupe `started`, mesuré 2026-12-24 : le nom fait foi, pas le groupe).
+   Sans preuve (état hors-set, Plane HS, clé `state` absente de la réponse) :
+   carte « complétion non prouvée », worktree **CONSERVÉ**, log portant la
+   commande de cleanup manuel. Rationale (reproduction live QMS-48 puis
+   OPS-70, 2026-12-24) : un outcome opencode « succeeded » ne prouve que la
+   fin de la session — un agent ayant épuisé son budget rend « succeeded »
+   sans avoir produit le travail ; l'ancien receiver markait alors « terminé »
+   et SUPPRIMAIT le worktree d'un ticket encore In Progress (zéro commit,
+   pas de PR). Pas de preuve git (branche poussée, PR) comme critère : le
+   Deployment n'a aucun hostPath, le pod ne voit jamais les worktrees — le
+   seul canal de preuve exécutable depuis le receiver est l'état du work item
+   Plane. Le chemin self-heal d'une session antérieure à OPS-26 (pas de
+   `worktree_dir` au ledger) skippe le cleanup. OPS-41 (F3) : le veilleur
+   d'un dispatch fresh est enregistré dès la création de la session,
+   **quelle que soit l'issue du prompt** — un prompt refusé (HTTP 400) ne
+   laisse plus d'orphelin ; le rattachement au renvoi du prompt (self-heal)
+   ne reste qu'un filet pour les sessions antérieures. Le `DELETE` vise le
+   dossier **renvoyé par le serveur** (`location.directory` du GET session)
+   quand il diffère du ctx enregistré : ctx muté + ledger resynchronisé
+   best-effort (F4). OPS-46 referme la fuite bornée de worktrees à l'expiry :
+   une veille expirée finit désormais en cleanup (session morte prouvée 404
+   **et** preuve de complétion OPS-70) ou en abandon documenté avec worktree
    **CONSERVÉ** (cap atteint, ~18 h) — le nettoyage manuel de la branche reste
    le job de l'opérateur (le `DELETE` ci-dessus ne supprime jamais la branche git).
 
@@ -552,7 +566,7 @@ meurt (le log `manual git cleanup for ticket …` porte la commande prête).
 |---|---|
 | `machine` | machine cible (`lsis-2`, `pcgpu`, …) |
 | `worktree` / `dossier` | le worktree du ticket (dispatch fresh OPS-26), sinon le répertoire partagé de la route |
-| `état` | `en cours`, `terminé`, `échec`, `interrompu` — ou `BLOQUÉ (permission en attente)` si `GET /api/session/<id>/permission` rend des permissions en attente (prioritaire) |
+| `état` | `en cours`, `terminé`, `complétion non prouvée` (outcome terminal mais work item hors {In Review, Done} — OPS-70), `échec`, `interrompu` — ou `BLOQUÉ (permission en attente)` si `GET /api/session/<id>/permission` rend des permissions en attente (prioritaire) |
 | `dépense` | `coût <n>$ · tokens <n> · outcome <n ou ->` (lus du `GET /api/session`, défaut `-` sur toute absence) |
 | `lien` | deep-link UI `https://opencode-<machine>.ebruno.fr/server/<b64url(scheme://netloc)>/session/<session_id>`, libellé « ouvrir la session » (href intact) ; sans session → racine publique |
 | `Preuve` | `agent/<ticket_key>` |
@@ -582,10 +596,15 @@ trou (`app.py` L82-203).
 - **Expiration au-delà de 6 h** (`WATCH_MAX_SECONDS=21600`, OPS-46) — plus de
   retrait aveugle : une **sonde finale** (`GET /api/session/<id>`) classe la
   session.
-  - **Morte** (HTTP 404 net) = preuve de mort → worktree nettoyé
+  - **Morte** (HTTP 404 net) = preuve de mort de la session, mais le cleanup
+    exige en plus la **preuve de complétion** OPS-70 (work item ∈ {In Review,
+    Done}) : les deux conditions réunies → worktree nettoyé
     (`cleanup_worktree`) puis veille arrêtée (log « session <ses> morte
     (HTTP 404) à l'expiry -> worktree nettoyé, veille arrêtée ») — SEUL cas
-    destructif de l'expiry (OPS-46 P1-2).
+    destructif de l'expiry (OPS-46 P1-2). Sans preuve : worktree
+    **CONSERVÉ** (log « … MAIS work item « … » hors {In Review, Done} ->
+    worktree <dir> CONSERVÉ (complétion non prouvée, ruling OPS-70) »),
+    veille arrêtée quand même.
   - **Illisible** (HTTP non-404 : 502/503, corps non-dict, HTML, JSON invalide)
     = état INCONNU, JAMAIS destructif (doctrine OPS-41 F2) → même prolongation
     bornée que ci-dessous, worktree CONSERVÉ.
@@ -603,12 +622,16 @@ trou (`app.py` L82-203).
     CONSERVÉ (escape hatch documenté README) »).
 - À l'apparition de `outcome` (`succeeded` / `failed` / `interrupted`) → la
   **même** carte est reconstruite et PATCHée (`_ensure_card`) : état
-  `terminé` / `échec` / `interrompu`, coût, tokens, outcome ; log
-  `session <id> terminée (outcome=…) -> carte mise à jour`, puis la session sort
-  du registre. Session 404 **en cours de veille** (non expirée) → veille arrêtée
-  sans PATCH (inchangé) ; le 404 **à l'expiry** (OPS-46) = preuve de mort →
-  cleanup du worktree puis veille arrêtée (log « session morte (HTTP 404) à
-  l'expiry »).
+  `terminé` / `échec` / `interrompu` — ou `complétion non prouvée` quand
+  l'état serait `terminé` mais que le work item n'est pas dans {In Review,
+  Done} (OPS-70 ; `échec`/`interrompu` restent factuels) — coût, tokens,
+  outcome ; log `session <id> terminée (outcome=…) -> carte mise à jour`, puis
+  la session sort du registre. Le cleanup du worktree suit le MÊME gate :
+  seule la preuve autorise le `DELETE` ; sans preuve, worktree CONSERVÉ + log
+  avec la commande de cleanup manuel. Session 404 **en cours de veille**
+  (non expirée) → veille arrêtée sans PATCH (inchangé) ; le 404 **à l'expiry**
+  (OPS-46) = preuve de mort → cleanup gateé OPS-70 puis veille arrêtée (log
+  « session morte (HTTP 404) à l'expiry »).
 - **Enregistrement seulement si le prompt a été accepté** (dispatch fresh ou
   self-heal accepté ; `PROMPT_OK_STATUS = (200, 201, 202, 204)`).
 - Ordre de grandeur : 64 sessions × un poll / 15 s ≈ 4 requêtes/s au pire (calcul
@@ -695,7 +718,7 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `create session <ses> (machine lsis-2, worktree <dir>) -> HTTP 201` | session créée dans le worktree isolé |
 | `projectID opencode introuvable pour <dir> … -> échec FORT (fail-closed OPS-26)` | projet absent du serveur opencode (502 `no-project-id`) |
 | `create worktree <KEY> -> HTTP <n> -> échec FORT (fail-closed OPS-26)` | création du worktree refusée (502 `no-worktree`) |
-| `worktree removed <dir> (ticket <KEY>)` | cleanup terminal du worktree (outcome) |
+| `worktree removed <dir> (ticket <KEY>)` | cleanup terminal du worktree (outcome) — émis seulement sur preuve de complétion (OPS-70) |
 | `manual git cleanup for ticket <KEY>: git -C … branch -D agent/<CODE> && … worktree prune` | commande de cleanup branche, prête à copier |
 | `prompt msg_… (session <ses>) -> HTTP 200` | prompt accepté |
 | `prompt refusé HTTP 400 (ticket OPS-…)` | prompt refusé → `prompted=false`, self-heal au prochain évènement |
@@ -707,7 +730,9 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `planeApiToken absent -> impossible d'écrire la card` | montage sans jeton Plane (503) |
 | `watcher plein (64) -> session <ses> non veillée` | registre saturé |
 | `veille <ses> expirée (> 21600s) -> retirée` | config du watcher absente au tick d'expiry (cfg-None — OPS-46 restreint le scope ; sinon l'expiry est désormais classée par sonde finale) |
-| `session <ses> morte (HTTP 404) à l'expiry -> worktree nettoyé, veille arrêtée` | expiry + session 404 = preuve de mort → cleanup (OPS-46) |
+| `session <ses> morte (HTTP 404) à l'expiry -> worktree nettoyé, veille arrêtée` | expiry + session 404 + preuve de complétion (work item ∈ {In Review, Done}) → cleanup (OPS-46, gate OPS-70) |
+| `session <ses> morte (HTTP 404) à l'expiry MAIS work item « … » hors {In Review, Done} -> worktree <dir> CONSERVÉ (complétion non prouvée, ruling OPS-70)` | session morte SANS preuve de complétion → PAS de cleanup, veille arrêtée (OPS-70) |
+| `session <ses> terminée (outcome=…) SANS preuve de complétion (work item « … ») -> worktree <dir> CONSERVÉ (ruling OPS-70) ; cleanup manuel après arbitrage : git -C … worktree remove …` | outcome terminal sans preuve → carte « complétion non prouvée », worktree conservé pour arbitrage humain (OPS-70) |
 | `veille <ses> prolongée (n/2) — <raison>` | renewal bornée, cap WATCH_MAX_EXTENSIONS=2 ; raisons : session vivante sans outcome / état inconnu HTTP non-404 / descendance non terminale (OPS-46) |
 | `veille <ses> abandonnée après 2 prolongations (cap 2) — <raison> (has_messages=…), worktree <dir> CONSERVÉ (escape hatch documenté README)` | cap atteint → escape hatch, **PAS de cleanup**, carte intacte ; preuve best-effort `has_messages` loggée (OPS-46) |
 | `session <ses> introuvable/illisible (HTTP 404) -> veille arrêtée` | session supprimée côté serveur |
