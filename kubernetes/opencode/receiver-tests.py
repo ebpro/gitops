@@ -71,6 +71,12 @@ class FakeTransport:
         self.prompt_status = None  # si posé, statut renvoyé par POST /prompt
         self.comments = []  # résultats de GET /comments/ (plus récents d'abord)
         self.plane_meta_down = False  # simule un échec des GET métadonnées Plane
+        # OPS-70 : état du work item pour la preuve de complétion —
+        # wi_uuid -> nom d'état. ABSENT -> la réponse work-item n'a PAS de
+        # clé `state` (retrieve réelle sans ?expand=state) = pas de preuve
+        # = le receiver doit CONSERVER le worktree.
+        self.workitem_states = {}
+        self.workitem_state_status = 200  # override statut (simulation panne)
         # OPS-26 : /api/project + /api/worktree (formes mesurées v2.5.1)
         self.projects = [{"id": "pid-ops-1",
                           "canonical": "/mnt/hdd/home/bruno/gitops"}]
@@ -215,6 +221,20 @@ class FakeTransport:
         if method == "GET" and re.search(r"/work-items/[^/]+/$", path):
             if self.plane_meta_down:
                 return 500, b""
+            if self.workitem_state_status != 200:
+                return self.workitem_state_status, b""
+            wi_uuid = path.rstrip("/").split("/work-items/")[-1]
+            if wi_uuid in self.workitem_states:
+                # OPS-70 : ?expand=state embarque l'objet état complet.
+                return 200, json.dumps({
+                    "id": wi_uuid,
+                    "sequence_id": 12,
+                    "name": "Route Plane webhooks to a per-machine "
+                            "opencode session",
+                    "state": {"id": "st-" + wi_uuid,
+                              "name": self.workitem_states[wi_uuid],
+                              "group": "started"},
+                }).encode()
             return 200, json.dumps({
                 "id": "wi-uuid-1",
                 "sequence_id": 12,
@@ -849,6 +869,7 @@ class EnvelopeTests(CfgFixture):
     def test_wrapped_session_feeds_state_and_cost(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         ft.sessions.add(sid)
         ft.session_titles[sid] = "T"
@@ -1155,6 +1176,7 @@ class WatcherTests(CfgFixture):
     def test_step_in_progress_no_patch_then_succeeded_patches_and_removes(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         sid = "ses_x"
         ft.sessions.add(sid)  # outcome None -> en cours
         self._seed_ledger(cfg, sid)
@@ -1268,6 +1290,7 @@ class WatcherTests(CfgFixture):
         # watcher PATCH la MÊME carte (commentaire cmt-uuid-1 du POST).
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         self.assertIn(sid, cfg.watcher.watched())
@@ -1282,9 +1305,11 @@ class WatcherTests(CfgFixture):
 
     def test_step_expiry_404_cleans_then_removes(self):
         # OPS-46 : expiration + session disparue (404) -> le dernier probe
-        # classifie, le nettoyage worktree s'exécute PUIS la sortie de veille.
+        # classifie. OPS-70 : le nettoyage worktree n'est émis QUE sur
+        # preuve de complétion (work item In Review fourni ci-dessous).
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         sid = "ses_gone"
         # pas de ft.sessions.add(sid) -> le GET session renvoie 404
         ctx = self._ctx(cfg, ft, sid, registered_at=0)
@@ -1299,8 +1324,10 @@ class WatcherTests(CfgFixture):
     def test_step_expiry_terminal_outcome_wins(self):
         # OPS-46 : session expirée ET terminale au même tick -> le chemin
         # terminal gagne (carte « terminé » + cleanup), pas la prolongation.
+        # OPS-70 : cleanup sur preuve de complétion (In Review ci-dessous).
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         sid = "ses_done"
         ft.sessions.add(sid)
         ft.session_outcomes[sid] = "succeeded"
@@ -1550,6 +1577,7 @@ class WorktreeIsolationTests(CfgFixture):
     def test_watcher_terminal_cleans_worktree(self):
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         app.handle_event(cfg, self._payload(), transport=ft, now=1_000_000)
         wt = ft.worktrees["OPS-12"]
@@ -1582,6 +1610,7 @@ class WorktreeIsolationTests(CfgFixture):
         # supprimer LE worktree — sinon orphelin.
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         ft.prompt_status = 400
         res = app.handle_event(cfg, self._payload(), transport=ft,
                                now=1_000_000)
@@ -2090,6 +2119,8 @@ class TreeTerminalTests(CfgFixture):
         PARENT terminal -> (cfg, ft, sid, wt)."""
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
+
         res = app.handle_event(cfg, self._payload(), transport=ft,
                                now=1_000_000)
         self.assertEqual(res.note, "ok")
@@ -2456,9 +2487,11 @@ class Ops41RegressionTests(CfgFixture):
     def test_t4_prompt_refused_still_watches_and_cleans_worktree(self):
         # Fresh dispatch avec prompt REFUSÉ (HTTP 400) : la session existe ->
         # le veilleur est enregistré (F3) et l'outcome terminal SUPPRIME le
-        # worktree sans second event : plus d'orphelin.
+        # worktree sans second event : plus d'orphelin. OPS-70 : cleanup sur
+        # preuve de complétion (In Review ci-dessous).
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         ft.prompt_status = 400
         sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
         res = app.handle_event(cfg, self._payload(), transport=ft,
@@ -2476,9 +2509,11 @@ class Ops41RegressionTests(CfgFixture):
         # Le ctx de veille porte un worktree_dir PÉRIMÉ ("/old/wt") ; le GET
         # session sert le dossier réel ("/real/wt", ex. suffixe -2 imposé par
         # create_worktree). F4 : le ctx enregistré est MUTÉ, le ledger suit
-        # best-effort, et cleanup_worktree supprime LE BON dossier.
+        # best-effort, et cleanup_worktree supprime LE BON dossier. OPS-70 :
+        # cleanup sur preuve de complétion (In Review ci-dessous).
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         sid = "ses_real_dir"
 
         def wrapper(url, method, headers, data, timeout):
@@ -2714,8 +2749,11 @@ class Ops44RegressionTests(CfgFixture):
         # `_dispatch_lock` avec relecture fraîche. Le dispatch concurrent doit
         # être BLOQUÉ sur ce verrou jusqu'au put du veilleur ; sans ça, le
         # snapshot stale du veilleur écrase ticket_key/prompted écrits après.
+        # OPS-70 : preuve de complétion fournie pour que le scénario couvre
+        # toujours le cleanup terminal complet (commentaire run_watcher).
         cfg = self.make_cfg()
         ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"  # OPS-70 : preuve
         ticket_key = f"{LIVE_PROJECT_UUID}-12"
         sid = app.derive_session_id(ticket_key)
 
