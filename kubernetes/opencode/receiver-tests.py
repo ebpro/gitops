@@ -2036,8 +2036,9 @@ class RoutesTableTests(unittest.TestCase):
     (aucune clef d'identifier résiduelle « OPS »/« GPU ») et agent OpenCode
     présent sur chaque route. Étendue aa061fb (2026-12-20) : 6 routes projets
     (OPS, GPU-test, DOT, QMS, QMP, TCH) ; étendue 2026-12-22 : +CDE
-    (coder-spike) -> 7 routes ; TCH = seule exception d'agent
-    (teaching/lead, cf. commentaire ROUTES dans gen.py)."""
+    (coder-spike) -> 7 routes ; étendue 2026-12-24 : +OCP (opencode config)
+    -> 8 routes ; TCH = seule exception d'agent (teaching/lead, cf. commentaire
+    ROUTES dans gen.py)."""
 
     @classmethod
     def setUpClass(cls):
@@ -2055,7 +2056,8 @@ class RoutesTableTests(unittest.TestCase):
         uuids = [k for k in routes if not k.startswith("_")]
         # aa061fb (2026-12-20) : +4 routes projets DOT/QMS/QMP/TCH -> 6
         # 2026-12-22 : +1 route projet CDE (coder-spike) -> 7
-        self.assertEqual(len(uuids), 7)
+        # 2026-12-24 : +1 route projet OCP (opencode config) -> 8
+        self.assertEqual(len(uuids), 8)
         pattern = (r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
                    r"[0-9a-f]{4}-[0-9a-f]{12}$")
         # TCH = seule exception au lead par défaut (aa061fb : teaching/lead)
