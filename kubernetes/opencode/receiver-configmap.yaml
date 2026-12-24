@@ -377,10 +377,27 @@ data:
                 # expiry, comportement historique inchangé (retrait seul).
                 if expired:
                     if status == 404:
-                        LOG.info("session %s morte (HTTP %s) à l'expiry -> "
-                                 "worktree nettoyé, veille arrêtée",
-                                 _short(sid), status)
-                        cleanup_worktree(ctx, LOG)
+                        # OPS-70 : la mort de la session n'est PAS une preuve
+                        # de complétion — même gate que le chemin outcome
+                        # terminal : suppression uniquement si work item ∈
+                        # {In Review, Done}. Sans preuve (ou Plane HS) :
+                        # worktree CONSERVÉ, veille arrêtée.
+                        proof, proof_state = _proof_for_expiry(cfg, transport,
+                                                               ctx)
+                        if proof:
+                            LOG.info("session %s morte (HTTP %s) à l'expiry -> "
+                                     "worktree nettoyé, veille arrêtée",
+                                     _short(sid), status)
+                            cleanup_worktree(ctx, LOG)
+                        else:
+                            LOG.warning("session %s morte (HTTP %s) à l'expiry "
+                                        "MAIS work item « %s » hors {In Review, "
+                                        "Done} -> worktree %s CONSERVÉ "
+                                        "(complétion non prouvée, ruling "
+                                        "OPS-70)",
+                                        _short(sid), status,
+                                        proof_state or "?",
+                                        ctx.get("worktree_dir"))
                         self.remove(sid)
                     else:
                         self._renew_or_abandon(
@@ -426,8 +443,17 @@ data:
                           _short(sid))
                 return  # reste veillé : retry au tour suivant
             plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+            # OPS-70 : gate de complétion — la carte « terminé » et la
+            # suppression du worktree n'émettent que sur PREUVE : work item ∈
+            # {In Review, Done} (cf. COMPLETION_PROOF_STATES). Sans preuve, la
+            # carte dit « complétion non prouvée » et le worktree est CONSERVÉ.
+            proof, proof_state = completion_proof(plane,
+                                                  ctx.get("project_uuid"),
+                                                  ctx.get("wi_uuid"))
             has_perm = oc.pending_permissions(sid)
             state = state_from(sess, has_perm)
+            if state == "terminé" and not proof:
+                state = "complétion non prouvée"
             machine = str(ctx.get("machine", ""))
             directory = str(ctx.get("directory", ""))
             ticket_key = str(ctx.get("ticket_key", ""))
@@ -458,8 +484,19 @@ data:
                 )
             LOG.info("session %s terminée (outcome=%s) -> carte mise à jour",
                      _short(sid), outcome)
-            # OPS-26 : cleanup du worktree isolé (best-effort, AC-3).
-            cleanup_worktree(ctx, LOG)
+            if proof:
+                # OPS-26 : cleanup du worktree isolé (best-effort, AC-3).
+                cleanup_worktree(ctx, LOG)
+            else:
+                # OPS-70 : pas de preuve -> conservation. Le ledger garde
+                # worktree_dir ; cleanup manuel après arbitrage humain.
+                LOG.warning("session %s terminée (outcome=%s) SANS preuve de "
+                            "complétion (work item « %s ») -> worktree %s "
+                            "CONSERVÉ (ruling OPS-70) ; cleanup manuel après "
+                            "arbitrage : git -C %s worktree remove %s",
+                            _short(sid), outcome, proof_state or "?",
+                            ctx.get("worktree_dir"),
+                            ctx.get("directory", ""), ctx.get("worktree_dir"))
             self.remove(sid)
 
 
@@ -1134,6 +1171,30 @@ data:
             val = parsed.get("name")
             return str(val) if val not in (None, "") else None
 
+        def get_workitem_state_name(self, project_uuid, wi_uuid):
+            """OPS-70 : nom de l'état du work item (str) ou None — sert de
+            PREUVE de complétion (cf. completion_proof). GET
+            /work-items/{id}/?expand=state : sans ?expand=state, une retrieve
+            simple laisse `state` en UUID nu (mesuré 2026-12-24), le nom est
+            indisponible ; avec l'expand, la réponse embarque l'objet complet
+            {id, name, color, group}. Même contrat défensif que les autres
+            lectures PlaneClient : tout échec -> None (= pas de preuve)."""
+            url = self.base(project_uuid, wi_uuid) + "/?expand=state"
+            try:
+                status, body = self.t(
+                    url, "GET", self._hdr(), None, self.cfg.http_timeout
+                )
+            except Exception:
+                return None
+            parsed = _safe_json(body)
+            if status != 200 or not isinstance(parsed, dict):
+                return None
+            state = parsed.get("state")
+            if isinstance(state, dict):
+                val = state.get("name")
+                return str(val) if val not in (None, "") else None
+            return None
+
         def resolve_workitem_uuid(self, project_uuid, sequence_id):
             """Fallback quand `data.id` n'est pas un uuid : lookup par sequence_id
             (accepté « une lookup par event » par le contrat, section C)."""
@@ -1487,6 +1548,68 @@ data:
             if isinstance(time_obj, dict) and time_obj.get("completed"):
                 return "terminé"
         return "en cours"
+
+
+    # --------------------------------------------------------------------------- #
+    # OPS-70 : preuve de complétion — l'état du work item Plane est le SEUL      #
+    # critère de complétion (ruling lead 2026-12-24, ticket OPS-70).             #
+    #                                                                            #
+    # L'outcome opencode « succeeded » ne signifie QUE « la session s'est        #
+    # terminée sans erreur d'API » : un agent peut épuiser son budget de         #
+    # steps, rendre un outcome succeeded SANS avoir produit le travail.          #
+    # Reproduction live (QMS-48 puis OPS-70) : le receiver a marqué la           #
+    # carte dispatch « terminé » ET SUPPRIMÉ le worktree d'un ticket             #
+    # encore In Progress — zéro commit, pas de PR. La détection de               #
+    # complétion doit donc être PROBANTE : work item ∈ {In Review, Done} ;       #
+    # sinon carte « complétion non prouvée » + worktree CONSERVÉ (fail-          #
+    # safe : toute incertitude conserve le worktree).                            #
+    #                                                                            #
+    # Pourquoi par NOM d'état et pas par groupe : mesuré 2026-12-24 sur          #
+    # l'API Plane — « In Progress » ET « In Review » appartiennent tous          #
+    # deux au groupe `started` ; un matching par groupe false-positive           #
+    # sur « In Progress ».                                                       #
+    #                                                                            #
+    # Pourquoi PAS une preuve git (branche agent/<CODE> poussée, PR) :           #
+    # inapplicable depuis le receiver — receiver-deployment.yaml n'a             #
+    # AUCUN hostPath, le pod ne voit jamais les filesystems worktree             #
+    # (la suppression passe par l'API opencode du serveur), et le                #
+    # receiver n'a pas de token forge. Le seul canal de preuve                   #
+    # exécutable depuis le pod est l'état du work item Plane. Ne pas             #
+    # « corriger » vers git sans mount + token : le ticket OPS-70                #
+    # documente le ruling.                                                       #
+    # --------------------------------------------------------------------------- #
+    COMPLETION_PROOF_STATES = frozenset({"in review", "done"})
+
+
+    def completion_proof(plane, project_uuid, wi_uuid):
+        """OPS-70 : (proof, state_name_or_None) — le work item est-il dans un
+        état de complétion {In Review, Done} ? Matching par nom, insensible à
+        la casse (cf. bloc OPS-70 ci-dessus). Contrat défensif : client absent,
+        uuid manquants, Plane indisponible ou réponse illisible ->
+        (False, None) = PAS DE PREUVE. L'absence de preuve doit toujours
+        conserver le worktree — jamais l'inverse."""
+        if plane is None or not project_uuid or not wi_uuid:
+            return False, None
+        name = plane.get_workitem_state_name(project_uuid, wi_uuid)
+        return (name or "").strip().lower() in COMPLETION_PROOF_STATES, name
+
+
+    def _proof_for_expiry(cfg, transport, ctx):
+        """OPS-70 : preuve de complétion pour le chemin 404-à-l'expiry de
+        _step_one (le chemin outcome terminal construira son PlaneClient plus
+        bas). Tout échec (token absent, Plane HS) -> (False, None) : pas de
+        preuve = worktree CONSERVÉ."""
+        try:
+            token = read_bytes_file(cfg.plane_token_path)
+            if not token:
+                return False, None
+            plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+            return completion_proof(plane, ctx.get("project_uuid"),
+                                    ctx.get("wi_uuid"))
+        except Exception as exc:  # noqa: BLE001 — fail-safe : pas de preuve
+            LOG.warning("preuve de complétion illisible (404-expiry): %s",
+                        type(exc).__name__)
+            return False, None
 
 
     # --------------------------------------------------------------------------- #
@@ -2078,6 +2201,13 @@ data:
             has_perm = oc.pending_permissions(session_id)
             _, sess_now = oc.get_session(session_id)
             state = state_from(sess_now, has_perm)
+            # OPS-70 : même gate que le veilleur — la carte ne porte « terminé »
+            # que si le work item est dans un état de complétion {In Review,
+            # Done} ; sinon « complétion non prouvée ».
+            if state == "terminé":
+                proof, _ = completion_proof(plane, project_uuid, wi_uuid)
+                if not proof:
+                    state = "complétion non prouvée"
             card = render_card(machine, directory, state, cost_line(sess_now),
                                public_link(cfg, machine, session_id), ticket_key,
                                worktree_dir=worktree_dir, code=resolved_code)
