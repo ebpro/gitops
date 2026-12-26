@@ -145,20 +145,14 @@ spec:
             # Derriere Traefik (TLS termine) : faire confiance aux X-Forwarded-*.
             - name: QUARKUS_HTTP_PROXY_PROXY_ADDRESS_FORWARDING
               value: "true"
-            # --- OPS-60 : fenetre TEMPORAIRE de suppression de version ---
-            # Hard-purge du tombstone fr.ebpro.visual-bff.api@1.0.0 (retire en
-            # DISABLED pendant QMS-16, 2026-12-21 ; DELETE renvoit 405 "Artifact
-            # version deletion operation is not enabled" tant que ce flag est
-            # false). Nom verifie contre RestConfig.java 3.3.6 (app/src/main/
-            # java/io/apicurio/registry/rest/RestConfig.java) :
-            # apicurio.rest.deletion.artifact-version.enabled (default false,
-            # @Dynamic, availableSince 2.4.2) ; mapping env '.'/'-' -> '_'
-            # (convention deja prouvee live par APICURIO_AUTH_ROLE_BASED_AUTHORIZATION).
-            # Decision humaine 2026-12-23 : FENETRE TEMPORAIRE (garde-fous
-            # ADR-0017) — apres purge prouvee (versions list = 1.0.1 seul,
-            # GET 1.0.0 = 404), ce flag sera RETIRE par un commit de suivi.
-            - name: APICURIO_REST_DELETION_ARTIFACT_VERSION_ENABLED
-              value: "true"
+            # --- OPS-60 (clos 2026-12-26) : la fenetre de suppression de
+            # version etait TEMPORAIRE (decision humaine 2026-12-23, gardes
+            # ADR-0017). Hard-purge du tombstone fr.ebpro.visual-bff.api@1.0.0
+            # PROUVE le 2026-12-26 : DELETE = 204, GET 1.0.0 = 404, versions
+            # list = 1.0.1 seul (globalId 204 ENABLED, intact). Le flag
+            # APICURIO_REST_DELETION_ARTIFACT_VERSION_ENABLED est RETIRE ici
+            # (retour au default false = deletion desactivee ; nom verifie
+            # contre RestConfig.java 3.3.6, @Dynamic depuis 2.4.2).
           resources:
             requests:
               cpu: 250m
