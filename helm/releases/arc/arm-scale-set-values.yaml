@@ -59,12 +59,14 @@ template:
       - name: harbor-node-pull
     containers:
       - name: runner
-        # 2026-10-23: digest-pinned (was :sha-8e38db8) — same 2026-10-14 cosign
-        # keyless-signed main build, now immutable. Cross-verified in ai-review values.
-        image: harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:72ac7d9f25940b4f1221b32d5105d10ac3cc3c983f1b2ecf3d31ee9acc4a1c47
+        # 2026-12-26: re-pin digest sha-e21c6dc (main e21c6dcf, 2026-12-22 build,
+        # keyless-signed + grype gate vert) — l'ancien digest d'octobre portait un
+        # actions/runner déprécié (exit 7 -> ARC 0.14.2 Outdated, pools figés).
+        image: harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:3b7aa2deff9f5b59692de79694c9f43b55fd562fdcdb4f325da000a2a64ce32b
         command: ["/home/runner/run.sh"]
         env:
-          - name: ACTIONS_RESULTS_URL
+          # OPS-62 falcondev fork : le fork honore CUSTOM_ACTIONS_RESULTS_URL (ACTIONS_RESULTS_URL ignoré ; slash final obligatoire)
+          - name: CUSTOM_ACTIONS_RESULTS_URL
             value: "http://cache-server.ci.svc:3000/"
         # Note: forcing a GitHub runner scale-set re-registration (to re-read
         # scaleSetLabels) requires deleting the AutoScalingRunnerSet CR (finalizer
