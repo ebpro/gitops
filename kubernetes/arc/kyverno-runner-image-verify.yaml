@@ -78,7 +78,13 @@ metadata:
       main branch (GitHub Actions OIDC identity), timestamped on public-good
       Rekor.
 spec:
-  validationFailureAction: Enforce
+  # 2026-12-26 CREVASSE TEMPORAIRE -> Audit : le digest re-pinne (sha-e21c6dc,
+  # actions/runner 2.339.0) n'a qu'une signature cosign v3 en OCI referrer que
+  # Kyverno 1.15 ne lit pas (kyverno#16664) -> Enforce bloquait tous les pods
+  # runners (file CI gelee). Audit laisse passer les pods + emet un
+  # PolicyReport ; A REPASSER EN Enforce des que la signature legacy (.sig)
+  # est poussee par la PR ebpro/quarkus-ci-runner fix/cosign-legacy-referrers.
+  validationFailureAction: Audit
   background: false
   admission: true
   emitWarning: false
