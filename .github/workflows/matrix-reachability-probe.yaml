@@ -1,0 +1,64 @@
+# Matrix reachability probe (OPS-69): proves that an ebpro-org ARC runner can
+# reach the famille homeserver (https://matrix.famillebruno.net:8443 — tiers,
+# hors cluster) AND posts a test message to the Teaching room through the
+# Matrix CS API. Manual trigger ONLY (workflow_dispatch): this must never fire
+# on push/PR, it would spam the Teaching room on every commit.
+#
+# Org-level inputs consumed (org ebpro, set by OPS-69):
+#   secret   MATRIX_FAMILLE_TOKEN    — famille bot access token. Source of
+#                                      truth: Vault secret/data/matrix/famille-bot
+#                                      key familleAccessToken. Never committed,
+#                                      never logged; proofs use sha12/length.
+#   variable MATRIX_TEACHING_ROOM_ID — Teaching room id (not a secret):
+#                                      !-Hy58GzcqZILLw4Dy-YfbB9XlHH0U3eFqrOxpf0bbco
+#
+# The TCH notification workflows (teaching repo) must replicate the POST shape
+# of the "Send test message" step (same headers, same percent-encoding of the
+# room id, unique txn id per message).
+#
+# permissions: {} — run: steps only, no API access (same rationale as
+# arc-selftest.yaml; CodeQL actions/missing-workflow-permissions).
+
+name: Matrix reachability probe
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    name: runner -> matrix.famillebruno.net:8443
+    runs-on: [ebpro-org, linux, self-hosted, x64]
+    timeout-minutes: 5
+    steps:
+      - name: Homeserver reachable (GET /_matrix/client/versions)
+        run: |
+          code=$(curl -sS --connect-timeout 5 --max-time 15 -o /dev/null -w '%{http_code}' \
+            https://matrix.famillebruno.net:8443/_matrix/client/versions)
+          echo "GET /_matrix/client/versions -> HTTP $code"
+          test "$code" = "200"
+      - name: Send test message to Teaching room (token from org secret, never logged)
+        env:
+          MATRIX_FAMILLE_TOKEN: ${{ secrets.MATRIX_FAMILLE_TOKEN }}
+          MATRIX_TEACHING_ROOM_ID: ${{ vars.MATRIX_TEACHING_ROOM_ID }}
+        run: |
+          # Percent-encode the path-unsafe chars a Matrix room id can carry
+          # (our id only needs '!'; the rest are defensive).
+          enc=${MATRIX_TEACHING_ROOM_ID}
+          enc=${enc//\!/%21}
+          enc=${enc//+/%2B}
+          enc=${enc//\//%2F}
+          enc=${enc//=/%3D}
+          txn="ops69-probe-$(date +%s%N)"
+          resp=$(curl -sS --connect-timeout 5 --max-time 20 -w '\n%{http_code}' \
+            -X POST \
+            -H "Authorization: Bearer $MATRIX_FAMILLE_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d '{"msgtype":"m.text","body":"OPS-69 reachability probe - ebpro-org CI runner -> matrix.famillebruno.net:8443 OK (matrix notification plumbing)"}' \
+            "https://matrix.famillebruno.net:8443/_matrix/client/v3/rooms/$enc/send/m.room.message/$txn")
+          code=${resp##*$'\n'}
+          body=${resp%$'\n'*}
+          echo "POST /rooms/<teaching>/send/m.room.message -> HTTP $code"
+          echo "$body" | grep -o '"event_id":"[^"]*"' || true
+          test "$code" = "200"
