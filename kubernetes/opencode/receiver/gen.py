@@ -104,10 +104,10 @@ ROUTES = {
         "agent": "orchestration/lead",
     },
     # Projet Plane « CPS » (CompuScope — pipeline vidéo HITL bpy/rendu headless)
-    # -> clone lsis-2 du dépôt ebpro/compuscope (seed main, premier push CPS-1).
+    # -> machine pcgpu (pc-bruno-gpu, RTX A2000 ; clone /home/bruno/compuscope, 2026-12-25).
     "a31aa0fa-ce51-4c83-922c-9d54574f0cf6": {
-        "machine": "lsis-2",
-        "directory": "/mnt/hdd/home/bruno/compuscope",
+        "machine": "pcgpu",
+        "directory": "/home/bruno/compuscope",
         "agent": "orchestration/lead",
     },
     "_default": None,
