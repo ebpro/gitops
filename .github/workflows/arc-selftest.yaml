@@ -36,3 +36,40 @@ jobs:
       - name: hello-world (native arch)
         run: |
           docker run --rm hello-world
+
+  # OPS-69 TEMPORARY CARRIER — removed right after the proof run; the permanent
+  # artifact is .github/workflows/matrix-reachability-probe.yaml (registers for
+  # workflow_dispatch once merged to main). Same two steps, x64 only.
+  matrix-probe:
+    name: matrix reachability probe (OPS-69 temporary carrier)
+    runs-on: [ebpro-org, linux, self-hosted, x64]
+    timeout-minutes: 5
+    steps:
+      - name: Homeserver reachable (GET /_matrix/client/versions)
+        run: |
+          code=$(curl -sS --connect-timeout 5 --max-time 15 -o /dev/null -w '%{http_code}' \
+            https://matrix.famillebruno.net:8443/_matrix/client/versions)
+          echo "GET /_matrix/client/versions -> HTTP $code"
+          test "$code" = "200"
+      - name: Send test message to Teaching room (token from org secret, never logged)
+        env:
+          MATRIX_FAMILLE_TOKEN: ${{ secrets.MATRIX_FAMILLE_TOKEN }}
+          MATRIX_TEACHING_ROOM_ID: ${{ vars.MATRIX_TEACHING_ROOM_ID }}
+        run: |
+          enc=${MATRIX_TEACHING_ROOM_ID}
+          enc=${enc//\!/%21}
+          enc=${enc//+/%2B}
+          enc=${enc//\//%2F}
+          enc=${enc//=/%3D}
+          txn="ops69-probe-$(date +%s%N)"
+          resp=$(curl -sS --connect-timeout 5 --max-time 20 -w '\n%{http_code}' \
+            -X POST \
+            -H "Authorization: Bearer $MATRIX_FAMILLE_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d '{"msgtype":"m.text","body":"OPS-69 reachability probe - ebpro-org CI runner -> matrix.famillebruno.net:8443 OK (matrix notification plumbing)"}' \
+            "https://matrix.famillebruno.net:8443/_matrix/client/v3/rooms/$enc/send/m.room.message/$txn")
+          code=${resp##*$'\n'}
+          body=${resp%$'\n'*}
+          echo "POST /rooms/<teaching>/send/m.room.message -> HTTP $code"
+          echo "$body" | grep -o '"event_id":"[^"]*"' || true
+          test "$code" = "200"
