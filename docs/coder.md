@@ -29,12 +29,12 @@
 | Values | `helm/releases/coder/values.yaml` | `CODER_OIDC_ISSUER_URL=https://keycloak.ebruno.fr/realms/platform`, `CODER_OIDC_CLIENT_ID=coder`, `CODER_OIDC_CLIENT_SECRET` ← `secretKeyRef {name: coder-oidc, key: clientSecret}`, `CODER_OIDC_SCOPES=openid,profile,email,offline_access`, `CODER_OIDC_AUTH_URL_PARAMS={"access_type":"offline"}`, `CODER_DISABLE_PASSWORD_AUTH=true`, `CODER_ACCESS_URL=https://coder.ebruno.fr`, `CODER_PG_CONNECTION_URL` ← `{coder-db-credentials, url}` ; Service `coder` ClusterIP, port `http` :80 |
 | DB CNPG | `kubernetes/postgresql/coder-db.yaml`, `coder-dbrole.yaml`, `coder-db-external-secret.yaml`, `coder-db-backup-s3.yaml`, `coder-namespace.yaml` (App `postgresql-manifests`, **wave 15**) | Cluster `coder-db` 5 Gi, barman → garage `s3://backups/coder-db`, `ScheduledBackup` `06:15` UTC |
 | Secret DB | ESO `coder-db-external-secret` → Secret `coder-db-credentials` | source Vault feuille `secret/postgresql/coder` (`url`/`username`/`password`) — **prérequis HITL** : seed avant sync (§5(a)) |
-| Secret OIDC | **`kubernetes/postgresql/coder-oidc-external-secret.yaml`** (ce commit) → Secret `coder-oidc` | source Vault feuille partagée `secret/keycloak`, propriété **`clientSecretCoder`** (seedée par le reconciler à la création du client), `refreshInterval: 5m` (norme consumers OIDC), clé cible **`clientSecret`** (nom exact du secretKeyRef C1) |
+| Secret OIDC | **`kubernetes/postgresql/coder-oidc-external-secret.yaml`** (ce commit) → Secret `coder-oidc` | source Vault feuille partagée `secret/keycloak`, propriété **`clientSecretCoder`** (seedée par le Job one-shot `coder-oidc-secret-seed` — le reconciler crée le client mais ne pousse JAMAIS le secret : son CronJob ne porte pas `VAULT_ADMIN_TOKEN` ; cf. §5(c)), `refreshInterval: 5m` (norme consumers OIDC), clé cible **`clientSecret`** (nom exact du secretKeyRef C1) |
 | OIDC dual-source | `bootstrap/keycloak-reconciler/configmap.yaml` (spec.json — opérateur effectif) + `kubernetes/keycloak-realm/platform-realm-configmap.yaml` (import, `IGNORE_EXISTING`) | client `coder` : `redirectUris: ["https://coder.ebruno.fr/api/v2/users/oidc/callback"]`, `webOrigins: ["https://coder.ebruno.fr"]`, `defaultClientScopes` inclut **`offline_access`** (requis par `CODER_OIDC_SCOPES` + `access_type=offline`), `vaultSecretKey: clientSecretCoder` (reconciler seulement) |
 | Ingress | **`kubernetes/ingress/coder-ingress.yaml`** (ce commit) — IngressRoute Traefik `coder.ebruno.fr` (App `ingress`, **wave 11**) | `websecure`, `certResolver: letsencrypt-ovh` (**ACME DNS-01 OVH — JAMAIS cert-manager**, loi repo), backend `coder:http`, **aucun middleware** (minimal — l'SSO Keycloak est le gate) |
 | Canari SSO | **`kubernetes/observability/sso-canary-probes.yaml`** — Probe `sso-canary-coder` (ce commit) | sonde l'URI littérale du callback réel `…/api/v2/users/oidc/callback` (pas de wildcard) ; règles d'alerte génériques par série (inchangées) |
 
-Ordering des vagues au merge : **11** (`ingress`) → **15** (`postgresql-manifests`, DB + ESO coder-db) → **20** (`coder`). Le reconciler (CronJob `*/15`) crée le client `coder` + seed Vault à la première exécution post-deploy.
+Ordering des vagues au merge : **11** (`ingress`) → **15** (`postgresql-manifests`, DB + ESO coder-db) → **20** (`coder`). Le reconciler (CronJob `*/15`) crée le client `coder` à la première exécution post-deploy ; le seed Vault `clientSecretCoder` est assuré par le Job one-shot `coder-oidc-secret-seed` (`kubernetes/keycloak-realm/`, ns `vault`) — le reconciler n'a pas de token Vault (§5(c)).
 
 ---
 
@@ -187,7 +187,7 @@ ssh -L 8443:127.0.0.1:443 <node>        # ex. compute-lsis-2
 
 ### 3.8 Points de décision humaine (CDE-1 — historiques)
 
-1. **Semis Vault `secret/data/coder`** — *(implémenté en C3 : feuille partagée `secret/keycloak#clientSecretCoder` seedée par le reconciler, plus de feuille `secret/data/coder` dédiée ; reste le seed HITL `secret/data/postgresql/coder` pour la DB, §5(a))*. Aucune valeur de secret n'apparaît dans ce dépôt.
+1. **Semis Vault `secret/data/coder`** — *(implémenté en C3 : feuille partagée `secret/keycloak#clientSecretCoder` seedée par le Job one-shot `coder-oidc-secret-seed` — le reconciler crée le client mais ne seed PAS Vault, plus de feuille `secret/data/coder` dédiée ; reste le seed HITL `secret/data/postgresql/coder` pour la DB, §5(a))*. Aucune valeur de secret n'apparaît dans ce dépôt.
 2. **Acquiescement du hostname `coder.ebruno.fr`** — certificat TLS via Traefik (ACME). DNS **déjà prêt** côté humain (zone OVH, `10.2.248.31`, dig du 2026-12-22) ; rappel : le DNS ne lève pas le filtre VLAN 80/443, l'accès passe par le tunnel.
 3. **Acquiescement du verdict GO du gate de capacité** — mesures du 2026-12-21 (§3.1), non re-mesurées.
 4. **Choix de l'option pilote devcontainer** — (a) envbuilder sans Docker interne **[recommandée]**, (b) Dev Containers Integration avec démon privilégié, (c) audit préalable des consommateurs solen sur le besoin de `DOCKER_HOST` (§3.4).
@@ -313,12 +313,12 @@ Enregistrement A `coder.ebruno.fr` → IP LAN `10.2.248.31` (mesuré prêt côt�
 
 ### (c) Merge → propagation ArgoCD
 
-Ordre attendu des vagues : **11** (`ingress` — `coder-ingress.yaml`) → **15** (`postgresql-manifests` — ns `coder`, Cluster `coder-db`, DatabaseRole, ESO `coder-db-external-secret` + `coder-oidc-external-secret`, backup) → **20** (app `coder` — chart + values). Le reconciler (cron `*/15`) crée le client `coder` dans Keycloak **et** pousse le secret généré dans Vault (`secret/keycloak#clientSecretCoder`) **uniquement à la création** — c'est la première exécution post-deploy.
+Ordre attendu des vagues : **11** (`ingress` — `coder-ingress.yaml`) → **15** (`postgresql-manifests` — ns `coder`, Cluster `coder-db`, DatabaseRole, ESO `coder-db-external-secret` + `coder-oidc-external-secret`, backup) → **20** (app `coder` — chart + values). Le reconciler (cron `*/15`) crée le client `coder` dans Keycloak à sa première exécution post-deploy — **mais ne pousse PAS le secret dans Vault** : son CronJob n'injecte aucun `VAULT_ADMIN_TOKEN`, `push_to_vault()` fail-closed (« skipping clientSecretCoder (no token) » — mesuré job `keycloak-reconciler-29971710`, 2026-12-26T16:30Z). Le secret généré à la création est donc **jeté** ; le seed est fait par le Job one-shot **`coder-oidc-secret-seed`** (`kubernetes/keycloak-realm/coder-oidc-secret-seed-job.yaml`, ns `vault`, idempotent skip-if-exists) : il réémet le secret via l'API admin Keycloak (mot de passe admin lu depuis la même feuille Vault `secret/keycloak#adminPassword` — équivalence sha12 prouvée avec le Secret `keycloak-secrets`) et fait un RMW complet de la feuille. Ne JAMAIS ajouter `VAULT_ADMIN_TOKEN` au CronJob reconciler (root token permanent dans un cron `*/15` — décision lead 2026-12-26).
 
 ### (d) États transitoires ATTENDUS (ne pas paniquer, ne pas patcher à la main)
 
 - **ESO `coder-db-external-secret`** : `SecretSynced error` tant que `secret/data/postgresql/coder` n'est pas seedé (§5(a)) → ré-essai automatique, auto-résolu après seed.
-- **ESO `coder-oidc`** : `SecretSynced error` tant que la propriété `clientSecretCoder` n'existe pas dans `secret/keycloak` (création du client par le reconciler ≤15 min, puis ESO ≤5 min) → auto-résolu.
+- **ESO `coder-oidc`** : `SecretSynced error` tant que la propriété `clientSecretCoder` n'existe pas dans `secret/keycloak` (création du client par le reconciler ≤15 min, **puis** passage du Job `coder-oidc-secret-seed`, puis ESO ≤5 min) → auto-résolu. Si le job n'est pas encore passé (merge non propagé), l'ESO reste rouge normalement — vérifier `kubectl -n vault get job coder-oidc-secret-seed`.
 - **Pod `coder-*`** : `CreateContainerConfigError` tant que le Secret `coder-oidc` n'existe pas (chaîne ci-dessus) → auto-résolu.
 - **Traefik `backend not found`** : l'IngressRoute (wave 11) lande avant le Service (wave 20) → transitoire cosmétique.
 
@@ -329,9 +329,9 @@ Ordre attendu des vagues : **11** (`ingress` — `coder-ingress.yaml`) → **15*
 3. Canari : Probe `sso-canary-coder` (ns `kube-prometheus`) → série `probe_success` = **1** (sain = 200 sur l'authorize Keycloak ; 400 = dérive de redirect_uri du client).
 4. Login OIDC : navigateur → `https://coder.ebruno.fr:8443` (tunnel §5(g)) → redirection Keycloak → retour callback → session ouverte.
 
-### (f) `CODER_DISABLE_PASSWORD_AUTH=true` — déjà posé (fixup `6945eb3`)
+### (f) `CODER_DISABLE_PASSWORD_AUTH=true` — déjà posé (fixup `828f3f0` sur main ; `6945eb3` = SHA pré-rebase, obsolète)
 
-Preuve : docs v2.39.7 `configuration-reference.md` § Disable password authentication. **Prérequis ops** : vérifier IMMÉDIATEMENT post-deploy qu'un compte owner peut signer via Keycloak. Si blocage admin : **recovery = git revert du fixup (re-disable)** → redeploy → créer le premier admin par la voie locale → re-disabler. Se référer à la section docs v2.39.7 `configuration-reference.md` (ne pas inventer de commande).
+Preuve : docs v2.39.7 `configuration-reference.md` § Disable password authentication. **Prérequis ops** : vérifier IMMÉDIATEMENT post-deploy qu'un compte owner peut signer via Keycloak. Si blocage admin : **recovery = git revert du fixup `828f3f0` (re-disable)** → redeploy → créer le premier admin par la voie locale → re-disabler. Se référer à la section docs v2.39.7 `configuration-reference.md` (ne pas inventer de commande).
 
 ### (g) Accès depuis le VLAN utilisateurs
 
