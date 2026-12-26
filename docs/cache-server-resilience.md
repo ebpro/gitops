@@ -35,7 +35,7 @@ Conséquence pour la décision : la posture « accept SPOF » doit inclure le m�
 | Pod courant : 0 restart / 4 j 21 h, sur compute-lsis-2. Historique : 11 restarts / 81 j (OPS-57) | `kubectl get pod -n ci` (2026-12-26) |
 | Garage : `garage-0` (StatefulSet 1 réplica, `dxflrs/amd64_garage:v2.3.0`), PVC data 20Gi + meta 5Gi `local-path-hdd` sur /mnt/hdd — **même nœud** | `kubectl get sts,pvc -n garage` (2026-12-26) |
 | Chaîne entière épinglée à compute-lsis-2 : pod cache + PVC + garage-0 | combinaison des lignes ci-dessus |
-| Câblage : 4 scale-sets (org/arm/large/ai-review) portent `ACTIONS_RESULTS_URL=http://cache-server.ci.svc:3000/` ; le fork upstream lit `CUSTOM_ACTIONS_RESULTS_URL` | grep `helm/releases/arc/` + doc upstream + OPS-62 §1 — écart de nommage cohérent avec les compteurs à zéro ; résolution = OPS-62 inc-2 |
+| Câblage : 4 scale-sets (org/arm/large/ai-review) portent `ACTIONS_RESULTS_URL=http://cache-server.ci.svc:3000/` ; le fork upstream lit `CUSTOM_ACTIONS_RESULTS_URL` | grep `helm/releases/arc/` + doc upstream + OPS-62 §1 — **hypothèse** (pas un fait vérifié) : `CUSTOM_ACTIONS_RESULTS_URL` a 0 occurrence dans le repo (grep 2026-12-26) ; l'inertie mesure prouve « jamais correctement câblé » plutôt que « jamais utilisé » — le path complet n'a jamais vu de trafic réel ; première preuve = cutover OPS-62 inc-2, à instrumenter (`cache_requests_total` > 0) |
 | Capacité : garage DataAvail 517 GiB (contexte ticket) ; bucket `actions-cache` 20Gi ; cap 10 GiB = 50 % ; éiction LRU vers 90 % ; purge > 90 j | ticket OPS-64 + OPS-62 §3 |
 
 ## 3. Analyse du SPOF — ce qui casse vraiment
@@ -78,7 +78,8 @@ jour où le câblage OPS-62 (inc-2) passe le cache en service.
 - Surface du changement : ConfigMap (`DB_DRIVER=postgres` + `DB_POSTGRES_*` via secret ESO),
   Deployment (replicas 1→2, `Recreate`→`RollingUpdate`, retrait du PVC, anti-affinity pod),
   retrait de `cache-server-pvc.yaml`. Image multi-arch (mesurée) → replicas schedulables sur les
-  deux nœuds.
+  deux nœuds **sous réserve de la toleration `kubernetes.io/arch=arm64:NoSchedule`** (lima-k3s-agent
+  est tainted ; sans toleration les deux replicas restent sur compute-lsis-2 — cf. §6 étape 3).
 - **Aucune migration de données** : cache inerte (0 objet, index de 94 208 octets) → démarrage à
   froid sur une base neuve. Le PVC a un reclaim `Delete` (mesuré) et ne contient que l'index → son
   retrait est sans perte ; les objets vivent dans Garage (S3), inchangés.
@@ -90,9 +91,11 @@ jour où le câblage OPS-62 (inc-2) passe le cache en service.
 
 ### C — Leader election — ÉCARTÉ (preuve)
 
-- La doc upstream des drivers DB cantonne sqlite à « One » replica et ne décrit **aucun** mécanisme
-  de leader election dans cache-server ; la réponse HA upstream est postgres/mysql + replicas
-  multiples. Il n'y a rien à configurer : l'option n'existe pas en amont.
+- La doc consultée (`gha-cache-server.falcondev.io/database-drivers` + guide ARC, 2026-12-26)
+  cantonne sqlite à « One » replica et **ne décrit aucun** mécanisme de leader election dans
+  cache-server — claim d'absence fondée sur la consultation de ces pages, pas sur une preuve
+  d'inexistence absolue ; la réponse HA upstream est postgres/mysql + replicas multiples. Il n'y a
+  rien à configurer : l'option n'existe pas en amont.
 
 ### D — HA de bout en bout (garage multi-nœuds + cache-server HA) — HORS PÉRIMÈTRE
 
@@ -114,33 +117,43 @@ jour où le câblage OPS-62 (inc-2) passe le cache en service.
 
 ## 5. Décision
 
-**Accepter le SPOF pour l'instant (option A) et file l'option B en effort follow-up, déclenchée
-par la mise en service du cache.**
+**Accepter le SPOF pour l'instant (option A) et file l'option B en effort follow-up — à exécuter
+AVANT la mise en service du cache ; dépendance board dure : le ticket B bloque OPS-62 inc-2.**
 
 Raisonnement :
 
-1. Service mesuré **inerte** (0 requête en 86 j, bucket vide) — durcir aujourd'hui serait du
-   gold-plating.
+1. Service mesuré **inerte** (0 requête en 86 j, bucket vide) — avec la réserve §2 (l'inertie peut
+   venir d'un câblage inopérant plutôt que d'un non-usage) ; la décision repose sur le coût futur
+   faible et le rayon CI-only, pas sur l'usage courant. Durcir aujourd'hui serait du gold-plating.
 2. Rayon d'exploitation CI-only, cache reconstruisible, pannes rares et brèves.
 3. L'option B est peu coûteuse et sans migration de données **tant que le cache est vide** ; elle
-   doit être séquentiellement **après** le câblage OPS-62 (inc-2) qui met le cache en service.
-   Déclencheur explicite : **exécuter B avant la mise en service du cache** (arrivée de l'image
-   runner OPS-62).
+   doit être fusionnée **avant** la mise en service du cache. Cette mise en service est un
+   événement de cycle de vie identifié : l'arrivée de l'image runner OPS-62 (inc-2) exige la
+   suppression/re-création de l'`AutoScalingRunnerSet` CR (commentaire
+   `helm/releases/arc/org-scale-set-values.yaml:91-94`) — point de non-retour où B doit déjà être
+   en place. D'où la dépendance board dure : le ticket B **bloque** OPS-62 inc-2. Réserve : B ne
+   supprime pas le SPOF garage-0 (§4B) — le gate ne protège que l'index sqlite.
 4. La prémisse « cold fallback » du ticket est corrigée (§1) : le fallback est configurationnel ;
    le levier de résilience le moins cher est le `continue-on-error` du step cache (décision ouverte
-   OPS-62 §4), à trancher avec la mise en service.
+   OPS-62 §4) — à trancher et inscrire dans la checklist de cutover OPS-62 inc-2, avec le tripwire
+   `cache_requests_total` > 0 comme preuve que le cache est réellement en service.
 
 Posture documentée en attendant B (alignée sur OPS-62 §4) :
 
 - cache-server = monopode assumé (cache = reconstruisible, CI-only) ;
 - panne en service : job rouge au step cache (sans `continue-on-error`) → rollback git de la
   variable des scale-sets (fallback stock) ; ou cold build si `continue-on-error` adopté ;
-- **jamais** : scaler > 1 réplica (sqlite RWO), supprimer le PVC sans vider Garage d'abord,
-  exposer le Service hors du cluster (MANAGEMENT_API_KEY = seule protection, pas de TLS).
+- **jamais** : scaler > 1 réplica (sqlite RWO), supprimer le PVC sans vider Garage d'abord
+  (règle valable hors fenêtre B — à jour : bucket vide, index de 94 Ko jetable, cf. §6 étape 4),
+  exposer le Service hors du cluster (pas de TLS ; protections app-level = validation du token
+  GitHub via issuer épinglé + MANAGEMENT_API_KEY pour l'API de management ; ingress déjà restreint
+  par `cache-server-netpol.yaml` à `arc-runners`/host/remote-node).
 
 ## 6. Plan d'implémentation follow-up (option B)
 
-Ticket à file sur le projet gitops (OPS), déclencheur : fusion du câblage runner OPS-62.
+Ticket à file sur le projet gitops (OPS) — **dépendance board dure : ce ticket bloque OPS-62
+inc-2**, l'activation du cache exigeant la re-création de l'`AutoScalingRunnerSet` CR (cf. §5
+raisonnement 3).
 Git-only, ArgoCD réconcilie (Golden Rules).
 
 1. **CNPG** `cache-server-db`, ns `ci` — `kubernetes/postgresql/cache-server-db.yaml` : Cluster
@@ -153,13 +166,17 @@ Git-only, ArgoCD réconcilie (Golden Rules).
    secret ESO (envFrom) ; **bump de l'annotation `checksum/config`** (règle OPS-62 : la config n'est
    lue qu'au démarrage du pod).
 3. **Deployment** `cache-server` : `replicas: 2`, stratégie `RollingUpdate`, retrait du volume PVC
-   `data` (`/data` peut rester un `emptyDir`), `podAntiAffinity` preferred (spread sur les deux
-   nœuds ; image multi-arch vérifiée).
+   `data` (`/data` peut rester un `emptyDir`), `podAntiAffinity` preferred + **toleration
+   `kubernetes.io/arch=arm64:NoSchedule`** (pattern `helm/releases/arc/arm-scale-set-values.yaml:52-56`
+   — sans elle les deux replicas restent épinglés sur compute-lsis-2, seul nœud non tainted ;
+   image multi-arch vérifiée → le pod tourne sur lima-k3s-agent).
 4. **Retrait** de `kubernetes/ci/cache-server-pvc.yaml` (PV reclaim `Delete` mesuré ; contenu =
    index de 94 208 octets jetable, cache inerte ; objets Garage intouchés).
 5. **Validation** : 2 pods `Running` sur nœuds distincts ; un job de test fait bouger
-   `cache_requests_total` ; rollout sans downtime (RollingUpdate) ; l'Application ArgoCD qui porte
-   le path `kubernetes/ci` repasse Synced/Healthy.
+   `cache_requests_total` ; rollout sans downtime (RollingUpdate) ; les deux Applications ArgoCD
+   concernées repassent Synced/Healthy : `kubernetes/ci` (AppSet manifests) **et**
+   `postgresql-manifests` (path `kubernetes/postgresql`, `bootstrap/app-postgresql.yaml` — c'est
+   elle qui porte le nouveau Cluster CNPG).
 
 Estimation : un ticket, effort faible (quelques heures). Risque principal : oubli du bump
 `checksum/config` (la config ne serait pas re-lue) — couvert par l'étape 2.
@@ -169,7 +186,9 @@ Estimation : un ticket, effort faible (quelques heures). Risque principal : oubl
 - **garage-0 mono-nœud** : SPOF persistant tant que l'option D n'est pas décidée (hors périmètre
   OPS-64).
 - **`docs/cache-server.md` (OPS-62) non fusionné** : la posture SPOF de référence vit sur la
-  branche `agent/OPS-62` ; ce document la complète, pas ne la remplace.
+  branche `agent/OPS-62` (commit `e48f69c`) ; ce document la complète, pas ne la remplace. **Pour
+  le mergeur** : fusionner OPS-62 (ou inliner son §4 ici) avant ou avec OPS-64, sinon la posture
+  citée est illisible depuis `main`.
 - **`continue-on-error` du step cache** : décision ouverte (OPS-62 §4) — recommandé comme
   complément de posture au moment de la mise en service.
 - **Écart de câblage** (`ACTIONS_RESULTS_URL` dans git vs `CUSTOM_ACTIONS_RESULTS_URL` lu par le
