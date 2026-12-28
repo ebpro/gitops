@@ -62,3 +62,16 @@ spec:
         - ports:
             - port: "443"
               protocol: TCP
+    # Fallback for the GitHub Actions egress above: Cilium's DNS proxy is not
+    # populating the FQDN cache on this cluster (observed 2026-12-28: empty
+    # fqdn cache for every endpoint, toFQDNs rules never match), so the
+    # toFQDNs rule alone cannot take effect. 140.82.112.0/20 is the GitHub
+    # Actions infrastructure range (results-receiver.actions.githubusercontent.com
+    # resolved to 140.82.114.21; see https://api.github.com/meta "actions").
+    # Keep both rules: the FQDN rule resumes authority if the DNS proxy is fixed.
+    - toCIDR:
+        - 140.82.112.0/20
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
