@@ -57,6 +57,7 @@ spec:
               protocol: TCP
     - toFQDNs:
         - matchPattern: "token.actions.githubusercontent.com"
+        - matchPattern: "results-receiver.actions.githubusercontent.com"
       toPorts:
         - ports:
             - port: "443"
