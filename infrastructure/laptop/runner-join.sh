@@ -105,7 +105,7 @@ if [ -n "${unexpected_taints}" ]; then
   done <<< "${unexpected_taints}"
 fi
 
-IMG=harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner:sha-2d55143
+IMG=harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner:sha-7fc1c15
 # k3s ctr talks directly to k3s' embedded containerd (stock k3s agent ships no
 # nerdctl binary) and defaults to the k8s.io namespace — the one the kubelet
 # reads — so a pre-pulled image is visible to runner pods without re-download.

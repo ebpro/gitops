@@ -259,6 +259,56 @@ The legacy Secret `harbor-registry-secret` (ns `arc-runners`, admin creds) is de
 kept as the rollback path: revert the four values-file `imagePullSecrets` names to it.
 Do not delete it until the robot path has soaked.
 
+## Runner image re-pin & signature runbook (OPS-1, 2026-12-29)
+
+The runner image is pinned **by immutable digest** in four git files
+(`helm/releases/arc/{org,arm,large,ai-review}-scale-set-values.yaml`) and the
+pin is **signature-verified at admission** by Kyverno
+(`kyverno-runner-image-verify.yaml`, ImageValidatingPolicy, keyless cosign —
+issuer `https://token.actions.githubusercontent.com`, subject
+`https://github.com/ebpro/quarkus-ci-runner/.github/workflows/runner-image.yml@refs/heads/main`,
+Rekor). Re-pinning is therefore a THREE-part operation — image, signature,
+verification — in that order:
+
+1. **Re-sign the target digest FIRST** (the signature must exist before any pod
+   is admitted against it). In `ebpro/quarkus-ci-runner`, dispatch
+   `runner-image.yml` (`workflow_dispatch`, input `resign_digest=<sha256:...>`)
+   from **main** (the sign step is branch-gated). The `resign-legacy` job runs
+   on `[linux, x64]` **WITHOUT** the `ebpro-org` label on purpose: it must work
+   while the ARC fleet is down (that is exactly when re-signing is needed —
+   e.g. the 2026-12-29 freeze). It uses a temporary classic self-hosted runner
+   on the admin host; deregister it afterwards. cosign v3 legacy-tag signing
+   needs all three flags:
+   `--new-bundle-format=false --use-signing-config=false --registry-referrers-mode legacy`.
+   Success line: `OK: legacy tag sha256-<digest>.sig written and verified
+   against the Kyverno pin`.
+2. **Re-pin the digest** in the four values files (update the provenance
+   comment too — build date, tag, runner version, what the old pin was), then
+   bump the `?v=N` cache-buster on each `bootstrap/app-arc-*-runners.yaml`
+   valueURL (ArgoCD caches raw-GitHub valueFiles aggressively). Commit, push,
+   human merges; the four ASRs roll to the new generation.
+3. **Verify end-to-end** — a fresh runner pod is `Running` on the new digest,
+   and its PolicyReport shows `verify-arc-runner-image-signature = pass`.
+   Independent check: `cosign verify` (v3.x AND v2.x with a fresh TUF home)
+   against the issuer+SAN pin, and Harbor
+   `HEAD /v2/quarkus-microservices/quarkus-ci-runner/manifests/sha256-<digest>.sig`
+   → 200.
+
+**Why the Kyverno pin is a tag-format `.sig` and not a referrer bundle**: the
+admission verifier resolves the signature as `sha256-<digest>.sig` (legacy tag
+format) in the same repository. Do not "modernise" it to referrer format
+without re-testing the Kyverno path — the ivpol cosign verifier (Kyverno
+≥ 1.16) reads tag signatures; the bundle-format migration is a separate,
+untested change.
+
+**Enforce gate**: the policy ships in `Audit`. Flipping it to `Enforce`
+(`spec.validationActions: [Enforce]`, own PR) requires a fresh runner pod's
+PolicyReport `pass` on the CURRENT Kyverno version first — never flip on the
+same change that upgrades Kyverno or re-signs.
+
+**Stuck `queued` runs**: graceful cancel does not unblock runs queued against a
+dead label family; use `POST .../actions/runs/<id>/force-cancel`.
+
 ## CRDs (vendored)
 
 `crds/` holds the 4 CRDs from `gha-runner-scale-set-controller` **0.14.2**

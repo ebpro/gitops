@@ -79,8 +79,10 @@ template:
       - name: harbor-node-pull
     containers:
       - name: runner
-        # 2026-10-23: digest-pinned (was :sha-8e38db8) — same 2026-10-14 cosign
-        # keyless-signed main build, now immutable. Cross-verified in ai-review values.
+        # 2026-12-29 OPS-1: re-pinned to sha256:c535a22d... (2026-12-26 falcondev-base
+        # build, tag sha-7fc1c15, runner 2.339.0 — replaces the 2026-10-14 build
+        # sha256:72ac7d9f... whose runner version is GitHub-deprecated: exit 7, ARC
+        # wedge, CI frozen 24h+). Legacy tag signature required by Kyverno 1.15.
         image: harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:c535a22d855a764780b815e02f849c8d635ceda82d155af935ed993b6cdbde42
         command: ["/home/runner/run.sh"]
         env:

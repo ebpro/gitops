@@ -1,22 +1,28 @@
-cleanUp:
-  enabled: true
-crds:
-  cleanup: false
-metricsPrometheusWidget:
-  enabled: true
-reports:
-  enableBroadcast: true
+# --- Kyverno chart values (chart 3.8.2 = Kyverno v1.18.2) ----------------------
+# OPS-1 (2026-12-29): chart bumped 3.5.0 -> 3.8.2 to get the ImageValidatingPolicy
+# (ivpol) engine. WHY: the classic ClusterPolicy cosign path sets only Fulcio
+# ROOTS in 1.15 AND 1.18, so it cannot verify the re-signed keyless runner
+# digest (x509: certificate signed by unknown authority — chain through an
+# intermediate); the ivpol cosign verifier sets roots AND intermediates.
+# See kubernetes/arc/kyverno-runner-image-verify.yaml header for the full story.
+#
+# Removed on the bump — all four were DEAD KEYS (verified: zero occurrences in
+# chart 3.5.0 values AND templates, i.e. silently ignored by Helm even before
+# the bump; AGENTS.md law "key present in values != key rendered by chart"):
+#   cleanUp.enabled, crds.cleanup, metricsPrometheusWidget.enabled,
+#   reports.enableBroadcast
+# Kept: config.resourceFiltersExclude — a REAL chart hook in both versions
+# (templates/config/_helpers.tpl: `without $resourceFilters <entry>`).
 
 # --- Kyverno engine config (resourceFilters) ----------------------------------
 # The node-arm64-arch-taint ClusterPolicy (kubernetes/arc/) needs the Kyverno
 # admission webhook to process Node objects so it can re-apply the
 # kubernetes.io/arch=arm64:NoSchedule taint on arm64 nodes. Kyverno's default
 # resourceFilters exclude `[Node,*,*]`, which would make the admission webhook
-# skip Nodes entirely. `resourceFiltersExclude` is a real chart hook (deep-merged
-# into the chart default) that removes exactly that one entry, keeping
-# `[Node/?*,*,*]` so Node *subresources* (status) stay filtered. excludeGroups
-# stays the chart default `system:nodes` (kubelet updates are covered by the
-# policy's background rescan instead).
+# skip Nodes entirely. `resourceFiltersExclude` removes exactly that one entry,
+# keeping `[Node/?*,*,*]` so Node *subresources* (status) stay filtered.
+# excludeGroups stays the chart default `system:nodes` (kubelet updates are
+# covered by the policy's background rescan instead).
 config:
   resourceFiltersExclude:
     - '[Node,*,*]'
