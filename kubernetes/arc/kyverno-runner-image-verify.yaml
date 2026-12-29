@@ -37,10 +37,12 @@
 # (no automatic pod imagePullSecrets, no cross-namespace lookup — chart/doc
 # "Known limitations"); the secret already lives in the kyverno namespace.
 #
-# STATE: Audit. Flip to Enforce ONLY after a fresh runner pod's PolicyReport
-# shows verify-arc-runner-image-signature = pass on Kyverno 1.18.2 (separate
-# PR; that PR should also revisit failurePolicy — Ignore preserves the old
-# contract, Fail is the stricter choice once verification is proven green).
+# STATE: Audit. Flip to Enforce ONLY after empirical evidence of a passing
+# image verification on a fresh runner pod under Kyverno 1.18.2 — read the
+# result from PolicyReports if the engine emits them, kyverno admission logs
+# otherwise (separate PR; that PR should also revisit failurePolicy — Ignore
+# preserves the old contract, Fail is the stricter choice once verification
+# is proven green).
 # =============================================================================
 apiVersion: policies.kyverno.io/v1
 kind: ImageValidatingPolicy
@@ -76,9 +78,9 @@ spec:
     secrets:
       - harbor-kyverno-pull
   validationConfigurations:
-    - required: true
-      verifyDigest: true
-      mutateDigest: false
+    required: true
+    verifyDigest: true
+    mutateDigest: false
   attestors:
     - name: cosign
       cosign:
@@ -89,8 +91,7 @@ spec:
         ctlog:
           url: 'https://rekor.sigstore.dev'
   validations:
-    - name: verify-arc-runner-image-signature
-      expression: >-
+    - expression: >-
         images.containers.map(image, verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)
       message: >-
         ARC runner image must carry a valid cosign keyless signature from
