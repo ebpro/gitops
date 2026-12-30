@@ -1,9 +1,18 @@
 # Coder — valeurs Helm pour l'Application ArgoCD `coder` (bootstrap/app-coder.yaml)
 #
-# Provenance : chart `coder` 2.39.7 (appVersion 2.39.7), vendorisé verbatim dans
-# helm/vendor/coder/ depuis l'asset de release GitHub coder_helm_2.39.7.tgz
-# (URL, sha256, date : helm/vendor/coder/PROVENANCE.md). Ne jamais fetcher
+# Provenance : chart `coder` 2.39.9 (appVersion 2.39.9), vendorisé verbatim dans
+# helm/vendor/coder/ depuis l'asset de release GitHub coder_helm_2.39.9.tgz
+# (URL, sha256, date : helm/vendor/coder/PROVENANCE.md). Remplace 2.39.7
+# (diff : seul Chart.yaml change — templates/values identiques). Ne jamais fetcher
 # helm.coder.com (index abandonné).
+#
+# BREAKING CHANGES 2.39.8 (release notes) — sans effet sur ce déploiement :
+#   - workspace apps : écritures cross-origin refusées (403) ; les extensions
+#     IDE ne sont PAS affectées. Échappatoire si besoin :
+#     --dangerous-allow-cross-origin-app-requests.
+#   - state pull exige désormais la permission `connect`.
+#   - ACL : canonical IDs ; suppression owner-only.
+# 2.39.9 = fix unique : client_id dans le body pour les clients MCP publics.
 #
 # Variables INTERDITES dans coder.env — le chart les rend lui-même
 # (templates/_coder.tpl, charts/libcoder/templates/_helpers.tpl) ; les
@@ -43,8 +52,8 @@ coder:
     # Clé du chart : `coder.image.repo` (pas `repository`).
     repo: ghcr.io/coder/coder
     # Le helper `coder.image` rend `repo:{{ tag | default (printf "v%v" appVersion) }}`
-    # → le tag rendu par défaut est v2.39.7 (avec préfixe `v`). On fige ce tag.
-    tag: "v2.39.7"
+    # → le tag rendu par défaut est v2.39.9 (avec préfixe `v`). On fige ce tag.
+    tag: "v2.39.9"
 
   env:
     - name: CODER_ACCESS_URL
