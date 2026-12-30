@@ -49,7 +49,7 @@ carry).
 | Dispatch latency | org poll every `POLL_SECONDS=15` + `sbatch` + enroot start | `broker.py` |
 | Placement | `--exclusive=user` (one runner per node for this user); `--exclude=node01` (TEMP: its `/scratch` is full) | `job-template.sh` |
 | Runner identity | name `ebrunner-<SLURM_JOB_ID>`, `--ephemeral`, URL `https://github.com/ebpro` | `job-template.sh` |
-| Runner image | `quarkus-ci-runner@sha256:9873f7da…` — enroot `.sqsh`, digest-keyed cache in NFS `$HOME/.cache/ebpro-runner` | `RUNNER_IMAGE` |
+| Runner image | `quarkus-ci-runner@sha256:c535a22d…` — enroot `.sqsh`, digest-keyed cache in NFS `$HOME/.cache/ebpro-runner` | `RUNNER_IMAGE` |
 
 `--mem=16G` is a **hard cgroup ceiling**, not a scheduling reservation: the SMS
 runs `SelectTypeParameters=CR_CORE` (memory is not a consumable TRES — job
@@ -108,10 +108,14 @@ queues ~20. The broker is the spill tier for exactly those runs:
   `/scratch/$USER/gha-slurm/work/<jobid>`, created lazily and shredded on exit,
   and `/scratch` is periodically wiped on every compute node. Upload artifacts
   you need to keep.
-- **Toolchain = the pinned image build.** Note the HPC digest (`9873f7da…`) is a
-  **different build** of `quarkus-ci-runner` than the ARC tier's (`72ac7d9f…`),
-  so tool versions can differ between the two tiers — pin explicitly if a job is
-  moved from one to the other.
+- **Toolchain = the pinned image build.** Since the 2026-12-30 re-pin (OPS-74)
+  BOTH tiers share the same `quarkus-ci-runner` build (`c535a22d…`, runner
+  2.339.0), so tool versions match between ARC and HPC. Historically this tier
+  was pinned to `9873f7da…` (runner 2.337.0 — same GitHub-deprecated generation
+  as the ARC tier's former `72ac7d9f…`: OPS-1 incident, runner exit 7). The
+  pinned digest still governs the toolchain: a new `quarkus-ci-runner` build
+  requires rebuilding the digest via the private build pipeline and pre-warming
+  the `.sqsh` for the new digest (step B pre-warm) before the first job runs.
 - **Batch log is the only pre-registration trail**: `sbatch --output` lands on
   NFS `$HOME/logs/ebrunner-<jobid>.out` on the SMS — check it first when a job
   dies before the runner shows up in the org runner list.
@@ -306,8 +310,8 @@ export ENROOT_DATA_PATH=/var/tmp/enroot-$USER
 export ENROOT_RUNTIME_PATH=/var/tmp/enroot-$USER/run
 export ENROOT_SQUASH_OPTIONS='-comp lz4 -noD -exit-on-error'
 
-IMG="harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:9873f7da19a649c2b2e6eb1395a97174e01d27449ea307a44427a7de26a0e766"
-SQSH="$HOME/.cache/ebpro-runner/docker-sha256-9873f7da19a649c2b2e6eb1395a97174e01d27449ea307a44427a7de26a0e766.sqsh"
+IMG="harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:c535a22d855a764780b815e02f849c8d635ceda82d155af935ed993b6cdbde42"
+SQSH="$HOME/.cache/ebpro-runner/docker-sha256-c535a22d855a764780b815e02f849c8d635ceda82d155af935ed993b6cdbde42.sqsh"
 TMP_SQSH="${SQSH%/*}/.tmp.$(hostname)-$$"
 mkdir -p "$(dirname "$SQSH")" "$ENROOT_TEMP_PATH" "$ENROOT_DATA_PATH" "$ENROOT_RUNTIME_PATH"
 enroot import -o "$TMP_SQSH" "docker://$IMG"
