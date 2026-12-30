@@ -1178,9 +1178,10 @@ class PlaneClient:
         Plane v1.5.1). Contrat défensif (même que les autres lectures
         PlaneClient) : tout échec (exception, statut != 200, corps non dict,
         clé `labels` ABSENTE, labels NON-LISTE — y compris falsy : null, "",
-        0, {}, false) -> None = état INCONNU ; l'appelant ne dispatche JAMAIS
-        dans ce cas (fail-closed : la prohibition OPS-76 est stricte). Un
-        `labels` LISTE vide (`[]`) est lisible -> ([], body)."""
+        0, {}, false, OU entrée de labels MALFORMÉE : non-dict, ou dict sans
+        `name` chaîne non vide) -> None = état INCONNU ; l'appelant ne
+        dispatche JAMAIS dans ce cas (fail-closed : la prohibition OPS-76
+        est stricte). Un `labels` LISTE vide (`[]`) est lisible -> ([], body)."""
         url = self.base(project_uuid, wi_uuid) + "/?expand=labels"
         try:
             status, body = self.t(
@@ -1198,10 +1199,17 @@ class PlaneClient:
         raw_labels = parsed.get("labels")
         if not isinstance(raw_labels, list):
             return None
-        names = [
-            str(lab.get("name")) for lab in raw_labels
-            if isinstance(lab, dict) and lab.get("name") not in (None, "")
-        ]
+        # OPS-76 (suite review P2) : une ENTRÉE de labels malformée rend tout
+        # le payload ILLISIBLE -> None. Un payload ex. `["kind:knowledge"]`
+        # (chaînes nues) ou `[{}]` ne doit JAMAIS franchir la prohibition de
+        # label en silence — fail-closed, même contrat que le reste.
+        for lab in raw_labels:
+            if not isinstance(lab, dict):
+                return None
+            lab_name = lab.get("name")
+            if not isinstance(lab_name, str) or not lab_name:
+                return None
+        names = [str(lab.get("name")) for lab in raw_labels]
         text = parsed.get("description_html")
         if text in (None, ""):
             text = parsed.get("description")

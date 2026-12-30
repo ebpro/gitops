@@ -1979,6 +1979,33 @@ class FilterGateTests(CfgFixture):
         raw = json.dumps({"labels": [], "description_html": "x"}).encode()
         self.assertEqual(self._gate_fields(200, raw), ([], "x"))
 
+    # -- OPS-76 (suite review P2) : fail-closed sur ENTRÉE de labels malformée # #
+    def test_gate_fields_none_when_labels_entry_not_dict(self):
+        # Chaîne nue (ex. labels sérialisées en noms) -> ILLISIBLE, jamais
+        # « pas de label interdit » silencieux.
+        raw = json.dumps({"labels": ["kind:knowledge"],
+                          "description_html": "x"}).encode()
+        self.assertIsNone(self._gate_fields(200, raw))
+
+    def test_gate_fields_none_when_labels_entry_missing_name(self):
+        for entry in ({"id": "l1"},
+                      {"id": "l1", "name": ""},
+                      {"id": "l1", "name": None},
+                      {"id": "l1", "name": 42}):
+            with self.subTest(entry=entry):
+                raw = json.dumps({"labels": [entry],
+                                  "description_html": "x"}).encode()
+                self.assertIsNone(self._gate_fields(200, raw))
+
+    def test_gate_fields_ok_with_mixed_names(self):
+        # Happy path inchangé : dict {id, name} -> ([nom], body).
+        raw = json.dumps({
+            "labels": [{"id": "l1", "name": "kind:knowledge"}],
+            "description_html": "x",
+        }).encode()
+        self.assertEqual(self._gate_fields(200, raw),
+                         (["kind:knowledge"], "x"))
+
     # -- placement : APRÈS la gate d'état + no-uuid, AVANT machine/carte ----- #
     def test_gate_runs_before_machine_secret(self):
         # route vers une machine NON configurée (placeholder) + label interdit

@@ -278,7 +278,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 157 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 165 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 | `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
