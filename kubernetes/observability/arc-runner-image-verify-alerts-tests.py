@@ -8,18 +8,23 @@ Le « grounding guard » charge le PrometheusRule YAML
   - seuls des noms de métriques / labels / jobs VÉRIFIÉS au TSDB live
     (Kyverno 1.18.2, 2026-12-30) sont utilisés dans les expressions ;
   - la règle de détection cible policy_name="verify-arc-runner-images" avec un
-    label result couvrant fail|error|warning via increase(...[5m]) > 0 ;
-  - l'anti-silence est idle-safe : up{job="kyverno-admission-controller"} == 0
-    (aucun bare absent() sur la métrique ivpol événementielle — interdit) ;
+    label result couvrant fail|error|warn(ing) et le prédicat instant-selector
+    `_count > 0` (pas increase : la PREMIÈRE évaluation en échec a _count=1) ;
+  - l'anti-silence est idle-safe et complète :
+      * up{job="kyverno-admission-controller"} == 0 (cible présente mais down) ;
+      * absent(up{job="kyverno-admission-controller"}) (zéro cible — classe
+        OPS-80, vecteur vide : up==0 ne tire jamais) ;
+    aucun bare absent() n'est présent sur la métrique ivpol événementielle ;
   - les labels de routage/sélection sont ceux de la flotte
     (metadata.labels prometheus/release/role=kube-prometheus, namespace
     kube-prometheus) et chaque alerte porte une severity routée
     (critical|warning -> receiver famille-matrix).
 
 Le test « mutant » applique des mutations au texte (nom de métrique/label/job
-remplacé par un faux, result="pass", routing label retiré, severity non routée,
-bare absent() ajouté, scrape-health désactivée, ...) et exige que le guard les
-REJETTE (mutant tué = preuve de non-vacuité de la détection).
+remplacé par un faux, result="pass", prédicat > 0 retiré, routing label retiré,
+severity non routée, bare absent() ajouté, scrape-health désactivée, règle
+targets-absent supprimée, ...) et exige que le guard les REJETTE (mutant tué =
+preuve de non-vacuité de la détection).
 
 Lancement : python3 kubernetes/observability/arc-runner-image-verify-alerts-tests.py
 """
@@ -58,6 +63,10 @@ EXPECTED_METADATA_LABELS = {
 }
 ALLOWED_SEVERITIES = {"critical", "warning"}
 
+# Vocabulaire result que la regex de détection DOIT couvrir (F1/F4) :
+# fail/error mesurés, warn/warning via warn(ing)? (les deux graphies).
+RESULT_REQUIRED_VALUES = ("fail", "error", "warn", "warning")
+
 SELECTOR_RE = re.compile(r"([A-Za-z_:][A-Za-z0-9_:]*)\s*\{([^{}]*)\}")
 MATCHER_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*(.+?)\s*$")
 ABSENT_RE = re.compile(r"absent(_over_time)?\s*\(")
@@ -68,6 +77,22 @@ def _strip_quotes(value):
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         return value[1:-1]
     return value
+
+
+def result_regex_covers_failures(op, pattern):
+    """La regex `=~` couvre-t-elle fail, error, warn et warning ?"""
+    if op != "=~":
+        return False
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        return False
+    return all(rx.fullmatch(value) for value in RESULT_REQUIRED_VALUES)
+
+
+def has_gt_zero(expr):
+    """Prédicat instant-selector `> 0` présent (et pas `>= 0`)."""
+    return re.search(r">\s*0(?:\s|$)", expr) is not None
 
 
 def parse_metadata(text):
@@ -248,6 +273,7 @@ def validate(text):
 
     has_detection = False
     has_scrape_health = False
+    has_targets_absent = False
 
     for alert in alerts:
         name = alert["alert"]
@@ -268,6 +294,7 @@ def validate(text):
 
         is_detection = False
         is_scrape_health = False
+        is_targets_absent = False
 
         for metric, body in SELECTOR_RE.findall(expr):
             if metric in FORBIDDEN_METRICS:
@@ -296,11 +323,10 @@ def validate(text):
                     (o, v) for (l, o, v) in matchers if l == "result"
                 ]
                 result_covers_failures = any(
-                    op == "=~"
-                    and set(val.split("|")) >= {"fail", "error", "warning"}
+                    result_regex_covers_failures(op, val)
                     for op, val in result_matchers
                 )
-                if result_covers_failures and "increase(" in expr:
+                if result_covers_failures and has_gt_zero(expr):
                     is_detection = True
             if metric == "up":
                 jobs = [v for (l, _o, v) in matchers if l == "job"]
@@ -309,11 +335,15 @@ def validate(text):
                         f"{name}: up job selector must be {KYVERNO_JOB!r} "
                         f"(got {jobs!r})"
                     )
+                if ABSENT_RE.search(expr):
+                    is_targets_absent = True
                 if re.search(r"==\s*0\b", expr):
                     is_scrape_health = True
 
         # bare absent() sur la métrique ivpol événementielle = interdit
-        # (faux positif à chaque période d'inactivité CI).
+        # (faux positif à chaque période d'inactivité CI). L'absent() sur `up`
+        # (targets-absent) n'est pas visé : il ne référence ni la métrique
+        # ivpol ni le policy_name cible.
         if ABSENT_RE.search(expr) and (
             IVPOL_METRIC in expr or TARGET_POLICY in expr
         ):
@@ -326,17 +356,24 @@ def validate(text):
             has_detection = True
         if is_scrape_health:
             has_scrape_health = True
+        if is_targets_absent:
+            has_targets_absent = True
 
     if not has_detection:
         violations.append(
-            "missing fail/error/warning detection alert on "
+            "missing fail/error/warn detection alert on "
             f"{IVPOL_METRIC}{{policy_name={TARGET_POLICY!r}}} "
-            '(increase + result=~"fail|error|warning")'
+            '(instant selector `_count > 0`, result=~"fail|error|warn(ing)?")'
         )
     if not has_scrape_health:
         violations.append(
             f"missing idle-safe anti-silence alert "
             f"up{{job={KYVERNO_JOB!r}}} == 0"
+        )
+    if not has_targets_absent:
+        violations.append(
+            f"missing idle-safe targets-absent anti-silence alert "
+            f"absent(up{{job={KYVERNO_JOB!r}}})"
         )
     return violations
 
@@ -350,6 +387,33 @@ def mutate(text, old, new):
     if old not in text:
         raise AssertionError(f"mutation anchor not found: {old!r}")
     return text.replace(old, new)
+
+
+def remove_alert(text, name):
+    """Supprime un bloc `- alert: <name>` (pour le mutant de suppression)."""
+    lines = text.splitlines()
+    out = []
+    skipping = False
+    rule_indent = None
+    for raw in lines:
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip(" "))
+        m = re.match(r"^\s*-\s+alert:\s*(.+?)\s*$", raw)
+        if m:
+            if skipping:
+                skipping = False
+            if _strip_quotes(m.group(1)) == name:
+                skipping = True
+                rule_indent = indent
+                continue
+        if skipping:
+            if stripped == "" or stripped.startswith("#"):
+                continue
+            if indent > rule_indent:
+                continue
+            skipping = False
+        out.append(raw)
+    return "\n".join(out) + "\n"
 
 
 ABSENT_MUTANT_RULE = (
@@ -368,11 +432,15 @@ class GroundingGuardTests(unittest.TestCase):
     def setUp(self):
         self.text = read_rule_text()
 
-    def test_rule_file_is_the_two_expected_alerts(self):
+    def test_rule_file_is_the_three_expected_alerts(self):
         alerts = parse_alerts(self.text)
         self.assertEqual(
             {a["alert"] for a in alerts},
-            {"ArcRunnerImageVerifyFailure", "KyvernoAdmissionControllerScrapeDown"},
+            {
+                "ArcRunnerImageVerifyFailure",
+                "KyvernoAdmissionControllerScrapeDown",
+                "KyvernoAdmissionControllerTargetsAbsent",
+            },
         )
 
     def test_control_grounding_guard_passes(self):
@@ -393,15 +461,21 @@ class GroundingGuardTests(unittest.TestCase):
         det = alerts["ArcRunnerImageVerifyFailure"]
         self.assertIn(IVPOL_METRIC, det["expr"])
         self.assertIn('policy_name="verify-arc-runner-images"', det["expr"])
-        self.assertIn('result=~"fail|error|warning"', det["expr"])
-        self.assertIn("increase(", det["expr"])
-        self.assertIn("[5m]", det["expr"])
-        self.assertGreaterEqual(re.search(r"[0-9]+", det["for"]).start(), 0)
+        self.assertIn('result=~"fail|error|warn(ing)?"', det["expr"])
+        self.assertIn("> 0", det["expr"])
+        self.assertNotIn("increase(", det["expr"])
+        self.assertEqual(det["for"], "0s")
 
     def test_scrape_health_is_idle_safe_up_alert(self):
         alerts = {a["alert"]: a for a in parse_alerts(self.text)}
         scrape = alerts["KyvernoAdmissionControllerScrapeDown"]
         self.assertIn('up{job="kyverno-admission-controller"} == 0', scrape["expr"])
+
+    def test_targets_absent_anti_silence_present(self):
+        alerts = {a["alert"]: a for a in parse_alerts(self.text)}
+        mars = alerts["KyvernoAdmissionControllerTargetsAbsent"]
+        self.assertIn('absent(up{job="kyverno-admission-controller"})', mars["expr"])
+        self.assertEqual(mars["for"], "5m")
 
     def test_no_forbidden_metric_and_no_bare_absent_in_exprs(self):
         for alert in parse_alerts(self.text):
@@ -456,7 +530,7 @@ class MutantKillTests(unittest.TestCase):
     def test_mutant_result_pass_only_killed(self):
         mutated = mutate(
             self.text,
-            'result=~"fail|error|warning"',
+            'result=~"fail|error|warn(ing)?"',
             'result="pass"',
         )
         self.assert_mutant_killed("result-pass-only", mutated)
@@ -465,9 +539,9 @@ class MutantKillTests(unittest.TestCase):
         mutated = mutate(self.text, "policy_name=", "policy=")
         self.assert_mutant_killed("unverified-label-name", mutated)
 
-    def test_mutant_detection_not_increase_killed(self):
-        mutated = mutate(self.text, "increase(", "rate(")
-        self.assert_mutant_killed("detection-without-increase", mutated)
+    def test_mutant_detection_without_gt_zero_killed(self):
+        mutated = mutate(self.text, "} > 0", "} >= 0")
+        self.assert_mutant_killed("detection-without-gt-zero", mutated)
 
     def test_mutant_routing_label_dropped_killed(self):
         mutated = mutate(self.text, "    release: kube-prometheus\n", "")
@@ -484,6 +558,12 @@ class MutantKillTests(unittest.TestCase):
             'expr: up{job="kyverno-admission-controller"} == 1',
         )
         self.assert_mutant_killed("scrape-health-disabled", mutated)
+
+    def test_mutant_targets_absent_rule_deleted_killed(self):
+        mutated = remove_alert(
+            self.text, "KyvernoAdmissionControllerTargetsAbsent"
+        )
+        self.assert_mutant_killed("targets-absent-rule-deleted", mutated)
 
     def test_mutant_bare_absent_added_killed(self):
         mutated = self.text.rstrip("\n") + "\n" + ABSENT_MUTANT_RULE

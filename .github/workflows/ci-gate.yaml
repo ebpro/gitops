@@ -161,13 +161,13 @@ jobs:
           exit $rc
 
   receiver-tests:
-    name: receiver tests (offline suite + T1 mutant-kill harness)
+    name: receiver tests (offline suite + T1 mutant-kill harness + OPS-81 alerts guard)
     runs-on: [ebpro-org, linux, self-hosted]
     timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-      - name: Run receiver suite + mutant-kill harness
+      - name: Run receiver suite + mutant-kill harness + OPS-81 alerts guard
         run: |
           # OPS-47: non-vacuity proof of the OPS-41 F1 regression protection.
           # The receiver suite is stdlib-unittest and offline (FakeTransport,
