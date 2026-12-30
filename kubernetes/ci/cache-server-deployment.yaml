@@ -20,7 +20,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: "44728e37ad12"
+        checksum/config: "995be43e1383"
         # OPS-62 (2026-12-21) — restart trigger for ConfigMap changes; re-bumped
         # by OPS-72 (2026-12-30) for the sqlite -> PostgreSQL migration. The
         # cache-server consumes its config via envFrom at pod start only; an

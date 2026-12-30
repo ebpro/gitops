@@ -47,3 +47,21 @@ data:
   # mismatch would surface as 401 "Invalid token".
   ACTIONS_TOKEN_ISSUER: "https://token.actions.githubusercontent.com"
   CACHE_MAX_SIZE_BYTES: "10737418240"
+  # OPS-62 (2026-12-30) — AWS SDK checksum-validation override for Garage.
+  # The vendored SDK (@aws-sdk/client-s3 3.1085.0, @aws-sdk/checksums
+  # flexible-checksums) validates response checksums BY DEFAULT since 3.1085;
+  # Garage v2.3.0 answers multipart-uploaded objects with an
+  # x-amz-checksum-crc32 the validator rejects ("Checksum mismatch: expected
+  # ... but received ... in response header"), aborting the lazy-merge GET
+  # stream -> runner sees "Failed to restore: Premature close" and every
+  # restore of a multipart-uploaded entry fails (proven on runs 52834911331
+  # and 52840422392; server pod log "Merge failed for storage location ...").
+  # Upstream-identified class: falcondev-oss/github-actions-cache-server#247
+  # (comment by SpectralAngel, same Garage+ARC+SDK ^3.1085 setup) — the
+  # demonstrated fix is these two SDK-level env vars, read by the SDK directly
+  # from the process environment (no app-level hook exists; the app bundle
+  # does not reference them). "when_required" = only validate/calculate when
+  # the API mandates it. Uploads keep working (they never consumed the
+  # response side).
+  AWS_REQUEST_CHECKSUM_CALCULATION: "when_required"
+  AWS_RESPONSE_CHECKSUM_VALIDATION: "when_required"
