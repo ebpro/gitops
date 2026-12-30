@@ -41,11 +41,29 @@
 #   policy equivalent of the COSIGN_REPOSITORY override proven to work
 #   locally (cosign v3.1.3 control test, 2026-12-30: discovery OK).
 #
-# Identity pin (O5 measurement 2026-12-26 + correction 2026-12-30):
+# Identity pin (O5 measurement 2026-12-26 + corrections 2026-12-30):
 #   issuer : https://token.actions.githubusercontent.com
-#   subjects (exact, no wildcard — cosign identities are OR-ed):
+#   subjects (exact, no wildcard; OR-ed via TWO single-identity attestors
+#   — see ENGINE LIMITATION below):
 #     image-publish-and-gate.yml@32c163b7d3619dee35ddce905ca750dd5b2fa4e7
 #     image-rebuild.yml@32c163b7d3619dee35ddce905ca750dd5b2fa4e7
+#
+# ENGINE LIMITATION — one identity per attestor (measured live 2026-12-30
+# post-merge verification of PR #113, both signed images flagged):
+#   sigstore cosign hard-rejects MORE THAN ONE identity for keyless SAN
+#   matching (pkg/cosign/verify.go: len(co.Identities) > 1 -> "unsupported:
+#   multiple identities are not supported at this time"), and the Kyverno
+#   1.19 ivpol adapter passes EVERY identities[] entry of ONE attestor into
+#   CheckOpts (pkg/image/verifiers/ivpol/cosign/opts.go). A two-identity
+#   attestor is therefore structurally broken on this engine — admission
+#   log: "failed to verify cosign signatures: no matching attestations:
+#   unsupported: multiple identities are not supported at this time".
+#   FIX SHAPE: one attestor per signing workflow (each with exactly one
+#   identity). OR semantics come from the validation expression: the
+#   ivpol engine verifies each attestor independently, logs per-attestor
+#   failures, and returns the COUNT of successful verifications
+#   (pkg/cel/libs/imageverify impl.go) — `e > 0` therefore means "signed by
+#   AT LEAST ONE of the two workflows", preserving the original intent.
 #   CORRECTION: the original O5 pin listed only image-publish-and-gate.yml;
 #   the ms-order-saga-service signature's actual SAN is
 #   image-rebuild.yml@32c163b7... ci-actions signs from MULTIPLE workflows
@@ -143,13 +161,24 @@ spec:
     required: true
     verifyDigest: true
     mutateDigest: false
+  # Two single-identity attestors (ENGINE LIMITATION in header): cosign
+  # rejects len(Identities) > 1 per CheckOpts; OR is expressed by the
+  # validation expression below (verified count > 0).
   attestors:
-    - name: cosign
+    - name: publishgate
       cosign:
         keyless:
           identities:
             - issuer: 'https://token.actions.githubusercontent.com'
               subject: 'https://github.com/ebpro/ci-actions/.github/workflows/image-publish-and-gate.yml@32c163b7d3619dee35ddce905ca750dd5b2fa4e7'
+        ctlog:
+          url: 'https://rekor.sigstore.dev'
+        source:
+          repository: 'harbor.ebruno.fr/quarkus-microservices/signatures'
+    - name: rebuild
+      cosign:
+        keyless:
+          identities:
             - issuer: 'https://token.actions.githubusercontent.com'
               subject: 'https://github.com/ebpro/ci-actions/.github/workflows/image-rebuild.yml@32c163b7d3619dee35ddce905ca750dd5b2fa4e7'
         ctlog:
@@ -158,7 +187,7 @@ spec:
           repository: 'harbor.ebruno.fr/quarkus-microservices/signatures'
   validations:
     - expression: >-
-        images.containers.map(image, verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)
+        images.containers.map(image, verifyImageSignatures(image, [attestors.publishgate, attestors.rebuild])).all(e, e > 0)
       message: >-
         qms tenant image must carry a valid cosign keyless signature from
         ebpro/ci-actions (image-publish-and-gate.yml or image-rebuild.yml
