@@ -37,12 +37,17 @@
 # (no automatic pod imagePullSecrets, no cross-namespace lookup — chart/doc
 # "Known limitations"); the secret already lives in the kyverno namespace.
 #
-# STATE: Audit + Enforce (OPS-75, 2026-12-30). Flipped from Audit-only after
-# the OPS-1 empirical evidence of a passing cosign image verification on fresh
-# runner pods under Kyverno 1.18.2 (selftest run 52623537609 green; admission
-# cosign traces x2 on digest sha256:c535a22d… / tag sha-7fc1c15, runner
-# 2.339.0; 0 PolicyReport FAIL; 0 admission WARN/ERR). Audit is RETAINED
-# alongside Enforce so PolicyReports keep accruing as an observation signal.
+# STATE: Audit + Deny (OPS-75 fix, 2026-12-30). Enforcement flip — note the
+# API vocabulary: the ImageValidatingPolicy validationActions enum is
+# Deny/Audit/Warn (live CRD, Kyverno 1.18.2); there is NO "Enforce" value in
+# this API — that belongs to the legacy ClusterPolicy validationFailureAction.
+# PR #99 first shipped [Audit, Enforce] and the API server rejected it at
+# apply time (sync operationState: Unsupported value "Enforce"); Deny is the
+# enforcement action (official Kyverno IVPOL docs use validationActions:
+# [Deny] for blocking policies). Audit is RETAINED alongside Deny so
+# PolicyReports keep accruing. The flip evidence stands (OPS-1: selftest run
+# 52623537609 green; admission cosign traces x2 on digest sha256:c535a22d… /
+# tag sha-7fc1c15, runner 2.339.0; 0 PolicyReport FAIL; 0 admission WARN/ERR).
 # failurePolicy stays Ignore (fail-open) — a deliberate contract preserved per
 # the OPS-75 anti-goals; tightening it to Fail is a separate, human-decided
 # change. Re-pin rule unchanged: never flip enforcement on the same change
@@ -56,7 +61,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
     policies.kyverno.io/subject: Pod
     policies.kyverno.io/description: >-
-      Enforce (and audit) that every quarkus-ci-runner image used by a Pod in arc-runners
+      Deny (and audit) that every quarkus-ci-runner image used by a Pod in arc-runners
       carries a cosign keyless signature whose Fulcio SAN is exactly the
       runner-image workflow of the ebpro/quarkus-ci-runner repository on the
       main branch (GitHub Actions OIDC identity), timestamped on public-good
@@ -65,7 +70,7 @@ spec:
   failurePolicy: Ignore
   validationActions:
     - Audit
-    - Enforce
+    - Deny
   webhookConfiguration:
     timeoutSeconds: 30
   matchConstraints:
