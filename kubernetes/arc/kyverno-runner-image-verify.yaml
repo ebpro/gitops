@@ -37,21 +37,22 @@
 # (no automatic pod imagePullSecrets, no cross-namespace lookup — chart/doc
 # "Known limitations"); the secret already lives in the kyverno namespace.
 #
-# STATE: Audit + Deny (OPS-75 fix, 2026-12-30). Enforcement flip — note the
-# API vocabulary: the ImageValidatingPolicy validationActions enum is
-# Deny/Audit/Warn (live CRD, Kyverno 1.18.2); there is NO "Enforce" value in
-# this API — that belongs to the legacy ClusterPolicy validationFailureAction.
-# PR #99 first shipped [Audit, Enforce] and the API server rejected it at
-# apply time (sync operationState: Unsupported value "Enforce"); Deny is the
-# enforcement action (official Kyverno IVPOL docs use validationActions:
-# [Deny] for blocking policies). Audit is RETAINED alongside Deny so
-# PolicyReports keep accruing. The flip evidence stands (OPS-1: selftest run
-# 52623537609 green; admission cosign traces x2 on digest sha256:c535a22d… /
-# tag sha-7fc1c15, runner 2.339.0; 0 PolicyReport FAIL; 0 admission WARN/ERR).
-# failurePolicy stays Ignore (fail-open) — a deliberate contract preserved per
-# the OPS-75 anti-goals; tightening it to Fail is a separate, human-decided
-# change. Re-pin rule unchanged: never flip enforcement on the same change
-# that upgrades Kyverno or re-signs — the signature must be proven green first.
+# STATE: Audit-only — EMERGENCY REVERT of the OPS-75 enforcement flip
+# (2026-12-30). Timeline: PR #95 = [Audit], the proven state. PR #99 shipped
+# [Audit, Enforce] — rejected by the API server at apply time (the IVPOL
+# validationActions enum is Deny/Audit/Warn; "Enforce" is legacy
+# ClusterPolicy vocabulary). PR #104 shipped [Audit, Deny] — schema-valid and
+# the sync went green, BUT at RUNTIME the Deny path denied EVERY new runner
+# pod with "Policy verify-arc-runner-images failed: policy not evaluated"
+# (arc-controller logs: 264 denials in 15 min, ALL EphemeralRunnerSets
+# affected: ai-review, arm-4xpkv, wwc8m) → the whole CI runner fleet froze
+# (zero runner pods creatable). Reverted to [Audit] — the only empirically
+# proven state. LESSON: the [Audit, Deny] combination is schema-valid but
+# runtime-broken on Kyverno 1.18.2; even a bare [Deny] is UNVERIFIED here —
+# any re-attempt of enforcement needs a proven-green admission test FIRST
+# (the OPS-1 evidence predates the Deny flip and does not cover it).
+# failurePolicy stays Ignore (fail-open). Re-pin rule unchanged: never flip
+# enforcement on the same change that upgrades Kyverno or re-signs.
 # =============================================================================
 apiVersion: policies.kyverno.io/v1
 kind: ImageValidatingPolicy
@@ -61,7 +62,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
     policies.kyverno.io/subject: Pod
     policies.kyverno.io/description: >-
-      Deny (and audit) that every quarkus-ci-runner image used by a Pod in arc-runners
+      Audit that every quarkus-ci-runner image used by a Pod in arc-runners
       carries a cosign keyless signature whose Fulcio SAN is exactly the
       runner-image workflow of the ebpro/quarkus-ci-runner repository on the
       main branch (GitHub Actions OIDC identity), timestamped on public-good
@@ -70,7 +71,6 @@ spec:
   failurePolicy: Ignore
   validationActions:
     - Audit
-    - Deny
   webhookConfiguration:
     timeoutSeconds: 30
   matchConstraints:
