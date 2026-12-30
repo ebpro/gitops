@@ -301,23 +301,22 @@ without re-testing the Kyverno path — the ivpol cosign verifier (Kyverno
 ≥ 1.16) reads tag signatures; the bundle-format migration is a separate,
 untested change.
 
-**Enforce gate — NOW ENFORCED (OPS-75, 2026-12-30)**: the policy ships in
-`[Audit, Deny]` (`spec.validationActions`). API-vocabulary note: the
-ImageValidatingPolicy enum is `Deny`/`Audit`/`Warn` — there is no `Enforce`
-value in this API (that belongs to the legacy ClusterPolicy
-`validationFailureAction`). PR #99 first used `[Audit, Enforce]`; the API
-server rejected it at apply time and the follow-up fix replaced `Enforce`
-with `Deny`, the enforcement action used by the official Kyverno IVPOL docs.
-The flip follows the OPS-1 empirical evidence of a passing cosign
-verification on a fresh runner pod under the current Kyverno (1.18.2) — see
-the OPS-75 ticket for the acquired proofs (selftest run `52623537609`,
-admission cosign traces on digest `sha256:c535a22d…` / tag `sha-7fc1c15`,
-0 PolicyReport FAIL). `Audit` is retained alongside `Deny` so PolicyReports
-keep accruing as an observation signal. `failurePolicy` stays `Ignore`
-(fail-open) by deliberate contract; tightening it to `Fail` is a separate,
-human-decided change. Rule preserved for any future re-pin: never flip
-enforcement on the same change that upgrades Kyverno or re-signs — the
-signature must be proven green first.
+**Enforcement gate — REVERTED to Audit-only (OPS-75 emergency revert,
+2026-12-30)**: the OPS-75 enforcement flip was attempted twice and both
+attempts failed. PR #99 shipped `[Audit, Enforce]` — the ImageValidatingPolicy
+API (Kyverno 1.18.2) has no `Enforce` value (enum is `Deny`/`Audit`/`Warn`;
+`Enforce` is legacy ClusterPolicy vocabulary) and the API server rejected the
+apply. PR #104 shipped `[Audit, Deny]` — schema-valid, sync green, but at
+runtime the Deny path denied **every** new runner pod with `policy not
+evaluated` (264 denials in 15 min across all EphemeralRunnerSets), freezing
+the entire CI runner fleet. The policy is now back to `[Audit]` — the only
+empirically proven state (PolicyReports accrue; 0 FAIL). **Lesson:** the
+`[Audit, Deny]` combination is runtime-broken on Kyverno 1.18.2, and even a
+bare `[Deny]` is unverified here — any re-attempt of enforcement MUST be
+preceded by a proven-green admission test on a fresh runner pod (the OPS-1
+evidence predates the Deny flip and does not cover it). `failurePolicy` stays
+`Ignore` (fail-open) by deliberate contract; tightening it to `Fail` is a
+separate, human-decided change.
 
 **Stuck `queued` runs**: graceful cancel does not unblock runs queued against a
 dead label family; use `POST .../actions/runs/<id>/force-cancel`.
