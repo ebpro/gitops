@@ -68,6 +68,16 @@ metadata:
       main branch (GitHub Actions OIDC identity), timestamped on public-good
       Rekor.
 spec:
+  # Background scanning is ON by default when spec.evaluation is absent
+  # (kyverno/api BackgroundEnabled(): nil -> true); the v1.18.2 background-scan
+  # path emits blank-message PolicyViolation events for every non-matching
+  # resource (zero-value RuleResponse on the matchPolicy non-match branch) —
+  # upstream kyverno/kyverno#17174 class, ~146k events at fleet scale.
+  # Disables background scanning only: admission-time Audit is a separate
+  # getter and is untouched. Human-approved 2026-12-30.
+  evaluation:
+    background:
+      enabled: false
   failurePolicy: Ignore
   validationActions:
     - Audit
