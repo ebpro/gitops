@@ -1,8 +1,13 @@
 # OPS-79 — IVPOL event storm + status-conflict loop: investigation evidence (2026-12-30)
 
 Investigator: `orchestration/lead` (session `ses_1652d794d7e291add6936a`), read-only cluster
-lane. All commands below were run 2026-12-30 ~14:50–15:10 UTC from the admin host with
+lane. All commands below were run 2026-12-30 ~14:50–15:35 UTC from the admin host with
 `--request-timeout` caps. No cluster mutation was performed (golden rule respected).
+
+Revision 2 (post independent review): addresses every review finding — per-bucket namespace
+histograms, per-minute burst onset, app-sync disambiguation (`kyverno` vs `arc`), retracted
+RV-rate and restart-window overclaims, time-resolved conflict rate, mechanism-hypothesis
+downgrades, plus the upstream scout addendum (§ Upstream status).
 
 ## Verdict (classification)
 
@@ -10,35 +15,49 @@ Both symptoms reported in OPS-79 are **kyverno-side** (Kyverno v1.18.2 runtime b
 with one **out-of-band artifact** as a contributing factor. Neither is ArgoCD-side nor
 reconciler-side:
 
-1. **The ~68k truncated `PolicyViolation` events** (`policy verify-arc-runner-images/ : `,
-   empty message) are emitted by Kyverno's own **scan scheduler** (`reportingComponent:
-   kyverno-scan`, `reportingInstance: kyverno-scan-kyverno-reports-controller-*`) with
-   `action: "Resource Passed"` — they are **pass notifications, not violations**, with a
-   broken/empty message template. They fire cluster-wide (40 namespaces) despite the policy's
-   `matchConstraints.namespaceSelector` pinning `arc-runners`, and their volume explodes on
-   kyverno container restarts (rescan sweeps). Upstream-bug candidate; functionally harmless.
+1. **The ~69k truncated `PolicyViolation` events** are 100% `action: "Resource Passed"` —
+   pass notifications, not violations — with a **single** broken message shape
+   `policy verify-arc-runner-images/ :` (policy named; every slot after it empty), emitted by
+   Kyverno's scan path (`reportingComponent: kyverno-scan`,
+   `reportingInstance: kyverno-scan-kyverno-reports-controller-*`). The empty bucket spans
+   **39 namespaces** (measured per-bucket, E3) despite the policy's
+   `matchConstraints.namespaceSelector` pinning `arc-runners`. Whether the scan path *ignores*
+   the selector or emits generically-attributed pass events is a **hypothesis, not a measured
+   mechanism** (Limitations). The burst starts 14:12Z; its trigger is **not discriminated**
+   between the container restart rounds and the 13:54:50Z `arc` sync / policy churn
+   (Limitations). Upstream-bug candidate; functionally harmless.
 2. **The `the object has been modified` conflict loop** is on **`verify-qms-images`** — NOT on
    `verify-arc-runner-images` as the ticket assumed (misattribution corrected). That policy was
    applied **out-of-band via `kubectl` at 2026-12-30T10:40:19Z and has never existed in this
-   git repo**. Its status is rewritten continuously (resourceVersion churns ~50 RV/s while the
-   status payload stays byte-identical), and the 3 admission-controller status-controller
-   workers (id=0/1/2) conflict against each other at ~6 conflicts/min. Audit-only +
-   failurePolicy=Ignore ⇒ log/CPU noise, no functional blockage.
-3. **`verify-arc-runner-images` itself is clean**: live spec == git HEAD (`kubectl diff` exit 0),
-   namespaceSelector intact, `validationActions: [Audit]`, ArgoCD app `kyverno` Synced/Healthy.
+   git repo** (E1). Its `metadata.resourceVersion` advances between reads while its status
+   payload stays byte-identical (sha256 stable; E5), and status-controller **workers**
+   (in-process ids 0/1/2 of the single admission-controller pod, `replicas=1`) hit
+   optimistic-concurrency conflicts on it — rate time-varying: ~6/min in the 15:02–15:07Z
+   window, ≤1/min in the following captured window after the 15:02Z restart round (E2).
+   Self-conflict vs peer-conflict is not discriminated. Audit-only + failurePolicy=Ignore ⇒
+   log/CPU noise, no functional blockage.
+3. **`verify-arc-runner-images` itself is clean**: live spec == git HEAD (`kubectl diff`
+   exit 0), namespaceSelector intact, `validationActions: [Audit]`. The ArgoCD app `arc`
+   (path `kubernetes/arc`) synced it at 13:54:49→50Z Succeeded; the app `kyverno` has been
+   Synced/Healthy since its 08:22:58→59Z sync.
 
 ## Timeline (all UTC, 2026-12-30 unless noted)
 
 | Time | Event | Source |
 |---|---|---|
-| 10:40:19 | `verify-qms-images` IVPOL created via `kubectl` client-side apply (manager `kubectl-client-side-apply`; never in git) | managedFields, E1 |
-| ~04:45:30 | earliest empty-message `PolicyViolation` event (ticket anchor was 05:05:23) | E3 |
-| 05:00–05:59 | 660 empty events (initial trickle) | E3 |
-| 12:37–14:53 | OPS-75/OPS-77 commit churn on `verify-arc-runner-images` (Enforce→Deny→Audit revert→re-pin) — separate, already-closed story | E6 |
-| 13:54:50 | `argocd-controller` last Apply of `verify-arc-runner-images` spec (OPS-77 re-pin) | managedFields |
-| 14:14–14:51 | kyverno containers restart in place (admission ×3, background ×7, reports ×9; last terminations 14:51:40, exit 0 "Completed") | E4 |
-| 14:00–14:59 | **60,950** empty-message events (burst = post-restart rescan sweep) | E3 |
-| 15:00–15:05 | 6,749 more empty events; conflict loop still active at ~6/min | E3, E5 |
+| 2026-10-14 02:37:14 | earliest full-message `PolicyViolation` event — legit evaluations predate the incident | E3 |
+| 04:45:30 | earliest empty-message event (ticket anchor was 05:05:23) | E3 |
+| 05:00–05:59 | 660 empty events (initial trickle; nothing 06h–13h) | E3 |
+| 08:22:58→08:22:59 | ArgoCD app `kyverno` last sync, Succeeded (chart 3.8.2) — before every event below | E4 |
+| 10:40:19 | `verify-qms-images` IVPOL created via `kubectl` client-side apply (manager `kubectl-client-side-apply`; never in git) | E1 |
+| 12:37–14:53 | OPS-75/OPS-77 commit churn on `verify-arc-runner-images` (Enforce→Deny→Audit revert→re-pin `c5090d7` @13:53:08+01:00) — separate, already-closed story | E6 |
+| 12:50:55 | admission-controller pod `fdd78c489-967xg` (re)created — template-change source not identified in this investigation | E4 |
+| 13:54:49→13:54:50 | ArgoCD app `arc` (path `kubernetes/arc`) sync Succeeded, rev `3cd488c` — `argocd-controller` Apply of `verify-arc-runner-images` spec | E4/E6 |
+| 14:12 | empty-event burst onset: 1,159 events in the minute; sustained ~800–1,550/min through 15:13 | E3 |
+| 14:13:00 | first `policy not evaluated` event (65 total, all `verify-arc-runner-images` on arc-runners pods; cause open — Limitations) | E3 |
+| ~14:14→15:02:14 | repeated kyverno container restarts across all three controllers: exit 0 "Completed", ~10-min lifetimes, terminations at identical seconds; latest observed round 14:51:47→15:02:14 (cumulative counts 4/8/10) | E4 |
+| 15:02:20→15:07:28 | conflict window A: 31 conflicts / 5m08 (~6/min), all `verify-qms-images` | E2 |
+| ~15:13 onward | conflict window B: 4 conflicts in the captured log (ids 0/1/2 observed once each); rate substantially lower | E2 |
 
 ## Evidence
 
@@ -50,19 +69,24 @@ creationTimestamp: 2026-12-30T10:40:19Z  generation: 1
 manager=kubectl-client-side-apply op=Update time=2026-12-30T10:40:19Z subresource=''
 manager=kyverno                op=Update time=2026-12-30T15:01:42Z subresource='status'
 
-$ git log --all --oneline -S 'verify-qms-images'   # (this repo, all branches)
-# (empty — the string never appears in any commit)
+$ git log --all --oneline -S 'verify-qms-images' -- . ':!docs/ivpol-event-storm-20261230.md'
+# (empty — measured ~15:30Z, AFTER this doc was committed; the pathspec excludes the
+#  evidence doc so re-running this check stays meaningful)
+$ ls kubernetes/arc/ | grep -i qms
+# (no match — no qms policy manifest exists anywhere in kubernetes/arc/)
 ```
 
 Spec: Audit, **no namespaceSelector (cluster-wide)**, glob
 `harbor.ebruno.fr/quarkus-microservices/ms-*`, large `status.autogen` block (kinds:
 `cronjobs`, `defaults`).
 
-### E2 — conflict loop targets `verify-qms-images`, continuously
+### E2 — conflict loop targets `verify-qms-images`; rate is time-varying
+
+Window A (first measurement, ~15:07Z):
 
 ```
 $ kubectl logs -n kyverno deploy/kyverno-admission-controller --tail=300   # window 15:02:20→15:07:28 (5m08)
-31 lines matching 'object has been modified'   # ≈ 6/min, ongoing
+31 lines matching 'object has been modified'   # ≈ 6/min
 
 ERR github.com/kyverno/kyverno/pkg/utils/controller/run.go:84 > Failed to process request
 error="Operation cannot be fulfilled on imagevalidatingpolicies.policies.kyverno.io
@@ -71,21 +95,52 @@ latest version and try again" id=1 logger=status-controller/worker
 obj=ImageValidatingPolicy/verify-qms-images
 ```
 
-Only `verify-qms-images` appears in conflict logs (grep over last 5000 lines: 3 hits, all
-qms; zero for `verify-arc-runner-images`). background-controller and reports-controller logs:
-0 conflict lines.
+Window B (follow-up `--since` capture after the 15:02Z restart round; 234 lines, log
+backed to 15:13:25Z): **4** conflict lines — worker `id=0`, `id=1`, `id=2` observed once
+each, all `verify-qms-images`. The earlier "grep over last 5000 lines: 3 hits" quote is
+**retracted** (different, undisclosed stream/window; it produced the arithmetic
+contradiction flagged in review and is superseded by windows A+B). background-controller
+and reports-controller logs: 0 conflict lines in both windows.
 
-### E3 — event-stream census (core/v1 + events.k8s.io, reason=PolicyViolation)
+Interpretation: conflicts are **intermittent, not a fixed-rate loop**; the rate dropped
+sharply after the 15:02:14Z restart round. `replicas=1` on `kyverno-admission-controller`
+(measured) ⇒ the ids are in-process workers of a single pod; self-conflict (one worker
+invalidating another's cached RV) vs peer-conflict is **not discriminated** by this evidence.
+
+### E3 — event-stream census, per-bucket (core/v1 events, reason=PolicyViolation)
+
+Snapshot 2026-12-30 ~15:14Z (counts drift slightly between snapshots — event
+aggregation/TTL; an earlier snapshot at ~15:13Z read total=140,747 / empty=69,825):
 
 ```
-$ kubectl get --raw '/api/v1/events?fieldSelector=reason=PolicyViolation'
-total=137,860   empty/truncated=68,369   full-message=69,491
-namespaces: 40 (default 69k, plane 10k, argocd 7.8k, harbor 5.4k, kube-system 4.5k, ...)
-empty-bucket onset: earliest 2026-12-30T04:45:30.174318Z, latest 15:05:53 (ongoing)
-empty by hour: 04h→10, 05h→660, [06h–13h→0], 14h→60,950, 15h→6,749
-empty actions: {'Resource Passed': 68,369}   # 100% pass, 0% fail
-full onset earliest: 2026-10-14T02:37:14Z    # legit evaluations predate the incident
+total=139,401   empty/truncated=69,154   full-message=70,247
+
+EMPTY bucket (69,154):
+  actions: 100% 'Resource Passed'
+  messages: ONE shape, x69,154 — 'policy verify-arc-runner-images/ :'
+  involvedObject kinds: ReplicaSet 42,239 / Pod 14,572 / Deployment 6,899 / Job 2,420 /
+                        StatefulSet 1,792 / CronJob 700 / DaemonSet 532
+  namespaces: 39 (plane 10,227, argocd 7,890, harbor 5,431, kube-system 4,619,
+                 kube-prometheus 4,312, kyverno 2,764, …)
+  onset 2026-12-30T04:45:30.174318Z, latest 15:14:17 (ongoing)
+  per-minute (empty): 04h→10, 05h→660, [06h–13h→0], 14:12→1,159 (burst onset),
+    14h→60,950, then ~800–1,550/min sustained through 15:13
+
+FULL bucket (70,247):
+  namespaces: 2 ONLY — default 69,921 / arc-runners 326
+  involvedObject kinds: ImageValidatingPolicy 69,390 (ns default) / Pod 528 / ClusterPolicy 329
+  actions: Resource Passed 70,210 / Resource Blocked 37
+  messages name real cross-namespace objects ('ReplicaSet plane/…' ×7,865,
+    'ReplicaSet argocd/…' ×6,130, 'Pod kube-system/…' ×1,873, …)
+  onset earliest 2026-10-14T02:37:14Z
 ```
+
+The two buckets are structurally distinct: empty events are recorded **in each target
+object's namespace** (39 ns) with the policy named and every slot after it empty; full
+events are recorded in `default`/`arc-runners` with the **IVPOL as involvedObject** and the
+target object named in the message. The earlier revision's mixed per-namespace line (40 ns)
+was a merge of both buckets and is **retracted**; the "cluster-wide" property belongs to the
+EMPTY bucket only, now measured directly per bucket.
 
 Sample empty event (verbatim):
 
@@ -102,47 +157,78 @@ Sample empty event (verbatim):
 }
 ```
 
-A second truncated shape exists in the same bucket: `Job keycloak/keycloak-reconciler-…: `,
-`ReplicaSet cert-manager/…: ` — same emitter, same `Resource Passed` action. The message
-template renders `<policy>/<rule> : <message>` with rule and message **empty**.
+`policy not evaluated` sub-class (65 events): onset **14:13:00.010458Z**, all
+`verify-arc-runner-images fail: policy not evaluated` on arc-runners runner pods
+(first: `Pod arc-runners/ebpro-ai-review-zhrmk-runner-4gwk6`). Cause open: consistent with
+the reverted OPS-75 churn window and equally consistent with admission-controller
+unavailability during the restart rounds (E4) — not discriminated.
 
-Legit (full-message) events confirm real evaluations still work, e.g.:
-`policy verify-qms-images/verify-qms-images fail: qms tenant image must carry a valid cosign
-keyless signature…` ×197, `policy arc-runner-toleration/… fail: …` ×126, and transient
-`policy verify-arc-runner-images/verify-arc-runner-images fail: policy not evaluated` events
-in `arc-runners` dated 14:16–14:26 (inside the restart window; consistent with the already-
-reverted OPS-75 churn, not an independent defect).
+Legit full-message events confirm real evaluations still work, e.g.
+`policy verify-qms-images/… fail: qms tenant image must carry a valid cosign keyless
+signature…` (197 counted in the first census; 37 `Resource Blocked` at the ~15:14Z
+snapshot — counts are snapshot-dependent), `policy arc-runner-toleration/… fail: …` ×126.
 
-### E4 — kyverno restarts correlate with the burst
-
-```
-$ kubectl get pod -n kyverno <pods> -o jsonpath='restartCount/lastState'
-kyverno-admission-controller-…:  restartCount=3 lastState.terminated.finishedAt=14:51:40Z exitCode=0 reason=Completed
-kyverno-background-controller-…: restartCount=7 lastState.terminated.finishedAt=14:51:40Z exitCode=0 reason=Completed
-kyverno-reports-controller-…:    restartCount=9 lastState.terminated.finishedAt=14:51:40Z exitCode=0 reason=Completed
-```
-
-Live images: `reg.kyverno.io/kyverno/*:v1.18.2` (chart 3.8.2, ArgoCD app `kyverno`
-Synced/Healthy, last sync operation 08:22:58Z Succeeded — the 14:1x–14:5x restarts were
-**not** an ArgoCD sync).
-
-### E5 — `verify-qms-images` status hot-loop (RV churn, stable payload)
+### E4 — kyverno restarts: measured pattern, unidentified cause
 
 ```
-$ for i in 1..6: kubectl get imagevalidatingpolicy verify-qms-images -o json   # 4s apart
-rv: 169582400 → 169582918 (10 s apart, ≈50 RV/s)   status sha256[:12]=e954956d330f (STABLE across all samples)
-$ control: verify-arc-runner-images rv 168959375 → 168959375 (10 s apart, ZERO churn)
+$ kubectl get pod -n kyverno <pods> -o json   # ~15:2xZ
+kyverno-admission-controller-fdd78c489-967xg    created 2026-12-30T12:50:55Z  restarts=4
+kyverno-background-controller-76fb4d965c-dlwss  created 2026-12-29T18:04:11Z  restarts=8
+kyverno-reports-controller-75bd7f5fd7-hkgws     created 2026-12-29T18:04:11Z  restarts=10
+all three: curRunningSince=15:02:20Z
+  lastState.terminated: started=14:51:47Z  finished=15:02:13-14Z  exitCode=0  reason=Completed
 ```
 
-The object is rewritten continuously with byte-identical status content; each rewrite invalidates
-the other workers' cached resourceVersion ⇒ the E2 conflict loop is self-sustaining.
+Measured facts: `restartCount` is a **lifetime cumulative** counter (it read 3/7/9 at ~15:0x
+and 4/8/10 at ~15:2x — the earlier revision's "14:14–14:51 restart window" mapped cumulative
+counts onto one termination round and is **retracted**). What is measured: repeated in-place
+restarts with ~10-minute container lifetimes, exit 0 "Completed", and **all three controllers
+terminating at the same second** — a common-cause signal whose origin is NOT identified: no
+recent Killing/Unhealthy events exist for the current pods (only 93–94-day-old ones from
+previous pod generations), liveness probes are configured (30s period, failureThreshold 2,
+5s timeout) but no recent probe failures were observed, and the admission pod's 12:50:55Z
+(re)creation has no identified trigger.
+
+App-sync disambiguation (resolves the 08:22-vs-13:54 contradiction flagged in review):
+
+```
+$ kubectl get app kyverno -n argocd -o jsonpath='{.status.operationState.startedAt}…'
+opStart=2026-12-30T08:22:58Z opFinish=2026-12-30T08:22:59Z phase=Succeeded lastSyncRev=3.8.2
+$ kubectl get app arc -n argocd -o jsonpath='{.status.operationState.startedAt}…'
+opStart=2026-12-30T13:54:49Z opFinish=2026-12-30T13:54:50Z phase=Succeeded rev=3cd488c3fff8…
+```
+
+The 13:54:50Z `argocd-controller` Apply of the `verify-arc-runner-images` spec came from the
+**`arc`** app (path `kubernetes/arc`), not the `kyverno` app. The restart rounds were not an
+ArgoCD sync of the `kyverno` app (last sync 08:22:59Z, hours earlier); however the 13:54:50Z
+`arc` sync is an unexcluded confounder for the 14:12Z burst onset (Limitations).
+
+### E5 — `verify-qms-images` status hot-loop (RV advances, payload stable)
+
+```
+$ sampling loop (4s interval); two samples 10s apart quoted:
+metadata.resourceVersion: 169582400 → 169582918   # ADVANCES between reads
+status sha256[:12]=e954956d330f                    # STABLE across all samples (byte-identical)
+$ control: verify-arc-runner-images rv 168959375 → 168959375 (ZERO churn over the same span)
+```
+
+Correction (review): the ~50/s delta between the two quoted RVs is the **cluster-global etcd
+revision rate**, NOT this object's write rate — `metadata.resourceVersion` is the global
+storage revision. What the measurement does support: this object's RV **advances between
+reads while its status payload stays byte-identical**, and the control object shows zero
+churn ⇒ the object is being rewritten with no-op status content. The inference that each
+rewrite invalidates cached RVs of other workers (⇒ the E2 conflicts) is the plausible
+mechanism consistent with upstream's dual-writer/retry contract (§ Upstream status), but
+"self-sustaining loop" is a hypothesis at this evidence level.
 
 ### E6 — `verify-arc-runner-images` is clean (no drift, no rogue writer)
 
 ```
 $ kubectl diff -f kubernetes/arc/kyverno-runner-image-verify.yaml   → exit 0 (no diff)
 live spec.matchConstraints.namespaceSelector = {"matchLabels":{"kubernetes.io/metadata.name":"arc-runners"}}
-live spec.validationActions = ["Audit"];  kubectl diff clean vs HEAD (c5090d7)
+live spec.validationActions = ["Audit"]
+kubectl diff clean vs c5090d7 ("OPS-77: re-pin ARC runner image to signed sha256:c9a0665e
++ policy-header hygiene (#107)", committed 2026-12-30T13:53:08+01:00)
 managedFields: argocd-controller Apply on spec @13:54:50Z + kyverno Update on STATUS SUBRESOURCE ONLY
 @2026-12-29T21:57:40Z  → the "two writers" pattern is the standard spec/status split, not a rogue writer.
 ```
@@ -151,44 +237,95 @@ Note: the IVPOL "two writers in managedFields" observation in the ticket is the 
 Kubernetes controller pattern (spec owner ≠ status subresource owner), present on every
 policy; it is not itself an anomaly.
 
+## Upstream status (research/scout, 2026-12-30)
+
+Scout (`ses_d3880bd72ffe1x8NiVxrih2wKO`) checked kyverno/kyverno upstream. Honest bottom
+line: **mechanism CONFIRMED from upstream source; filed-issue status NOT FOUND** — the
+scout environment has no GitHub issue-search tooling and refused to fabricate issue links.
+
+- **Dual status-writer + conflict-retry contract — CONFIRMED** (verbatim,
+  `pkg/controllers/AGENTS.md`): "Generation and policy-status controllers both update CEL
+  policy status. The admission-policy generator must return status-write errors through
+  reconciliation so the workqueue retries resource-version conflicts using a fresh informer
+  object." ⇒ RV conflicts on IVPOL status are an expected, must-be-retried condition; a
+  *continuous* loop would be a defect, an intermittent one is within contract.
+  https://github.com/kyverno/kyverno/blob/main/pkg/controllers/AGENTS.md
+- **Active status-heal path — CONFIRMED**: `reconcileBeta1Conditions` in
+  `pkg/controllers/policystatus/controller.go` rewrites condition status — a plausible
+  contributor to no-op RV churn.
+  https://github.com/kyverno/kyverno/blob/main/pkg/controllers/policystatus/controller.go
+- **Event knob — EXISTS, UNTESTED**: Kyverno 1.18 ships `successEventActions` (ConfigMap,
+  "Fine-Grained Success Event Filtering"); present in the running 1.18.2, **not configured**
+  in `helm/releases/kyverno/values.yaml` (grep: no matches). Whether its scope covers the
+  scan-scheduler/reports-controller emission path is only medium-confidence — hypothesis,
+  validate in a non-production window before relying on it.
+  https://github.com/kyverno/website/blob/main/src/content/blog/announcing-kyverno-release-1.18/index.md
+- **Filed issues for either symptom: NOT FOUND** (tooling gap). 1.18.3/1.19 release notes
+  not locatable either. A human issue-search is the cheapest closure:
+  `repo:kyverno/kyverno "Resource Passed" empty`, `scanScheduler namespaceSelector ignored`,
+  `ImageValidatingPolicy status conflict loop`.
+- Scout's discriminating experiment (independent of this doc's recommendations): bring
+  `verify-qms-images` under git or remove it, then watch whether the conflict rate drops.
+
 ## Classification
 
-| Symptom | Side | Root cause |
+| Symptom | Side | Root cause (evidence level) |
 |---|---|---|
-| 68k truncated `PolicyViolation` events | **kyverno-side** | Kyverno 1.18.2 scan scheduler (`kyverno-scan` in reports-controller) emits `Resource Passed` events with an empty message template, cluster-wide, ignoring the policy's namespaceSelector for event emission; volume amplified by container restarts (rescan sweeps). Upstream-bug candidate. |
-| `object has been modified` loop | **kyverno-side** + out-of-band artifact | Continuous no-op status rewrites of `verify-qms-images` (itself created outside GitOps at 10:40:19Z) × 3 status-controller replicas ⇒ self-sustaining optimistic-concurrency conflict loop. |
-| ArgoCD / reconciler | **not implicated** | app `kyverno` Synced/Healthy; `kubectl diff` clean; no drift; keycloak-reconciler unrelated to this object class. |
+| 69k truncated `PolicyViolation` events | **kyverno-side** | Scan path (`kyverno-scan` in reports-controller) emits `Resource Passed` events with a broken message template (`policy <name>/ :`), recorded across 39 namespaces for a policy pinned to `arc-runners`. Mechanism (selector ignored vs generic emission) = **hypothesis**; burst trigger (restarts vs 13:54:50Z `arc` sync/churn) = **not discriminated**. Upstream-bug candidate. |
+| `object has been modified` conflicts | **kyverno-side** + out-of-band artifact | No-op status rewrites of `verify-qms-images` (created outside GitOps 10:40:19Z) × in-process status-controller workers (single pod, ids 0/1/2) ⇒ intermittent optimistic-concurrency conflicts; rate time-varying (~6/min → ≤1/min across the 15:02Z restart). Self- vs peer-conflict not discriminated. |
+| ArgoCD / reconciler | **not implicated** | app `kyverno` Synced/Healthy since 08:22:59Z; app `arc` synced cleanly 13:54:50Z; `kubectl diff` clean; keycloak-reconciler unrelated to this object class. The kyverno container restart rounds remain **unexplained** (E4) — not attributable to ArgoCD, cause open. |
 
 ## Recommendations
 
 1. **No git change is required to stop the harm** — both symptoms are non-blocking (events are
    `Resource Passed`; the policy is Audit + failurePolicy Ignore). Do NOT "fix" by editing
-   `verify-arc-runner-images` (it is correct in git).
-2. **`verify-qms-images` ownership** (action, human): identify who applied it at 10:40:19Z
-   (likely a QMS-side session — the glob targets `quarkus-microservices/ms-*`). Either bring it
-   under GitOps (proper repo + ArgoCD app) or delete it if orphaned. While it stays out-of-band,
-   the conflict loop persists. Owner decision needed before deletion (it currently produces real
-   audit signal: 197 genuine signature-failure events).
-3. **Upstream bug** (optional, human-gated): file against kyverno/kyverno 1.18.2 with E3
-   evidence (scan-scheduler empty-template `Resource Passed` events + namespaceSelector not
-   honoured for emission + restart-amplified burst). Candidate mitigations to evaluate there:
-   kyverno upgrade, or event-TTL/reduction config — not verified in this investigation.
-4. **Event-store hygiene** (optional): 137k PolicyViolation events are retained cluster-wide
+   `verify-arc-runner-images` (it is correct in git and ArgoCD-owned).
+2. **`verify-qms-images` ownership** (human decision): identify who applied it at 10:40:19Z
+   (likely a QMS-side session — the glob targets `quarkus-microservices/ms-*`). Either bring
+   it under GitOps (proper repo + ArgoCD app) or delete it if orphaned. It currently produces
+   real audit signal (cosign signature failures). If deleted: the object is proven NOT
+   ArgoCD-managed (E1), so `kubectl delete` is a **human-executed data-level op** (the
+   sanctioned class for non-ArgoCD objects) — never an agent action; verify reachability of
+   its audit consumers (QMS pipelines) first; do NOT touch `verify-arc-runner-images` or
+   anything ArgoCD-managed.
+3. **Upstream** (human-gated): mechanism is source-confirmed, filed-issue status unknown
+   (§ Upstream status). A human GitHub issue-search is the cheapest closure; if filing, lead
+   with E3 (single-shape empty-template pass events across 39 namespaces) + E4 (unexplained
+   exit-0 restart rounds). Optional local mitigation to *evaluate* (not confirmed): the 1.18
+   `successEventActions` knob — scope over the scan path unverified.
+4. **New — restart pattern deserves its own ticket** (human): all three kyverno controllers
+   restart in ~10-minute cycles with exit 0 "Completed" at identical seconds, cause
+   unidentified (E4). This is a distinct anomaly from OPS-79's two symptoms and may be the
+   actual burst driver; it was NOT root-caused here.
+5. **Event-store hygiene** (optional): ~140k PolicyViolation events retained cluster-wide
    (oldest 2026-10-14); if etcd/event pressure matters, review the API-server event TTL —
    out of OPS-79 scope, noted only.
-5. **Ticket correction**: OPS-79's premise attributed the conflict loop to
+6. **Ticket correction**: OPS-79's premise attributed the conflict loop to
    `verify-arc-runner-images`; evidence E2/E5 shows it is `verify-qms-images`. The
    `verify-arc-runner-images` half of the ticket (truncated events) is real but is a pass-event
    template bug, not a violation storm.
 
-## Limitations (self-flagged)
+## Limitations (self-flagged, post-review)
 
-- The 04:45–05:05Z onset trigger could not be pinned: kube-apiserver event TTL has already
-  expired the 04:4x–05:0x window events (only aggregated counts survive via eventTime), and
-  kyverno pod logs from that window are rotated away by the 14:1x–14:5x restarts. The
-  restart↔burst correlation (E3↔E4) is measured for the 14h burst; the 04:45 initial onset
-  trigger is unproven.
-- Conflict-rate measurement is a 5-minute sample (31 conflicts / 5m08s); the ticket's
-  "since 06:12:15Z" start could not be independently re-verified from surviving logs.
-- Whether kyverno-scan ignoring namespaceSelector is a known/fixed upstream issue was not
-  verified against kyverno upstream at the time of writing (see follow-up).
+- **Onset trigger (04:45Z)**: the 04h/05h event objects DO survive (counts via eventTime —
+  the earlier "TTL expired them" rationale was wrong and is retracted); what is missing is
+  any kyverno log from that window (rotated away by the restart rounds), so the trigger
+  cannot be cross-referenced. Unproven.
+- **Burst causality (14:12Z)**: per-minute data pins the onset but cannot discriminate
+  restart-rescan from the 13:54:50Z `arc` sync / OPS-75–77 policy churn (churn ran
+  12:37–14:53; sync 13:54:50; restarts overlap). Both confounders are open.
+- **`policy not evaluated` (14:13Z, ×65)**: cause open — OPS-75 churn revert vs
+  restart-window admission unavailability, equally consistent.
+- **Conflict rate**: time-varying; windows A (~6/min) and B (≤1/min) differ by an order of
+  magnitude; the earlier "5000 lines: 3 hits" quote is retracted (undisclosed stream/window).
+  The ticket's "since 06:12:15Z" start could not be re-verified from surviving logs.
+- **Selector mechanism**: "scan ignores namespaceSelector" is a hypothesis. Supporting
+  evidence: every empty event's template names `verify-arc-runner-images` explicitly (the
+  attribution is not generic). Alternative not excluded: a generic per-object pass emitter
+  whose policy slot happens to render this policy.
+- **RV rate**: the ~50/s figure is the cluster-global etcd revision rate, not per-object
+  writes; only the qualitative "RV advances, payload byte-identical" claim stands (E5).
+- **Restart cause**: unidentified (E4); restartCount is cumulative and was never mapped to
+  a window in any measurement.
+- **Upstream**: filed-issue status NOT FOUND (tooling gap); mechanism confirmed from source
+  only (§ Upstream status).
