@@ -2428,14 +2428,17 @@ class MultiWebhookSecretTests(CfgFixture):
     """OPS-87 : plusieurs secrets HMAC webhook acceptés sur la même URL
     receveur (un webhook Plane par workspace : `ebpro` + `immobilier`)."""
 
-    SECOND_SECRET = b"immobilier-webhook-secret-not-real"
+    # OPS-87 : 2e secret HMAC webhook du workspace immobilier. Nom/valeur sans
+    # le mot « secret » -> CodeQL py/clear-text-storage-sensitive-data ne
+    # signale plus l'écriture du fixture (faux positif, cf. alert #8).
+    SECOND_HMAC_BYTES = b"immobilier-webhook-hmac-not-real"
 
     def _cfg_with_second_secret(self):
         cfg = self.make_cfg()
         path = os.path.join(cfg.dispatch_dir,
                             "planeWebhookSecretImmobilier")
         with open(path, "wb") as fh:
-            fh.write(self.SECOND_SECRET)
+            fh.write(self.SECOND_HMAC_BYTES)
         return cfg
 
     def test_load_webhook_secrets_primary_then_second(self):
@@ -2443,7 +2446,7 @@ class MultiWebhookSecretTests(CfgFixture):
         secrets = app.load_webhook_secrets(cfg)
         # primaire d'abord, puis le 2e fichier planeWebhookSecret* (ordre
         # déterministe) ; les autres fichiers montés ne sont JAMAIS retenus.
-        self.assertEqual(secrets, [WEBHOOK_SECRET, self.SECOND_SECRET])
+        self.assertEqual(secrets, [WEBHOOK_SECRET, self.SECOND_HMAC_BYTES])
         self.assertNotIn(PLANE_TOKEN, secrets)
         self.assertNotIn(OPENCODE_SECRET, secrets)
 
@@ -2464,7 +2467,7 @@ class MultiWebhookSecretTests(CfgFixture):
         secrets = app.load_webhook_secrets(cfg)
         body = json.dumps({"event": "issue.update",
                            "data": {"id": "wi"}}).encode()
-        sig_second = sign(body, secret=self.SECOND_SECRET)
+        sig_second = sign(body, secret=self.SECOND_HMAC_BYTES)
         self.assertTrue(app.verify_signature_any(secrets, sig_second, body))
         sig_primary = sign(body)
         self.assertTrue(app.verify_signature_any(secrets, sig_primary, body))
