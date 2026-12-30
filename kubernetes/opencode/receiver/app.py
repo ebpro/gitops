@@ -1171,6 +1171,41 @@ class PlaneClient:
             return str(val) if val not in (None, "") else None
         return None
 
+    def get_workitem_gate_fields(self, project_uuid, wi_uuid):
+        """OPS-76 : (label_names, body_text) d'un work-item, en UN appel GET
+        /work-items/{id}/?expand=labels — la réponse porte les labels
+        complètes {id, name, ...} + description_html (mesuré sur l'API
+        Plane v1.5.1). Contrat défensif (même que les autres lectures
+        PlaneClient) : tout échec (exception, statut != 200, corps non dict,
+        clé `labels` ABSENTE, labels non-liste) -> None = état INCONNU ;
+        l'appelant ne dispatche JAMAIS dans ce cas (fail-closed : la
+        prohibition OPS-76 est stricte). `labels` présent mais vide -> ([], body)."""
+        url = self.base(project_uuid, wi_uuid) + "/?expand=labels"
+        try:
+            status, body = self.t(
+                url, "GET", self._hdr(), None, self.cfg.http_timeout
+            )
+        except Exception:
+            return None
+        parsed = _safe_json(body)
+        if status != 200 or not isinstance(parsed, dict):
+            return None
+        if "labels" not in parsed:
+            return None
+        raw_labels = parsed.get("labels") or []
+        if not isinstance(raw_labels, list):
+            return None
+        names = [
+            str(lab.get("name")) for lab in raw_labels
+            if isinstance(lab, dict) and lab.get("name") not in (None, "")
+        ]
+        text = parsed.get("description_html")
+        if text in (None, ""):
+            text = parsed.get("description")
+        if not isinstance(text, str):
+            text = ""
+        return names, text
+
     def resolve_workitem_uuid(self, project_uuid, sequence_id):
         """Fallback quand `data.id` n'est pas un uuid : lookup par sequence_id
         (accepté « une lookup par event » par le contrat, section C)."""
@@ -1841,6 +1876,59 @@ def _ack_unknown(cfg, session_id, meta, now, reason) -> Result:
     return Result(202, "session-state-unknown")
 
 
+# --------------------------------------------------------------------------- #
+# OPS-76 : filtre de dispatch — labels interdits + contrat canonique 5 champs  #
+# --------------------------------------------------------------------------- #
+# OPS-76 : labels qui interdisent le dispatch (jamais de session, jamais de
+# carte). Le ticket exige « never dispatch » — la liste est une allowlist-
+# inverse figée, pas un réglage. Match EXACT (la casse compte : un
+# « Kind:Knowledge » n'est pas le label appliqué par la flotte).
+SKIP_LABELS = ("kind:knowledge", "blocked:human-decision")
+
+# OPS-76 : contrat canonique d'un ticket dispatchable (docs/plane-methodology.md
+# §2) — les 5 champs sont OBLIGATOIRES. Détection permissive sur la FORME
+# (<strong>Objective:</strong>, « **Objective:** », « ## Objective », titre
+# HTML <h2>Objective</h2>, « Objective: »), stricte sur la PRÉSENCE : un champ
+# absent -> skip + log.
+CONTRACT_FIELDS = ("Objective", "Strict Scope", "Anti-goals", "DoD", "Validation")
+
+
+def _strip_html(text) -> str:
+    """OPS-76 : texte nu depuis un corps HTML (description_html) — chaque tag
+    est remplacé par une ESPACE (deux mots collés ne se soudent jamais),
+    entités dé-échappées (`&nbsp;` -> espace), espaces normalisés. Non-str ou
+    None -> "" (jamais lever)."""
+    if not isinstance(text, str):
+        return ""
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def find_missing_contract_fields(text) -> tuple:
+    """OPS-76 : les champs du contrat canonique ABSENTS du body, dans l'ordre
+    de CONTRACT_FIELDS (tuple ; () = contrat complet). Détection permissive
+    sur la FORME, stricte sur la PRÉSENCE : un champ vaut présence par
+    `Nom:` (colonne, après strip HTML — couvre <strong>Objective:</strong> et
+    `**Objective:**`) OU par titre (markdown `## Nom` ou HTML `<h2>Nom</h2>`
+    — la réponse réelle `description_html` de Plane rend les titres markdown
+    en tags). Une mention en prose sans colon ni titre (« the objective is »)
+    n'est PAS un champ. Ne lève jamais."""
+    raw = text if isinstance(text, str) else ""
+    stripped = _strip_html(raw)
+    missing = []
+    for field in CONTRACT_FIELDS:
+        esc = re.escape(field)
+        colon = r"(?<![\w-])" + esc + r"\s*:"
+        md_heading = r"#{1,6}\s*" + esc + r"(?![\w-])"
+        html_heading = r"<h[1-6][^>]*>\s*" + esc + r"\s*</h[1-6]\s*>"
+        inline_pat = "|".join((colon, md_heading))
+        if not re.search(inline_pat, stripped, re.IGNORECASE) and not \
+                re.search(html_heading, raw, re.IGNORECASE):
+            missing.append(field)
+    return tuple(missing)
+
+
 def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result:
     """Chemin complet. `transport` injectable. Ne lève jamais vers le handler :
     toute anomalie devient un Result + log sans secret.
@@ -1901,6 +1989,31 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
     if not (project_uuid and wi_uuid):
         LOG.info("no-op : uuid projet/work-item indisponible (ticket %s)", ticket_key)
         return Result(202, "no-uuid")
+
+    # OPS-76 : FILTRE DE DISPATCH — deux interdictions strictes AVANT tout
+    # travail de dispatch (machine, secret, worktree, session, carte) :
+    #   (a) label kind:knowledge / blocked:human-decision -> jamais dispatché ;
+    #   (b) contrat canonique 5 champs introuvable dans le body -> jamais dispatché.
+    # Lecture des labels + body en UN appel ?expand=labels. Échec de lecture ->
+    # état INCONNU -> 202 (retry au prochain event), JAMAIS un dispatch : la
+    # prohibition du ticket est stricte (« never dispatch »).
+    gate = plane.get_workitem_gate_fields(project_uuid, wi_uuid)
+    if gate is None:
+        LOG.warning("no-op : filtre OPS-76 illisible (ticket %s) -> ack 202",
+                    ticket_key)
+        return Result(202, "gate-filter-unknown")
+    label_names, body = gate
+    skip_labels = [n for n in label_names if n in SKIP_LABELS]
+    if skip_labels:
+        LOG.warning("skip OPS-76 : label interdit %s (ticket %s) -> pas de dispatch",
+                    ",".join(skip_labels), ticket_key)
+        return Result(204, "skip-label")
+    missing = find_missing_contract_fields(body)
+    if missing:
+        LOG.warning("skip OPS-76 : contrat 5 champs incomplet (ticket %s, "
+                    "manquants: %s) -> pas de dispatch",
+                    ticket_key, ", ".join(missing))
+        return Result(204, "skip-contract")
 
     base = resolve_machine_base(machine, routes)
     if not base:

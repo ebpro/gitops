@@ -50,6 +50,19 @@ def sign(body: bytes, secret: bytes = WEBHOOK_SECRET) -> str:
     return hmac.new(secret, body, hashlib.sha256).hexdigest()
 
 
+# OPS-76 : corps décrivant les 5 champs du contrat canonique (forme <strong>)
+# que FakeTransport renvoie par DÉFAUT quand aucun hook `workitem_gate` n'est
+# posé — les tests de dispatch existants traversent donc le filtre sans
+# changement de comportement.
+DEFAULT_CONTRACT_BODY = (
+    "<p><strong>Objective:</strong> livrer le ticket</p>"
+    "<p><strong>Strict Scope:</strong> kubernetes/opencode/</p>"
+    "<p><strong>Anti-goals:</strong> aucun</p>"
+    "<p><strong>DoD:</strong> tests verts</p>"
+    "<p><strong>Validation:</strong> unittest</p>"
+)
+
+
 class FakeTransport:
     """Répond aux URLs opencode + Plane sans réseau. Enregistre chaque appel."""
 
@@ -77,6 +90,14 @@ class FakeTransport:
         # = le receiver doit CONSERVER le worktree.
         self.workitem_states = {}
         self.workitem_state_status = 200  # override statut (simulation panne)
+        # OPS-76 : filtre de dispatch — wi_uuid -> (labels: list[str], body: str).
+        # ABSENT -> réponse SAINE par défaut (labels vides + les 5 champs du
+        # contrat) : aucun test de dispatch existant ne change de trajectoire.
+        # `gate_meta_down` simule une lecture ILLISIBLE (500) -> 202
+        # gate-filter-unknown (distinct de plane_meta_down, qui ne vise que
+        # les lookups métadonnées titre/état).
+        self.workitem_gate = {}
+        self.gate_meta_down = False
         # OPS-26 : /api/project + /api/worktree (formes mesurées v2.5.1)
         self.projects = [{"id": "pid-ops-1",
                           "canonical": "/mnt/hdd/home/bruno/gitops"}]
@@ -219,11 +240,25 @@ class FakeTransport:
             return 200, json.dumps({"identifier": "OPS", "name": "Operations"}).encode()
 
         if method == "GET" and re.search(r"/work-items/[^/]+/$", path):
+            wi_uuid = path.rstrip("/").split("/work-items/")[-1]
+            if "expand=labels" in url:
+                # OPS-76 : filtre de dispatch — branche DISTINCTE (les lookups
+                # métadonnées titre/état, `?expand=state` et sans query,
+                # gardent leur comportement inchangé).
+                if self.gate_meta_down:
+                    return 500, b""
+                labels, gate_body = self.workitem_gate.get(
+                    wi_uuid, ([], DEFAULT_CONTRACT_BODY))
+                return 200, json.dumps({
+                    "id": wi_uuid,
+                    "description_html": gate_body,
+                    "labels": [{"id": f"lb{i}", "name": name}
+                               for i, name in enumerate(labels)],
+                }).encode()
             if self.plane_meta_down:
                 return 500, b""
             if self.workitem_state_status != 200:
                 return self.workitem_state_status, b""
-            wi_uuid = path.rstrip("/").split("/work-items/")[-1]
             if wi_uuid in self.workitem_states:
                 # OPS-70 : ?expand=state embarque l'objet état complet.
                 return 200, json.dumps({
@@ -1731,6 +1766,221 @@ class StateGateTests(CfgFixture):
                                                         "name": "Ready"}}},
                                transport=ft, now=1_000_000)
         self._assert_noop(ft, res, "unrouted")
+
+
+# --------------------------------------------------------------------------- #
+# OPS-76 — filtre de dispatch : labels interdits + contrat canonique 5 champs  #
+# --------------------------------------------------------------------------- #
+class FilterGateTests(CfgFixture):
+    """OPS-76 : un work item étiqueté `kind:knowledge` ou
+    `blocked:human-decision`, ou dont le body ne porte pas les 5 champs du
+    contrat canonique, n'est JAMAIS dispatché (aucune session, aucun worktree,
+    aucune carte, aucun claim) — 204 + log. Lecture labels+body en UN appel
+    `?expand=labels` ; réponse illisible -> 202 gate-filter-unknown (jamais de
+    fail-open). Le filtre court APRÈS la gate d'état (OPS-39) et la résolution
+    uuid, AVANT tout travail machine/secret/carte."""
+
+    def _payload(self, over=None):
+        data = {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                "project_identifier": "OPS", "sequence_id": 12,
+                "state": {"group": "unstarted", "name": "Ready"}}
+        for key, val in (over or {}).items():
+            if val == "__drop__":
+                data.pop(key, None)
+            else:
+                data[key] = val
+        return {"event": "issue.update", "data": data}
+
+    def _run(self, labels=(), body=None, **cfg_kw):
+        cfg = self.make_cfg(**cfg_kw)
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = (
+            list(labels),
+            DEFAULT_CONTRACT_BODY if body is None else body,
+        )
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        return ft, res
+
+    @staticmethod
+    def _gate_urls(ft):
+        return [u for (_m, u, _h, _d) in ft.calls if "expand=labels" in u]
+
+    def _assert_skipped(self, ft, res, note):
+        self.assertEqual((res.status, res.note), (204, note))
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.plane_comment_bodies(), [])
+        self.assertEqual(ft.prompt_payloads(), [])
+        self.assertFalse(ft.opencode_called())
+        # le filtre a LU (un appel ?expand=labels) puis s'est arrêté là :
+        # aucun POST/PATCH (ni claim, ni carte, ni session).
+        self.assertEqual(len(self._gate_urls(ft)), 1)
+        writers = [(m, u) for (m, u, _h, _d) in ft.calls
+                   if m in ("POST", "PATCH")]
+        self.assertEqual(writers, [])
+
+    def test_skip_label_kind_knowledge(self):
+        ft, res = self._run(labels=["kind:knowledge"])
+        self._assert_skipped(ft, res, "skip-label")
+
+    def test_skip_label_blocked_human_decision(self):
+        ft, res = self._run(labels=["blocked:human-decision"])
+        self._assert_skipped(ft, res, "skip-label")
+
+    def test_label_case_exact(self):
+        # La casse compte : « Kind:Knowledge » n'est PAS le label appliqué par
+        # la flotte -> pas de skip (dispatch normal).
+        ft, res = self._run(labels=["Kind:Knowledge"])
+        self.assertIn(res.note, ("ok", "updated"))
+        self.assertTrue(ft.opencode_called())
+
+    def test_skip_contract_missing_fields(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = (
+            [],
+            "<p><strong>Objective:</strong> x</p>"
+            "<p><strong>Strict Scope:</strong> y</p>",
+        )
+        with self.assertLogs(app.LOG, level="WARNING") as captured:
+            res = app.handle_event(cfg, self._payload(), transport=ft,
+                                   now=1_000_000)
+        self._assert_skipped(ft, res, "skip-contract")
+        logged = "\n".join(captured.output)
+        for field in ("Anti-goals", "DoD", "Validation"):
+            self.assertIn(field, logged)
+
+    def test_contract_accepts_html_strong_form(self):
+        body = ("<p><strong>Objective:</strong> x</p>"
+                "<p><strong>Strict Scope:</strong> y</p>"
+                "<p><strong>Anti-goals:</strong> z</p>"
+                "<p><strong>DoD:</strong> w</p>"
+                "<p><strong>Validation:</strong> v</p>")
+        ft, res = self._run(body=body)
+        self.assertIn(res.note, ("ok", "updated"))
+        self.assertTrue(ft.opencode_called())
+
+    def test_contract_accepts_heading_form(self):
+        body = ("## Objective\nx\n## Strict Scope\ny\n## Anti-goals\nz\n"
+                "## DoD\nw\n## Validation\nv\n")
+        ft, res = self._run(body=body)
+        self.assertIn(res.note, ("ok", "updated"))
+        self.assertTrue(ft.opencode_called())
+
+    def test_contract_accepts_html_heading_form(self):
+        # La réponse réelle `description_html` de Plane rend les titres
+        # markdown en <h2>…</h2> : permissif sur la forme (même intention
+        # que la forme « ## »).
+        body = ("<h2>Objective</h2><p>x</p><h2>Strict Scope</h2><p>y</p>"
+                "<h2>Anti-goals</h2><p>z</p><h2>DoD</h2><p>w</p>"
+                "<h2>Validation</h2><p>v</p>")
+        ft, res = self._run(body=body)
+        self.assertIn(res.note, ("ok", "updated"))
+        self.assertTrue(ft.opencode_called())
+
+    def test_contract_rejects_prose_mention(self):
+        body = ("<p>the objective is to ship the strict scope is the repo "
+                "anti-goals are none DoD is green validation is unittest</p>")
+        ft, res = self._run(body=body)
+        self._assert_skipped(ft, res, "skip-contract")
+
+    def test_contract_empty_body_is_skipped(self):
+        ft, res = self._run(body="")
+        self._assert_skipped(ft, res, "skip-contract")
+
+    def test_gate_unreadable_ack_202(self):
+        # Lecture du filtre impossible (Plane 500) -> état INCONNU -> 202
+        # (retry au prochain event), JAMAIS un dispatch (fail-closed).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.gate_meta_down = True
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (202, "gate-filter-unknown"))
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.plane_comment_bodies(), [])
+        self.assertFalse(ft.opencode_called())
+
+    # -- contrat défensif unitaire de get_workitem_gate_fields -------------- #
+    def test_gate_fields_none_when_labels_key_absent(self):
+        # Une réponse SANS clé `labels` est ILLISIBLE (jamais « labels
+        # vides ») : None -> 202, aucun dispatch.
+        cfg = self.make_cfg()
+
+        def transport(url, method, headers, data, timeout):
+            return 200, json.dumps({
+                "id": "wi-x", "description_html": DEFAULT_CONTRACT_BODY,
+            }).encode()
+
+        plane = app.PlaneClient(cfg, transport, "plane-test-token-not-real")
+        self.assertIsNone(
+            plane.get_workitem_gate_fields(LIVE_PROJECT_UUID, "wi-x"))
+
+    def test_gate_fields_unit_contract(self):
+        cfg = self.make_cfg()
+
+        def ok_transport(url, method, headers, data, timeout):
+            return 200, json.dumps({
+                "id": "wi-x",
+                "description_html": "<p><b>Objective:</b> x</p>",
+                "labels": [{"id": "l1", "name": "kind:knowledge"}],
+            }).encode()
+
+        plane = app.PlaneClient(cfg, ok_transport,
+                                "plane-test-token-not-real")
+        names, body = plane.get_workitem_gate_fields(
+            LIVE_PROJECT_UUID, "wi-x")
+        self.assertEqual(names, ["kind:knowledge"])
+        self.assertIn("Objective", body)
+
+        def boom(url, method, headers, data, timeout):
+            raise OSError("connection refused")
+
+        plane_down = app.PlaneClient(cfg, boom, "plane-test-token-not-real")
+        self.assertIsNone(plane_down.get_workitem_gate_fields(
+            LIVE_PROJECT_UUID, "wi-x"))
+
+    # -- placement : APRÈS la gate d'état + no-uuid, AVANT machine/carte ----- #
+    def test_gate_runs_before_machine_secret(self):
+        # route vers une machine NON configurée (placeholder) + label interdit
+        # -> skip-label, PAS machine-not-configured (aucune carte postée).
+        ft, res = self._run(labels=["kind:knowledge"], placeholder="lsis-2")
+        self._assert_skipped(ft, res, "skip-label")
+
+    def test_gate_no_card_on_skip(self):
+        ft, res = self._run(labels=["blocked:human-decision"])
+        self._assert_skipped(ft, res, "skip-label")
+        self.assertEqual(ft.comment_patch_targets(), [])
+
+    def test_gate_after_state_gate(self):
+        # gate d'état (OPS-39) d'abord : state=backlog + label interdit ->
+        # gate-not-ready, et AUCUNE lecture du filtre (0 appel réseau).
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = (["kind:knowledge"],
+                                         DEFAULT_CONTRACT_BODY)
+        res = app.handle_event(
+            cfg,
+            self._payload({"state": {"group": "backlog",
+                                     "name": "Backlog"}}),
+            transport=ft, now=1_000_000)
+        self.assertEqual((res.status, res.note), (204, "gate-not-ready"))
+        self.assertEqual(self._gate_urls(ft), [])
+        self.assertEqual(ft.calls, [])
+
+    def test_gate_after_no_uuid(self):
+        # uuid work-item introuvable -> no-uuid AVANT toute lecture du filtre.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload({"id": "__drop__"}),
+                               transport=ft, now=1_000_000)
+        self.assertEqual((res.status, res.note), (202, "no-uuid"))
+        self.assertEqual(self._gate_urls(ft), [])
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.plane_comment_bodies(), [])
 
 
 class ClaimLeaseTests(CfgFixture):
