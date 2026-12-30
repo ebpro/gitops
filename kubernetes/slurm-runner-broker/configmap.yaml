@@ -37,7 +37,13 @@ data:
   # Ephemeral-runner image imported by enroot on the compute nodes. MUST stay
   # digest-pinned: broker.py refuses to start on a tag (job-template.sh keys the
   # image cache by digest, never by tag).
-  RUNNER_IMAGE: "harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:9873f7da19a649c2b2e6eb1395a97174e01d27449ea307a44427a7de26a0e766"
+  # 2026-12-30 (OPS-74): 9873f7da -> c535a22d. 9873f7da (2026-10-20 build)
+  # bundles runner 2.337.0 — same GitHub-deprecated generation as the ARC
+  # tier's former 72ac7d9f (OPS-1 incident: runner exit 7, CI freeze).
+  # c535a22d = runner 2.339.0, same /home/runner contract, multi-arch,
+  # signed with the legacy .sig. Pre-warm the enroot .sqsh for the new
+  # digest on the SMS gateway before the first job (see README §pre-warm).
+  RUNNER_IMAGE: "harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:c535a22d855a764780b815e02f849c8d635ceda82d155af935ed993b6cdbde42"
   # Path where the job template is mounted in the broker pod (separate
   # broker-job-template ConfigMap, see job-template-configmap.yaml).
   JOB_TEMPLATE: "/etc/slurm-broker/job-template.sh"
