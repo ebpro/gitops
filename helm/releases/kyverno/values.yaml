@@ -37,3 +37,15 @@ config:
 # the CM on prune — it does NOT stop ArgoCD from UPDATING its data. So once the
 # `kyverno` app syncs, the live `resourceFilters` is already correct (no
 # `[Node,*,*]`). No manual one-off `kubectl patch configmap kyverno` is needed.
+
+# The kyverno-api subchart renders its CRDs' labels from .Values.labels
+# (subchart default: {} → renders `labels: {}`); the API server strips empty
+# label maps, so live CRDs never carry them → permanent OutOfSync diff on all
+# 11 policies.kyverno.io CRDs (measured 2026-12-29 post-#95, chart 3.8.2).
+# Explicit labels make rendered == live. Blast radius: zero workloads — the
+# subchart contains CRD templates only (templates/crds/* + _helpers.tpl).
+kyverno-api:
+  labels:
+    app.kubernetes.io/instance: kyverno
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: kyverno
