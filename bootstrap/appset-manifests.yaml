@@ -32,6 +32,7 @@ spec:
           - path: kubernetes/argocd-image-updater
           - path: kubernetes/dashboards
           - path: kubernetes/reposilite-secrets
+          - path: kubernetes/kyverno-policies
           - path: bootstrap/keycloak-reconciler
   template:
     metadata:

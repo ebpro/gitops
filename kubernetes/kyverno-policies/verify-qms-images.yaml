@@ -1,0 +1,166 @@
+# =============================================================================
+# qms tenant image signature verification — ImageValidatingPolicy (ivpol)
+# =============================================================================
+# OPS-68 (ADR-024 D7, platform tier): Audit that every quarkus-microservices
+# tenant (ms-*) image referenced by any Pod carries a cosign keyless
+# signature produced by the ebpro/ci-actions reusable workflow, timestamped
+# on public-good Rekor, with the signature stored in the SEPARATE
+# quarkus-microservices/signatures repository (referrer-style, untagged,
+# subject = signed image digest).
+#
+# Engine choice — ImageValidatingPolicy, NOT the classic ClusterPolicy:
+#   OPS-1 (2026-12-29, PR #94) proved the classic cpol cosign verifier sets
+#   ONLY Fulcio ROOTS (pkg/cosign/cosign.go) in Kyverno 1.15 AND 1.18, so it
+#   cannot build the chain of a keyless GitHub-Actions certificate chained
+#   through an intermediate CA (`x509: certificate signed by unknown
+#   authority`). The qms images are signed keyless by the SAME GitHub
+#   Actions OIDC infrastructure (ebpro/ci-actions workflow), so the same
+#   limitation applies; the ivpol cosign verifier sets BOTH roots and
+#   intermediates (pkg/image/verifiers/ivpol/cosign/opts.go) and is the only
+#   engine path that can verify these signatures.
+#
+# ENGINE PREREQUISITE — Kyverno >= 1.19 (chart 3.9.2), bumped IN THIS PR:
+#   Kyverno 1.18.2 (chart 3.8.2, OPS-1) bundles cosign v3.0.6, whose
+#   referrers.go IGNORES TargetRepository — signature discovery in a
+#   separate repository fails with "no signatures found" even for signed
+#   images. Measured live 2026-12-30 on 1.18.2 (both test pods flagged).
+#   Fixed upstream by cosign#4836 (v3.1.1, citing kyverno#15950 — this exact
+#   scenario); Kyverno 1.19.0+ bundles cosign v3.1.2 (fixed). This policy is
+#   inert-by-design until the engine bump lands: on 1.18.2 it would produce
+#   permanent false-positive flags on signed images.
+#
+# Signature discovery — source.repository:
+#   The qms signatures live in harbor.ebruno.fr/quarkus-microservices/
+#   signatures (separate OCI repository, referrer artifacts with
+#   artifactType application/vnd.dev.sigstore.bundle.v0.3+json and
+#   manifest `subject` = the signed image digest; NO tag-based .sig
+#   artifacts). Default cosign discovery (same repository as the image)
+#   finds nothing — measured with cosign v2.4.1 AND v3.1.3 (OPS-68 O5).
+#   `attestors[].cosign.source.repository` maps to
+#   ociremote.WithTargetRepository (ivpol cosign opts.go), which is the
+#   policy equivalent of the COSIGN_REPOSITORY override proven to work
+#   locally (cosign v3.1.3 control test, 2026-12-30: discovery OK).
+#
+# Identity pin (O5 measurement 2026-12-26 + correction 2026-12-30):
+#   issuer : https://token.actions.githubusercontent.com
+#   subjects (exact, no wildcard — cosign identities are OR-ed):
+#     image-publish-and-gate.yml@32c163b7d3619dee35ddce905ca750dd5b2fa4e7
+#     image-rebuild.yml@32c163b7d3619dee35ddce905ca750dd5b2fa4e7
+#   CORRECTION: the original O5 pin listed only image-publish-and-gate.yml;
+#   the ms-order-saga-service signature's actual SAN is
+#   image-rebuild.yml@32c163b7... ci-actions signs from MULTIPLE workflows
+#   (measured 2026-12-30: image-publish-and-gate.yml + image-rebuild.yml are
+#   the only cosign signers among the 4 ci-actions workflows) => one exact
+#   identity entry per signing workflow, both at the same ci-actions SHA.
+#   The subject is the ci-actions COMMIT-SHA form — this OVERTURNS the
+#   ADR-024 D7 assumption (`@refs/heads/main` / `@refs/tags/vX.Y.Z`):
+#   GitHub Actions OIDC tokens for reusable-workflow calls carry the
+#   calling workflow's commit SHA, not a ref. The pin is the ci-actions
+#   version the starter currently references (v0.2.0 = SHA 32c163b7...).
+#   COORDINATION: any ci-actions SHA bump in ebpro/quarkus-microservices-
+#   starter changes the signing identity => the new exact subject MUST be
+#   added to this policy (or the policy switched to subjectRegExp on the
+#   SHA segment) BEFORE the next signed build, or every admission will
+#   flag. Track ci-actions releases in the flip-criteria review below.
+#
+# Scope: NO namespaceSelector — platform tier means every namespace is
+# protected; the ms-* image glob is the only discriminator (pods without
+# matching images pass vacuously). Registry auth: harbor-kyverno-pull
+# (ESO, Vault-backed, kyverno namespace — live since 2026-10-17) — for
+# IVPOL, spec.credentials.secrets is the only registry-auth mechanism (no
+# automatic pod imagePullSecrets, no cross-namespace lookup — chart "Known
+# limitations"); the robot has pull on the whole quarkus-microservices
+# project, covering both the image repository and the signatures
+# repository.
+#
+# STATE: Audit (failurePolicy: Ignore, webhookConfiguration.timeoutSeconds:
+# 30). Cross-ref OPS-79 (docs/ivpol-event-storm-20261230.md): the 1.18.2
+# status-conflict retry class (kyverno#15754) is fixed in 1.19.0+ — the
+# chart bump in this PR closes that class for this policy too.
+#
+# KNOWN GAP (documented, accepted for Audit): Kyverno 1.19.2 bundles cosign
+#   v3.1.2, which does NOT include the GHSA-fx35-mq7g-6g98 fix (verification
+#   bypass via unexpected public key in a LEGACY bundle, fixed in cosign
+#   v3.1.3 = Kyverno 1.20.0). Exposure is bounded: our flow is keyless OCI
+#   referrers (no legacy-bundle input path) and the policy is Audit-only.
+#   Kyverno 1.20.0 (chart 3.10.0) is DEFERRED: as of 1.20 Kyverno no longer
+#   ENFORCES legacy ClusterPolicy/Policy/CleanupPolicy types, and 5 legacy
+#   policies are live on this cluster (node taints, arc toleration, plane
+#   patches) — they must be migrated to policies.kyverno.io first (separate
+#   effort/ticket).
+#
+# FLIP TO ENFORCE criteria (ALL must hold, reviewed together):
+#   1. >=100 admissions evaluated across >=2 consecutive calendar weeks
+#      with ZERO policy violations and zero webhook errors (admission
+#      controller logs / PolicyReports);
+#   2. at least one SIGNED image verified passing (positive control) —
+#      note the signing pipeline has been intermittent since 2026-12-27
+#      (images pushed 12-29/12-30 carry no signature); a run of unsigned
+#      images produces vacuous passes that do NOT count toward criterion 1;
+#   3. ci-actions SHA pin still current (see COORDINATION above);
+#   4. then flip validationActions to [Enforce] + failurePolicy: Fail in
+#      a separate PR.
+# Post-merge verification pairs (measured alive 2026-12-30, Harbor DB):
+#   signed:   ms-order-saga-service@sha256:e0a023c4...de55b1
+#             (signatures 4177aedd.../683f8124..., subject = that digest)
+#             ms-catalog-service@sha256:f9ae3eac...2e6d2
+#             (signatures 333adedf.../8d3f47d9...)
+#   unsigned: ms-inventory-service@sha256:07c2b426... (pushed 12-30, no
+#             signature artifact) — must be FLAGGED in Audit.
+# =============================================================================
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: verify-qms-images
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/description: >-
+      Audit that every harbor.ebruno.fr/quarkus-microservices/ms-* image
+      referenced by a Pod carries a cosign keyless signature from the
+      ebpro/ci-actions signing workflows (image-publish-and-gate.yml or
+      image-rebuild.yml, exact commit-SHA subject pins), stored in the
+      separate quarkus-microservices/signatures repository, timestamped
+      on public-good Rekor.
+spec:
+  failurePolicy: Ignore
+  validationActions:
+    - Audit
+  webhookConfiguration:
+    timeoutSeconds: 30
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchImageReferences:
+    - glob: 'harbor.ebruno.fr/quarkus-microservices/ms-*'
+  credentials:
+    secrets:
+      - harbor-kyverno-pull
+  validationConfigurations:
+    required: true
+    verifyDigest: true
+    mutateDigest: false
+  attestors:
+    - name: cosign
+      cosign:
+        keyless:
+          identities:
+            - issuer: 'https://token.actions.githubusercontent.com'
+              subject: 'https://github.com/ebpro/ci-actions/.github/workflows/image-publish-and-gate.yml@32c163b7d3619dee35ddce905ca750dd5b2fa4e7'
+            - issuer: 'https://token.actions.githubusercontent.com'
+              subject: 'https://github.com/ebpro/ci-actions/.github/workflows/image-rebuild.yml@32c163b7d3619dee35ddce905ca750dd5b2fa4e7'
+        ctlog:
+          url: 'https://rekor.sigstore.dev'
+        source:
+          repository: 'harbor.ebruno.fr/quarkus-microservices/signatures'
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)
+      message: >-
+        qms tenant image must carry a valid cosign keyless signature from
+        ebpro/ci-actions (image-publish-and-gate.yml or image-rebuild.yml
+        @32c163b7, issuer token.actions.githubusercontent.com), stored in
+        quarkus-microservices/signatures, timestamped on Rekor.

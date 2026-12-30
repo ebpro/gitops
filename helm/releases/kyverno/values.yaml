@@ -1,18 +1,41 @@
-# --- Kyverno chart values (chart 3.8.2 = Kyverno v1.18.2) ----------------------
-# OPS-1 (2026-12-29): chart bumped 3.5.0 -> 3.8.2 to get the ImageValidatingPolicy
-# (ivpol) engine. WHY: the classic ClusterPolicy cosign path sets only Fulcio
-# ROOTS in 1.15 AND 1.18, so it cannot verify the re-signed keyless runner
-# digest (x509: certificate signed by unknown authority — chain through an
-# intermediate); the ivpol cosign verifier sets roots AND intermediates.
+# --- Kyverno chart values (chart 3.9.2 = Kyverno v1.19.2) ---------------------
+# OPS-68 (2026-12-30): chart bumped 3.8.2 -> 3.9.2. WHY: 1.18.2 bundles cosign
+# v3.0.6, whose referrers.go IGNORES TargetRepository — keyless signature
+# discovery in a SEPARATE repository (quarkus-microservices/signatures) fails
+# with "no signatures found" even for signed images (measured live 2026-12-30,
+# both OPS-68 test pods). Fixed upstream by cosign#4836 (v3.1.1, citing
+# kyverno#15950 — this exact scenario); Kyverno 1.19.x bundles cosign v3.1.2
+# (fixed). Also brings the kyverno#15754 status-conflict fix (milestone
+# 1.19.0) — the OPS-79 event-storm class (docs/ivpol-event-storm-20261230.md).
+#
+# NOT 1.20.0 (chart 3.10.0): as of 1.20 Kyverno no longer ENFORCES legacy
+# ClusterPolicy/Policy/CleanupPolicy types (chart values comment, measured),
+# and 5 legacy policies are live on this cluster (node-arm64-arch-taint,
+# node-workload-runner-taint, arc-runner-toleration, plane-admin-custom-nginx,
+# plane-sso-env-patch) — the chart blocks the upgrade by default via a
+# pre-upgrade hook; migrating them to policies.kyverno.io is a prerequisite
+# (separate effort). Known gap accepted on 1.19.2: cosign v3.1.2 lacks the
+# GHSA-fx35-mq7g-6g98 fix (verification bypass via legacy bundle, fixed in
+# cosign v3.1.3 = Kyverno 1.20.0); bounded exposure (keyless OCI referrer
+# flow, no legacy-bundle input path, policy Audit-only).
+#
+# OPS-1 (2026-12-29): chart bumped 3.5.0 -> 3.8.2 to get the
+# ImageValidatingPolicy (ivpol) engine. WHY: the classic ClusterPolicy cosign
+# path sets only Fulcio ROOTS in 1.15 AND 1.18, so it cannot verify the
+# re-signed keyless runner digest (x509: certificate signed by unknown
+# authority — chain through an intermediate); the ivpol cosign verifier sets
+# roots AND intermediates.
 # See kubernetes/arc/kyverno-runner-image-verify.yaml header for the full story.
 #
-# Removed on the bump — all four were DEAD KEYS (verified: zero occurrences in
-# chart 3.5.0 values AND templates, i.e. silently ignored by Helm even before
-# the bump; AGENTS.md law "key present in values != key rendered by chart"):
+# Removed on the OPS-1 bump — all four were DEAD KEYS (verified: zero
+# occurrences in chart 3.5.0 values AND templates, i.e. silently ignored by
+# Helm even before the bump; AGENTS.md law "key present in values != key
+# rendered by chart"):
 #   cleanUp.enabled, crds.cleanup, metricsPrometheusWidget.enabled,
 #   reports.enableBroadcast
-# Kept: config.resourceFiltersExclude — a REAL chart hook in both versions
-# (templates/config/_helpers.tpl: `without $resourceFilters <entry>`).
+# Kept: config.resourceFiltersExclude — a REAL chart hook in 3.5.0, 3.8.2 AND
+# 3.9.2 (templates/config/_helpers.tpl: `without $resourceFilters <entry>`;
+# re-verified on the 3.9.2 render: [Node,*,*] absent from the rendered CM).
 
 # --- Kyverno engine config (resourceFilters) ----------------------------------
 # The node-arm64-arch-taint ClusterPolicy (kubernetes/arc/) needs the Kyverno
