@@ -52,6 +52,19 @@
 # the OPS-75 anti-goals; tightening it to Fail is a separate, human-decided
 # change. Re-pin rule unchanged: never flip enforcement on the same change
 # that upgrades Kyverno or re-signs — the signature must be proven green first.
+#
+# REVERT (OPS-78, 2026-12-30): validationActions back to [Audit] — Deny
+# removed. Reason: fleet CI freeze — image signature verification never
+# completes and never emits a terminal error; the engine synthesizes a
+# failing "policy not evaluated" rule, blocking under Deny since 12:02:49Z.
+# Both environmental hypotheses are REFUTED by probes (2026-12-30
+# 13:28-13:40Z, alpine pods on compute-lsis-2 == kyverno admission node):
+# rekor 200, fulcio TLS+HTTP OK, tuf-repo-cdn root/timestamp/snapshot-v166
+# all 200 (chain complete), harbor /v2/ 401 healthy — touch points are
+# network-reachable. Hang cause UNIDENTIFIED, internal to the evaluation
+# path (no deadline). 14 pre-flip audit-mode failures (11:55:38-12:02:26Z)
+# prove the condition predates the flip. Re-enabling Deny is gated on
+# root-cause fix + OPS-73 canary (human decision 2026-12-30).
 # =============================================================================
 apiVersion: policies.kyverno.io/v1
 kind: ImageValidatingPolicy
@@ -70,7 +83,6 @@ spec:
   failurePolicy: Ignore
   validationActions:
     - Audit
-    - Deny
   webhookConfiguration:
     timeoutSeconds: 30
   matchConstraints:
