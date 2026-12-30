@@ -4,10 +4,14 @@ Investigator: `orchestration/lead` (session `ses_1652d794d7e291add6936a`), read-
 lane. All commands below were run 2026-12-30 ~14:50–15:35 UTC from the admin host with
 `--request-timeout` caps. No cluster mutation was performed (golden rule respected).
 
-Revision 2 (post independent review): addresses every review finding — per-bucket namespace
-histograms, per-minute burst onset, app-sync disambiguation (`kyverno` vs `arc`), retracted
-RV-rate and restart-window overclaims, time-resolved conflict rate, mechanism-hypothesis
-downgrades, plus the upstream scout addendum (§ Upstream status).
+Revision 3 (second independent review): closes the residual findings — the Timeline restart
+row no longer asserts the retracted "~14:14" onset (measured floor is 14:51:47Z), conflict
+window B is stated as a count over the retained-log span (no per-minute denominator is
+preserved for it), and the per-minute histogram is reconciled against its own snapshot
+header: the earlier "14h–60,950" figure was WRONG and is retracted (correct ~15:13Z-snapshot
+figures: 14h–53,572, 15:00–15:13–15,583, early–670; sum = 69,825 = that snapshot's empty
+count exactly). Revision 2 had addressed all first-review findings; revision 3 changes are
+arithmetic/wording only — no verdict, classification, or substantive claim changed.
 
 ## Verdict (classification)
 
@@ -33,7 +37,8 @@ reconciler-side:
    payload stays byte-identical (sha256 stable; E5), and status-controller **workers**
    (in-process ids 0/1/2 of the single admission-controller pod, `replicas=1`) hit
    optimistic-concurrency conflicts on it — rate time-varying: ~6/min in the 15:02–15:07Z
-   window, ≤1/min in the following captured window after the 15:02Z restart round (E2).
+   window (31 conflicts / 5m08), then 4 conflicts over the entire retained-log span after
+   15:13:25Z (window B; no per-minute denominator preserved for it — E2).
    Self-conflict vs peer-conflict is not discriminated. Audit-only + failurePolicy=Ignore ⇒
    log/CPU noise, no functional blockage.
 3. **`verify-arc-runner-images` itself is clean**: live spec == git HEAD (`kubectl diff`
@@ -53,11 +58,11 @@ reconciler-side:
 | 12:37–14:53 | OPS-75/OPS-77 commit churn on `verify-arc-runner-images` (Enforce→Deny→Audit revert→re-pin `c5090d7` @13:53:08+01:00) — separate, already-closed story | E6 |
 | 12:50:55 | admission-controller pod `fdd78c489-967xg` (re)created — template-change source not identified in this investigation | E4 |
 | 13:54:49→13:54:50 | ArgoCD app `arc` (path `kubernetes/arc`) sync Succeeded, rev `3cd488c` — `argocd-controller` Apply of `verify-arc-runner-images` spec | E4/E6 |
-| 14:12 | empty-event burst onset: 1,159 events in the minute; sustained ~800–1,550/min through 15:13 | E3 |
+| 14:12 | empty-event burst onset: 1,159 events in the minute; typically ~800–1,550/min (intermittent dips to 208–767) through 15:13 | E3 |
 | 14:13:00 | first `policy not evaluated` event (65 total, all `verify-arc-runner-images` on arc-runners pods; cause open — Limitations) | E3 |
-| ~14:14→15:02:14 | repeated kyverno container restarts across all three controllers: exit 0 "Completed", ~10-min lifetimes, terminations at identical seconds; latest observed round 14:51:47→15:02:14 (cumulative counts 4/8/10) | E4 |
+| 14:51:47→15:02:14 | latest observed kyverno container-restart termination round (all three controllers, identical seconds, exit 0 "Completed"); earlier rounds have NO preserved timestamps — restartCount is cumulative (4/8/10), window start unknown | E4 |
 | 15:02:20→15:07:28 | conflict window A: 31 conflicts / 5m08 (~6/min), all `verify-qms-images` | E2 |
-| ~15:13 onward | conflict window B: 4 conflicts in the captured log (ids 0/1/2 observed once each); rate substantially lower | E2 |
+| 15:13:25Z→capture | conflict window B: 4 conflicts in the retained admission-controller log (retention floor 15:13:25Z; capture timestamp not preserved) — vs 31 in window A's 5m08 | E2 |
 
 ## Evidence
 
@@ -95,12 +100,16 @@ latest version and try again" id=1 logger=status-controller/worker
 obj=ImageValidatingPolicy/verify-qms-images
 ```
 
-Window B (follow-up `--since` capture after the 15:02Z restart round; 234 lines, log
-backed to 15:13:25Z): **4** conflict lines — worker `id=0`, `id=1`, `id=2` observed once
-each, all `verify-qms-images`. The earlier "grep over last 5000 lines: 3 hits" quote is
-**retracted** (different, undisclosed stream/window; it produced the arithmetic
-contradiction flagged in review and is superseded by windows A+B). background-controller
-and reports-controller logs: 0 conflict lines in both windows.
+Window B (follow-up `--since` capture after the 15:02Z restart round; 234 retained lines,
+log retention floor 15:13:25Z; the exact capture timestamp was NOT preserved, so no
+per-minute denominator exists for this window): **4** conflict lines — worker `id=0`,
+`id=1`, `id=2` observed once each plus one further line whose worker id was not recorded
+in the notes; all `verify-qms-images`. Qualitatively: 4 lines over the whole retained span
+vs 31 in window A's 5m08 — a substantial drop, but the exact rate is not computable.
+The earlier "grep over last 5000 lines: 3 hits" quote is **retracted** (different,
+undisclosed stream/window; it produced the arithmetic contradiction flagged in review and
+is superseded by windows A+B). background-controller and reports-controller logs: 0
+conflict lines in both windows.
 
 Interpretation: conflicts are **intermittent, not a fixed-rate loop**; the rate dropped
 sharply after the 15:02:14Z restart round. `replicas=1` on `kyverno-admission-controller`
@@ -109,8 +118,15 @@ invalidating another's cached RV) vs peer-conflict is **not discriminated** by t
 
 ### E3 — event-stream census, per-bucket (core/v1 events, reason=PolicyViolation)
 
-Snapshot 2026-12-30 ~15:14Z (counts drift slightly between snapshots — event
-aggregation/TTL; an earlier snapshot at ~15:13Z read total=140,747 / empty=69,825):
+Census snapshot 2026-12-30 ~15:14Z — authoritative for shape/kind/namespace analysis; its
+histograms close exactly (69,154 + 70,247 = 139,401). An earlier snapshot ~1 minute prior
+read total=140,747 / empty=69,825 / full=70,922 — i.e. BOTH buckets were ~671/675 lower one
+snapshot later. Event aggregation cannot explain a decrease (it increments `count`, never
+removes objects); this is an unresolved measurement discrepancy (TTL batch-eviction vs
+query/paging differences not discriminated — Limitations). The per-minute histogram below
+is quoted from the earlier (~15:13Z) snapshot, where it reconciles EXACTLY with its own
+header: 670 (04h–05h) + 69,155 (per-minute sum ≥13:00Z) = 69,825 = that snapshot's empty
+count.
 
 ```
 total=139,401   empty/truncated=69,154   full-message=70,247
@@ -123,8 +139,10 @@ EMPTY bucket (69,154):
   namespaces: 39 (plane 10,227, argocd 7,890, harbor 5,431, kube-system 4,619,
                  kube-prometheus 4,312, kyverno 2,764, …)
   onset 2026-12-30T04:45:30.174318Z, latest 15:14:17 (ongoing)
-  per-minute (empty): 04h→10, 05h→660, [06h–13h→0], 14:12→1,159 (burst onset),
-    14h→60,950, then ~800–1,550/min sustained through 15:13
+  per-minute (empty, ~15:13Z snapshot): 04h→10, 05h→660, [06h–13h→0],
+    14:12→1,159 (burst onset), 14h→53,572, 15:00–15:13→15,583 (15:13 partial: 84);
+    burst minutes typically ~800–1,550 with intermittent dips to 208–767
+    (the earlier "14h→60,950" figure is RETRACTED — miscalculated; see reconciliation above)
 
 FULL bucket (70,247):
   namespaces: 2 ONLY — default 69,921 / arc-runners 326
@@ -272,7 +290,7 @@ scout environment has no GitHub issue-search tooling and refused to fabricate is
 | Symptom | Side | Root cause (evidence level) |
 |---|---|---|
 | 69k truncated `PolicyViolation` events | **kyverno-side** | Scan path (`kyverno-scan` in reports-controller) emits `Resource Passed` events with a broken message template (`policy <name>/ :`), recorded across 39 namespaces for a policy pinned to `arc-runners`. Mechanism (selector ignored vs generic emission) = **hypothesis**; burst trigger (restarts vs 13:54:50Z `arc` sync/churn) = **not discriminated**. Upstream-bug candidate. |
-| `object has been modified` conflicts | **kyverno-side** + out-of-band artifact | No-op status rewrites of `verify-qms-images` (created outside GitOps 10:40:19Z) × in-process status-controller workers (single pod, ids 0/1/2) ⇒ intermittent optimistic-concurrency conflicts; rate time-varying (~6/min → ≤1/min across the 15:02Z restart). Self- vs peer-conflict not discriminated. |
+| `object has been modified` conflicts | **kyverno-side** + out-of-band artifact | No-op status rewrites of `verify-qms-images` (created outside GitOps 10:40:19Z) × in-process status-controller workers (single pod, ids 0/1/2) ⇒ intermittent optimistic-concurrency conflicts; rate time-varying (~6/min in window A's 5m08; 4 conflicts over window B's retained span). Self- vs peer-conflict not discriminated. |
 | ArgoCD / reconciler | **not implicated** | app `kyverno` Synced/Healthy since 08:22:59Z; app `arc` synced cleanly 13:54:50Z; `kubectl diff` clean; keycloak-reconciler unrelated to this object class. The kyverno container restart rounds remain **unexplained** (E4) — not attributable to ArgoCD, cause open. |
 
 ## Recommendations
@@ -316,9 +334,15 @@ scout environment has no GitHub issue-search tooling and refused to fabricate is
   12:37–14:53; sync 13:54:50; restarts overlap). Both confounders are open.
 - **`policy not evaluated` (14:13Z, ×65)**: cause open — OPS-75 churn revert vs
   restart-window admission unavailability, equally consistent.
-- **Conflict rate**: time-varying; windows A (~6/min) and B (≤1/min) differ by an order of
-  magnitude; the earlier "5000 lines: 3 hits" quote is retracted (undisclosed stream/window).
-  The ticket's "since 06:12:15Z" start could not be re-verified from surviving logs.
+- **Conflict rate**: time-varying; window A is ~6/min (31/5m08); window B has no preserved
+  capture timestamp, so only the count (4 over the retained span) is quotable — the earlier
+  "≤1/min" and "5000 lines: 3 hits" formulations are retracted. The ticket's "since
+  06:12:15Z" start could not be re-verified from surviving logs.
+- **Cross-snapshot count drop**: the ~15:13Z and ~15:14Z snapshots differ by -671 (empty)
+  and -675 (full) despite ≥800/min arrivals; event aggregation cannot decrease counts.
+  TTL batch-eviction and query/paging differences are both consistent and not discriminated.
+  Each snapshot is internally consistent (v2: 670 + 69,155 = 69,825 ✓); the discrepancy
+  affects cross-snapshot rate arithmetic only, not the shape census.
 - **Selector mechanism**: "scan ignores namespaceSelector" is a hypothesis. Supporting
   evidence: every empty event's template names `verify-arc-runner-images` explicitly (the
   attribution is not generic). Alternative not excluded: a generic per-object pass emitter
