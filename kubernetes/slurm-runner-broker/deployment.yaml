@@ -34,9 +34,10 @@ spec:
       #  * config change -> envFrom never hot-reloads, so the checksum of the
       #    broker-config data lines below is the git-only template lever that
       #    drives the Recreate restart (2026-11-17: SLURM_TIME bump;
-      #    2026-11-19: SLURM_PARTITION ouranos -> cpu).
+      #    2026-11-19: SLURM_PARTITION ouranos -> cpu; 2026-12-30: RUNNER_IMAGE
+      #    9873f7da -> c535a22d, OPS-74).
       annotations:
-        slurm-runner-broker/config: c2bf51efec5e5134e00ed4eb1a0fae6271c6190f5254adeac63fc907f1f28580
+        slurm-runner-broker/config: 9a91aaab364d24e4be9d7aee032227aa31113aa3d4b835f009cab91ad16302fe
       labels:
         app.kubernetes.io/name: slurm-runner-broker
         app.kubernetes.io/instance: slurm-runner-broker
