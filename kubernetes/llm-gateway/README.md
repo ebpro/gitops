@@ -11,32 +11,32 @@ Passerelle OpenAI-compatible unique pour les LLM. Consommateurs : Open WebUI
   pas par le réseau — reste en LAN). En cluster : `litellm.llm-gateway.svc:4000`.
 - Clés : Vault `secret/llm-gateway` (`litellmMasterKey`, `vllmApiKey`,
   `lisLabApiKey`) → ESO → Secret. Jamais commitées.
-- Backends **statiques** : `configmap.yaml` (compute-lsis-1:8002, localhost:8001,
+- Backends **statiques** : `configmap.yaml` (localhost:8001 via tunnel SSH,
   chat.lis-lab.fr).
 
 ## Backends mobiles (SLURM / partition `ouranos`, A100)
 
-Le node alloué par SLURM changeant à chaque job, on n'écrit **aucune** IP fixe
-dans le configmap : le job **s'enregistre lui-même** dans la passerelle.
+**ÉTAT 2026-12-24 : BLOQUÉ** — le schéma d'enregistrement mobile ne fonctionne pas dans la topologie actuelle. Trois blocages indépendants mesurés :
 
-```
-job sbatch (ouranos, gres=gpu)           k3s
-  vllm :8002 sur le node alloué  ──POST /model/new──▶  litellm :4000
-  trap EXIT                      ──POST /model/delete─▶  (memory-only)
-  heartbeat 300 s                ── GET /v1/models ───▶  re-registre si absent
-```
+1. **Réseau** : node09 → gateway `10.2.248.31:4000` = timeout ; nœud login SLURM → gateway = timeout. Seul le chemin inverse (login → node09:8000) fonctionne (c'est le chemin du tunnel SSH existant). L'enregistrement et le callback sont inaccessibles.
 
-Utiliser `slurm/llm-a100-register.sh` (wrapper `serve` ou simple `register`)
-avec `LITELLM_URL` + `LITELLM_MASTER_KEY` repris du Vault/gopass dans
-l'environnement du job. Enregistrations = **en mémoire** : un restart de la
-passerelle les efface, l'heartbeat les restaure sous 5 min ; pas de DB à gérer.
+2. **Endpoint désactivé** : `POST /model/new` répond **500** — `STORE_MODEL_IN_DB` n'est pas positionné (confirmé absent du git + env live). La DB est câblée (DATABASE_URL), mais l'endpoint d'enregistrement est désactivé par défaut dans LiteLLM. La section ci-dessous décrivait un mode "memory-only, pas de DB" **incompatible** avec le fonctionnement réel de `/model/new` (qui exige le mode DB).
+
+3. **Wrapper jamais invoqué** : le job A100 en production (SLURM 57268 `qwen-vllm`, RUNNING depuis 2026-12-17) est lancé par `run.sbatch` / `qwen38ctl`, qui **n'appellent jamais** `slurm/llm-a100-register.sh`.
+
+**Chemin de remplacement aujourd'hui fonctionnel** : tunnel SSH `autossh` (PID utilisateur `bruno`, non géré par git, non-supervisé, meurt au reboot) depuis compute-lsis-2 vers node09:8000 ; entrée statique `localhost:8001` dans le configmap. Le backend répond et sert l'inférence (200 completions mesurées 2026-12-24).
+
+Pour rendre l'enregistrement mobile viable, il faudrait : (a) nouvelles routes réseau SLURM ↔ k3s (hors repo, décision humaine/réseau), (b) activer `STORE_MODEL_IN_DB=true` dans deployment.yaml (hors Strict Scope OPS-3, sémantique DB-persisted), (c) câbler le wrapper dans le job SLURM (côté SLURM, hors repo).
+
 
 ## Limites connues / décisions
 
-- `hostNetwork` + `localhost:8001` dans le configmap = un backend vLLM posé
-  sur l'hôte compute-lsis-2 lui-même ; si ce backend n'existe plus, retirer
-  son entrée (le gateway démarre quand même, le modèle répond 500 à l'usage).
+- `hostNetwork` + `localhost:8001` dans le configmap = backend vLLM via **tunnel SSH**
+  (autossh, non géré par git, meurt au reboot) depuis compute-lsis-2 vers node09:8000 ;
+  si le tunnel tombe, retirer l'entrée ou relancer le tunnel manuellement.
 - Pas de Redis/DB litellm : Volontaire (mono-replica, configs éphémères).
 
 Historique : remis à 1 réplica 2026-12-10 (décision capacité `280ba50` levée
-par l'opérateur, avec l'A100 ouranos en backend dynamique).
+par l'opérateur) ; le backend A100 ouranos est depuis **statique** (tunnel SSH +
+entrée configmap) — l'enregistrement mobile SLURM étant bloqué, cf. section
+« Backends mobiles » ci-dessus (OPS-3, 2026-12-24).
