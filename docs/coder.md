@@ -16,6 +16,7 @@
 - **C1** (`532c885` + `6945eb3`) : chart **2.39.7 vendorisé** (`helm/vendor/coder/`, sha256 `80ce2834…`, provenance `helm/vendor/coder/PROVENANCE.md`), App ArgoCD `coder` (wave 20, finalizer, `bootstrap/app-coder.yaml`), values `helm/releases/coder/values.yaml` (OIDC Keycloak, `CODER_PG_CONNECTION_URL` via secretRefs, Service `ClusterIP` port name `http`/80, `nodeSelector` `compute-lsis-2`, `CODER_DISABLE_PASSWORD_AUTH=true`).
 - **C2** (`c009b2e`) : Namespace `coder` (wave -1), Cluster CNPG `coder-db` 5Gi (barman→garage `s3://backups/coder-db`), `DatabaseRole`, ESO `coder-db-external-secret` → Secret `coder-db-credentials`, ESO backup-s3, `ScheduledBackup` 06:15 UTC (`kubernetes/postgresql/coder-*.yaml`, App `postgresql-manifests` wave 15).
 - **C3** (ce commit) : client Keycloak `coder` dans les **deux sources** (reconciler + realm), ESO mono-propriété `coder-oidc` → Secret `coder-oidc` (ns `coder`), IngressRoute `coder.ebruno.fr`, sonde canari `sso-canary-coder`, ligne + fiche `docs/services.md`.
+- **Bump 2.39.9** (2026-12-30, `agent/CDE-3-coder-2399`) : chart re-vendorisé `coder_helm_2.39.9.tgz` (sha256 `8343af2e…` ; diff = `Chart.yaml` seul, templates/values identiques), image `v2.39.9` ; breaking changes 2.39.8 notés dans `helm/releases/coder/values.yaml` (workspace apps cross-origin 403, extensions IDE inchangées ; escape hatch `--dangerous-allow-cross-origin-app-requests`).
 - **Non inclu dans ce commit** : push (HITL), DNS (HITL, hors git), seed Vault `secret/data/postgresql/coder` (runbook §5(a)), merge.
 
 ---
@@ -24,7 +25,7 @@
 
 | Maillon | Fichier(s) git | Notes |
 |---|---|---|
-| Chart vendoré | `helm/vendor/coder/` (PROVENANCE.md : asset GitHub `coder_helm_2.39.7.tgz`, sha256 `80ce2834…`) | précédent in-repo : microcks (`helm/vendor/microcks`) — zéro fetch au sync |
+| Chart vendoré | `helm/vendor/coder/` (PROVENANCE.md : asset GitHub `coder_helm_2.39.9.tgz`, sha256 `8343af2e…`) | précédent in-repo : microcks (`helm/vendor/microcks`) — zéro fetch au sync |
 | App ArgoCD | `bootstrap/app-coder.yaml` — App `coder`, **wave 20**, `resources-finalizer.argocd.argoproj.io`, `automated {prune, selfHeal}` | values via URL raw `helm/releases/coder/values.yaml?v=N` (bumper à chaque édition — cache ArgoCD) |
 | Values | `helm/releases/coder/values.yaml` | `CODER_OIDC_ISSUER_URL=https://keycloak.ebruno.fr/realms/platform`, `CODER_OIDC_CLIENT_ID=coder`, `CODER_OIDC_CLIENT_SECRET` ← `secretKeyRef {name: coder-oidc, key: clientSecret}`, `CODER_OIDC_SCOPES=openid,profile,email,offline_access`, `CODER_OIDC_AUTH_URL_PARAMS={"access_type":"offline"}`, `CODER_DISABLE_PASSWORD_AUTH=true`, `CODER_ACCESS_URL=https://coder.ebruno.fr`, `CODER_PG_CONNECTION_URL` ← `{coder-db-credentials, url}` ; Service `coder` ClusterIP, port `http` :80 |
 | DB CNPG | `kubernetes/postgresql/coder-db.yaml`, `coder-dbrole.yaml`, `coder-db-external-secret.yaml`, `coder-db-backup-s3.yaml`, `coder-namespace.yaml` (App `postgresql-manifests`, **wave 15**) | Cluster `coder-db` 5 Gi, barman → garage `s3://backups/coder-db`, `ScheduledBackup` `06:15` UTC |

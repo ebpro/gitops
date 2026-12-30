@@ -2,8 +2,8 @@
 # bootstrap/app-microcks.yaml (chart vendorisé + App standalone), retry repris de
 # bootstrap/app-postgresql.yaml.
 #
-# Provenance chart : coder 2.39.7 vendorisé verbatim dans helm/vendor/coder/
-# (asset GitHub coder_helm_2.39.7.tgz, sha256 80ce2834… — helm/vendor/coder/PROVENANCE.md).
+# Provenance chart : coder 2.39.9 vendorisé verbatim dans helm/vendor/coder/
+# (asset GitHub coder_helm_2.39.9.tgz, sha256 8343af2e… — helm/vendor/coder/PROVENANCE.md).
 # Values : helm/releases/coder/values.yaml (bumper ?v=N à chaque édition — cache ArgoCD).
 #
 # Pas d'ignoreDifferences Secret : le chart n'en rend aucun (prouvé par le render
@@ -32,7 +32,7 @@ spec:
     helm:
       releaseName: coder
       valueFiles:
-      - https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/coder/values.yaml?v=1
+      - https://raw.githubusercontent.com/ebpro/gitops/main/helm/releases/coder/values.yaml?v=2
   destination:
     server: https://kubernetes.default.svc
     namespace: coder
