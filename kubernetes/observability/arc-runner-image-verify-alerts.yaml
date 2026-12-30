@@ -1,0 +1,73 @@
+# Détection d'échec de l'ImageValidatingPolicy Kyverno `verify-arc-runner-images`
+# (vérification de signature cosign keyless des images des runners ARC) — OPS-81.
+#
+# Métrique (Kyverno 1.18.2, sélecteur vérifié au TSDB live le 2026-12-30) :
+#   kyverno_image_validating_policy_execution_duration_seconds_count
+#   = histogramme `_count` de l'évaluation d'une ivpol : chaque évaluation
+#   incrémente `_count` pour son label `result`. Labels observés : policy_name,
+#   policy_validation_mode, execution_cause, result, resource_kind,
+#   policy_background_mode. Job qui sert cette métrique :
+#   kyverno-admission-controller (unique job exposant l'ivpol).
+#   ⚠️ `kyverno_image_validating_policy_results_total` N'EXISTE PAS — ne jamais
+#   l'utiliser (aucune règle de ce fichier ne le référence).
+#
+# POURQUOI PAS de bare absent() sur la métrique ivpol : l'émission est
+# ÉVÉNEMENTIELLE (une évaluation = un pod runner admis dans arc-runners). CI au
+# repos = ZÉRO série -> un absent() sur policy_name="verify-arc-runner-images"
+# déclencherait à chaque période d'inactivité (faux positif permanent).
+# L'anti-silence est donc portée par la santé du scrape (up{job=...} == 0),
+# qui est idle-safe : la cible est scrapée même quand aucune évaluation n'a lieu.
+#
+# Le label `result` : seule la valeur "pass" est observée aujourd'hui ;
+# fail/warn/error n'ont pas encore été observés — le vocabulaire retenu ici
+# (fail|error|warning) est le contrat OPS-81, en avance de phase : l'alerte
+# détecte la PROCHAINE gelure CI (classe 2026-12-30 : ivpol Deny -> « policy not
+# evaluated » -> 264 dénis, flotte ARC gelée ; cf.
+# kubernetes/arc/kyverno-runner-image-verify.yaml, état réglé [Audit]).
+#
+# Routage : severity=critical|warning -> receiver famille-matrix
+# (helm/releases/kube-prometheus/values.yaml route severity=~"critical|warning").
+# Sélection : label release=kube-prometheus (ruleSelector kube-prometheus-stack).
+# Labels calqués sur sso-canary-alerts.yaml / arc-runner-monitoring.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: arc-runner-image-verify
+  namespace: kube-prometheus
+  labels:
+    prometheus: kube-prometheus
+    release: kube-prometheus
+    role: alert-rules
+spec:
+  groups:
+    - name: arc-runner/image-verify
+      rules:
+        - alert: ArcRunnerImageVerifyFailure
+          # Toute évaluation de l'ivpol terminée en échec/avertissement/erreur
+          # dans la fenêtre de 5 min. `for: 0s` (comme ArcRunnerOOMKilled) :
+          # la fenêtre increase[5m] porte déjà la durée — un échec de
+          # vérification de signature est un signal immédiat (sécurité/CI),
+          # pas un état transitoire à confirmer.
+          expr: |
+            increase(kyverno_image_validating_policy_execution_duration_seconds_count{policy_name="verify-arc-runner-images", result=~"fail|error|warning"}[5m]) > 0
+          for: 0s
+          labels:
+            severity: critical
+          annotations:
+            summary: "Échec de vérification de signature des images runners ARC (verify-arc-runner-images)"
+            description: "au moins une évaluation de l'ImageValidatingPolicy verify-arc-runner-images a rendu result ∈ {fail,error,warning} sur 5m. Capteur qui aurait dû déclencher lors de la gelure CI du 2026-12-30 (Deny runtime-broken : « policy not evaluated », 264 dénis, EphemeralRunnerSets ai-review/arm-4xpkv/wwc8m, zéro pod runner créable). Vérifier : kubernetes/arc/kyverno-runner-image-verify.yaml (validationActions=[Audit] = l'état prouvé ; ne jamais re-pousser [Audit, Deny] sans test d'admission vert), les logs du pod kyverno-admission-controller (ns kyverno), et la signature de l'image runner re-pinnée. dashboard_url: https://grafana.ebruno.fr"
+
+        - alert: KyvernoAdmissionControllerScrapeDown
+          # Anti-silence idle-safe (OPS-81, classe OPS-80 « Kyverno not scraped ») :
+          # si la cible kyverno-admission-controller n'est plus scrapée (up==0),
+          # la métrique ivpol disparaît de la vue quel que soit l'état de la CI
+          # -> ArcRunnerImageVerifyFailure devient aveugle sans rien dire. Cette
+          # alerte est toujours présente (la cible est scrapée même au repos),
+          # contrairement à un absent() sur la métrique ivpol (interdit).
+          expr: up{job="kyverno-admission-controller"} == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Kyverno admission-controller non scrapé — détection ivpol aveugle"
+            description: "up du job kyverno-admission-controller == 0 depuis 5m : le scrape du contrôleur d'admission Kyverno est en échec (ServiceMonitor kyverno de kubernetes/observability/service-monitors.yaml, Service/port metrics, ou pod kyverno-admission-controller mort/injoignable). Conséquence : kyverno_image_validating_policy_execution_duration_seconds_count disparaît de la vue -> ArcRunnerImageVerifyFailure est aveugle. C'est la récurrence de la classe OPS-80 (Kyverno non scrapé -> zéro série -> aucune détection). dashboard_url: https://grafana.ebruno.fr"
