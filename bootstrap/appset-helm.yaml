@@ -235,7 +235,7 @@ spec:
       - group: apiextensions.k8s.io
         kind: CustomResourceDefinition
         jsonPointers:
-        - /metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration
+        - /metadata/annotations
         - /spec/conversion
       - group: aquasecurity.github.io
         kind: ClusterComplianceReport
