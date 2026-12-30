@@ -348,6 +348,60 @@ ssh -L 8443:127.0.0.1:443 <nœud>           # ex. compute-lsis-2
 
 ---
 
+## 5 bis. Runbook — création du template Coder `solen-pilot` (pilot CDE-3)
+
+Template `solen-pilot` (org Coder `coder`) : pilote **DP4-a** — envbuilder **sans démon Docker** dans le workspace, adapté de l'exemple officiel `coder/coder` `examples/templates/kubernetes-devcontainer` (modules **code-server + jetbrains retirés** — anti-goals CDE-3). Workspaces dans le namespace `coder`, RBAC `coder-workspace-perms` **namespace-scoped** (pods / pvc / deployments).
+
+**Source versionnée (recovery)** : `docs/coder-templates/solen-pilot/` (`main.tf`, `README.md`, `PROVENANCE.md`).
+
+**FAIT STRUCTUREL** : le template vit en **DB Coder** (table `template_versions`), **PAS en git**. Un reset de la DB le ferait disparaître → la recovery est un **re-push** depuis la source versionnée `docs/coder-templates/solen-pilot/` (raison de son commit).
+
+### (a) Pins et sources
+
+- Envbuilder : `ghcr.io/coder/envbuilder:1.3.0` (**jamais `:latest`**) — défaut du paramètre `devcontainer_builder`.
+- Image devcontainer pilote : `ghcr.io/ebpro/solen:quarto-full-develop` (multi-arch ; user `jovyan` uid 1001 — vérifié au premier build).
+- Repo pilote public : `https://github.com/ebpro/coder-pilot` (`devcontainer.json` à la racine) — défaut du paramètre `repo`.
+
+### (b) Login CLI — SSO-only
+
+Le déploiement pose `CODER_DISABLE_PASSWORD_AUTH=true` : `coder login https://coder.ebruno.fr` affiche `https://coder.ebruno.fr/cli-auth` — page **one-shot** : l'utilisateur doit être **déjà loggé SSO** dans le navigateur, puis coller le token au prompt « Paste your token here: ».
+
+Le token se **pipe par stdin**. Sous un terminal **sans TTY**, il faut un **pty** :
+
+```
+printf '%s\n' "$TOKEN" | script -qec "./coder login https://coder.ebruno.fr" /dev/null
+```
+
+(Aucun secret écrit ici — le token ne quitte jamais l'env de la session.)
+
+### (c) Push du template
+
+```
+coder templates push solen-pilot -d docs/coder-templates/solen-pilot -O coder -m "..."
+```
+
+Prompt de confirmation → répondre `yes` par stdin. Warning `.terraform.lock.hcl` absent = **attendu / bénin**.
+
+### (d) Promotion owner — op data-level réversible
+
+Le compte owner initial `admin` est **inutilisable** (password-auth désactivé + jamais connecté) ; `bruno` (OIDC **JIT**) naît **sans rôle** → `Forbidden` au push.
+
+Correction (psql **stdin** sur `coder-db-1`, ns `coder` ; table `users`, colonne `rbac_roles` ; rôles org dans `organization_members.roles`) :
+
+```sql
+UPDATE users SET rbac_roles='{owner}' WHERE username='bruno';
+```
+
+Rollback : `rbac_roles='{}'`. **Pas de restart nécessaire**.
+
+### (e) Preuve bout-en-bout 2026-12-30
+
+Workspace `pilot-test` : build `succeeded` — PVC `10Gi` `local-path` `Bound`, « Built image! 2m12s », clone `426ms`, agent connecté, usage réel VSCode validé par l'humain.
+
+**Bruit attendu à ignorer** : erreurs agent `docker ps` / `refresh containers failed` (pas de daemon → conception DP4-a).
+
+---
+
 ## 6. Capacity & placement
 
 - `nodeSelector: kubernetes.io/hostname: compute-lsis-2` (amd64) — posé en C1 (`helm/releases/coder/values.yaml`).
