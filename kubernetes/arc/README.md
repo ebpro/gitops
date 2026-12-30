@@ -301,10 +301,17 @@ without re-testing the Kyverno path — the ivpol cosign verifier (Kyverno
 ≥ 1.16) reads tag signatures; the bundle-format migration is a separate,
 untested change.
 
-**Enforce gate**: the policy ships in `Audit`. Flipping it to `Enforce`
-(`spec.validationActions: [Enforce]`, own PR) requires a fresh runner pod's
-PolicyReport `pass` on the CURRENT Kyverno version first — never flip on the
-same change that upgrades Kyverno or re-signs.
+**Enforce gate — NOW ENFORCED (OPS-75, 2026-12-30)**: the policy ships in
+`[Audit, Enforce]` (`spec.validationActions`). It was flipped from Audit-only
+after the OPS-1 empirical evidence of a passing cosign verification on a fresh
+runner pod under the current Kyverno (1.18.2) — see the OPS-75 ticket for the
+acquired proofs (selftest run `52623537609`, admission cosign traces on digest
+`sha256:c535a22d…` / tag `sha-7fc1c15`, 0 PolicyReport FAIL). `Audit` is
+retained alongside `Enforce` so PolicyReports keep accruing as an observation
+signal. `failurePolicy` stays `Ignore` (fail-open) by deliberate contract;
+tightening it to `Fail` is a separate, human-decided change. Rule preserved for
+any future re-pin: never flip enforcement on the same change that upgrades
+Kyverno or re-signs — the signature must be proven green first.
 
 **Stuck `queued` runs**: graceful cancel does not unblock runs queued against a
 dead label family; use `POST .../actions/runs/<id>/force-cancel`.
