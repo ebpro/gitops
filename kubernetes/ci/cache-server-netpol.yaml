@@ -55,6 +55,19 @@ spec:
         - ports:
             - port: "3900"
               protocol: TCP
+    # OPS-72 — postgres index (CNPG cache-server-db, ns ci). The egress section
+    # of this CNP is an allow-list for the endpoint: without this rule the
+    # postgres driver cannot reach the database. Selector = CNPG pod labels
+    # (measured on link-shortener-ci-db-1: app.kubernetes.io/instance=<cluster>);
+    # same pattern as woodpecker-pipeline-egress in ci-network-policies.yaml.
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/instance: cache-server-db
+            k8s:io.kubernetes.pod.namespace: ci
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
     - toFQDNs:
         - matchPattern: "token.actions.githubusercontent.com"
         - matchPattern: "results-receiver.actions.githubusercontent.com"

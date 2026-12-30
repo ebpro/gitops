@@ -167,3 +167,21 @@ spec:
   # 04:30 woodpecker, 04:45 link-shortener-db, 05:00 open-webui, 05:30
   # link-shortener-ci). 6-field cron (CNPG format).
   schedule: "0 15 6 * * *"
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: cache-server-db-backup
+  namespace: ci
+spec:
+  # OPS-72 — backup trigger for cache-server-db (the Cluster barmanObjectStore
+  # config is inert without a ScheduledBackup; every other CNPG DB in the repo
+  # has one). 06:45 UTC — free slot after coder-db 06:15 (existing: 00:45
+  # plane, 01:15 backstage, 01:50 apicurio CronJob, 02:30 litellm-db, 03:00
+  # sonarqube, 03:30 keycloak, 04:00 traefik-acme CronJob, 04:15 pact-broker,
+  # 04:30 woodpecker, 04:45 link-shortener-db, 05:00 open-webui, 05:30
+  # link-shortener-ci, 06:15 coder-db). 6-field cron (CNPG format).
+  method: barmanObjectStore
+  cluster:
+    name: cache-server-db
+  schedule: "0 45 6 * * *"

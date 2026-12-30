@@ -1,0 +1,130 @@
+# OPS-72 — cache-server DB stack (ns ci): ESO + CNPG Cluster + DatabaseRole.
+# Pattern: link-shortener-ci-db.yaml (same namespace, same backup wiring) per
+# the OPS-72 constraint; plan: docs/cache-server-resilience.md §6 step 1.
+#
+# Prerequisite (HITL, out of git): the Vault leaf secret/postgresql/cache-server
+# (properties username + password) MUST be seeded before this ESO can sync.
+# Measured ABSENT 2026-12-30 (vault kv metadata get + kv get, both rc=2).
+# Until seeded the ESO reports SecretSynced error and retries — harmless
+# (same prerequisite class as the litellm/coder db ESOs).
+#
+# DatabaseRole caveat (measured, operator 1.30.0, AGENTS.md): ensure:present
+# never ALTERs an EXISTING role's password. Fresh cluster + fresh role here, so
+# the controller creates the role with the secret's password — verify with a
+# boolean auth test after deploy anyway; sanctioned fallback = ALTER ROLE via
+# stdin psql (never print the value).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: cache-server-db-secret
+  namespace: ci
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  refreshInterval: 24h
+  target:
+    name: cache-server-db-credentials
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      type: Opaque
+      data:
+        username: '{{ .username }}'
+        password: '{{ .password }}'
+  dataFrom:
+    - extract:
+        key: postgresql/cache-server
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: cache-server-db
+  namespace: ci
+spec:
+  affinity:
+    podAntiAffinityType: preferred
+  bootstrap:
+    initdb:
+      database: cacheserver
+      encoding: UTF8
+      localeCType: C
+      localeCollate: C
+      owner: cacheserver
+  backup:
+    # Object-store data GC only (barman-cloud-backup-delete recovery window).
+    # Completed Backup CRs are never pruned by CNPG 1.30 — no ScheduledBackup
+    # retention field exists (verified: api/v1 ScheduledBackupSpec @ v1.30.0
+    # and the installed CRD schema). Trigger: cache-server-db-backup in
+    # scheduled-backups.yaml.
+    retentionPolicy: "14d"
+    barmanObjectStore:
+      destinationPath: s3://backups/cache-server-db
+      endpointURL: http://garage.garage.svc:3900
+      # Shared garage key (single global key, bucket-level grants on the
+      # "backups" bucket). Secret lives in ns ci like the sibling
+      # *-backup-s3 secrets; garage-backup-creds chosen over
+      # woodpecker-backup-s3 because it is not tied to another app's name.
+      # NOTE (OPS-72, 2026-12-30): garage-backup-creds in ns ci is a MANUAL
+      # secret (not git-managed; measured live, 128d old) — same wiring as
+      # link-shortener-ci-db per the ticket constraint; the git-managed
+      # alternative (litellm-db-backup-s3 pattern) is out of scope here.
+      s3Credentials:
+        accessKeyId:
+          name: garage-backup-creds
+          key: AWS_ACCESS_KEY_ID
+        secretAccessKey:
+          name: garage-backup-creds
+          key: AWS_SECRET_ACCESS_KEY
+        region:
+          name: garage-backup-creds
+          key: AWS_REGION
+  enablePDB: false
+  enableSuperuserAccess: true
+  failoverDelay: 0
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie
+  instances: 1
+  logLevel: info
+  maxSyncReplicas: 0
+  minSyncReplicas: 0
+  postgresGID: 26
+  postgresUID: 26
+  postgresql:
+    parameters:
+      max_connections: '100'
+      max_worker_processes: '8'
+      shared_preload_libraries: ''
+  primaryUpdateMethod: restart
+  primaryUpdateStrategy: unsupervised
+  resources:
+    limits:
+      cpu: 500m
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+  smartShutdownTimeout: 60
+  storage:
+    resizeInUseVolumes: true
+    size: 2Gi
+    storageClass: local-path
+  stopDelay: 1800
+  switchoverDelay: 3600
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: cacheserver
+  namespace: ci
+spec:
+  cluster:
+    name: cache-server-db
+  comment: cache-server CI application role
+  connectionLimit: -1
+  name: cacheserver
+  ensure: present
+  login: true
+  passwordSecret:
+    name: cache-server-db-credentials
