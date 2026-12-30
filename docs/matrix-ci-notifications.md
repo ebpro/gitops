@@ -48,20 +48,36 @@ workflow are plumbing reference only.
 Consume in a workflow as `${{ secrets.MATRIX_FAMILLE_TOKEN }}` and
 `${{ vars.MATRIX_TEACHING_ROOM_ID }}`.
 
+**Visibility trap (measured 2026-12-30)**: `ebpro/gitops` (and the teaching
+repo, if public) — org-level secrets/variables with visibility `private` are
+**silently empty** in PUBLIC repos; they resolve to `""` with no error. Both
+names above must be visibility `all` (verified: secret fixed 2026-12-26,
+variable re-created 2026-12-30 after the first probe run failed on an empty
+room id). Check with
+`gh api orgs/ebpro/actions/variables/MATRIX_TEACHING_ROOM_ID --jq .visibility`
+(and `.../secrets/...` for the secret) before blaming a workflow.
+
 ## Runner reachability proof (OPS-69)
 
 `.github/workflows/matrix-reachability-probe.yaml` — workflow_dispatch only
 (never push/PR, it would spam the room). Two steps on an x64 ARC runner:
 
 1. `GET /_matrix/client/versions` must return HTTP 200 (egress proof).
-2. `POST /_matrix/client/v3/rooms/<enc>/send/m.room.message/<txn>` with
+2. `PUT /_matrix/client/v3/rooms/<enc>/send/m.room.message/<txn>` with
    `Authorization: Bearer $MATRIX_FAMILLE_TOKEN` — HTTP 200 + `event_id`
    proves runner → homeserver egress AND bot write access to the Teaching
-   room.
+   room. **PUT, not POST** (CS API send shape; POST → 405, measured
+   2026-12-30).
 
 TCH notification steps should replicate step 2's shape: percent-encode `!`
 (→ `%21`) in the room id, unique txn id per message, token only via the org
 secret env, never echoed.
+
+**Proof 2026-12-30**: run 52734307493 (branch `agent/OPS-69`, temporary
+carrier) — step 1 HTTP 200, step 2 PUT HTTP 200, event
+`$j0R8FS1lbpW5uB2psOEpU6ZXzSb_bPIxOAYus289y9U` verified present in the
+Teaching room window (sender `@ebpro-k3s-alerts:famillebruno.net`,
+`m.room.message`/`m.text`, body prefix `OPS-69 reachability probe`).
 
 ## Out of scope
 
