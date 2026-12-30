@@ -161,13 +161,13 @@ jobs:
           exit $rc
 
   receiver-tests:
-    name: receiver tests (offline suite + T1 mutant-kill harness)
+    name: receiver tests (offline suite + T1 mutant-kill harness + OPS-81 alerts guard)
     runs-on: [ebpro-org, linux, self-hosted]
     timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-      - name: Run receiver suite + mutant-kill harness
+      - name: Run receiver suite + mutant-kill harness + OPS-81 alerts guard
         run: |
           # OPS-47: non-vacuity proof of the OPS-41 F1 regression protection.
           # The receiver suite is stdlib-unittest and offline (FakeTransport,
@@ -182,7 +182,7 @@ jobs:
           # helm / gitleaks above). The image ships CMD python3 with no
           # ENTRYPOINT, so the container command is "python3 <script>"
           # (here wrapped in sh -c for the git install).
-          # Two commands, both mandatory (rc accumulator, gitleaks pattern —
+          # Three commands, all mandatory (rc accumulator, gitleaks pattern —
           # a bare "|| true" would make this job tautologically green):
           #   1. full offline suite — must stay green.
           #   2. mutant-kill harness — T1 (race: same ticket twice -> single
@@ -190,6 +190,8 @@ jobs:
           #      contextlib.nullcontext (in-memory only, never on disk). If T1
           #      SURVIVES that mutation, the F1 regression protection is gone
           #      -> CI red.
+          #   3. OPS-81 grounding guard + mutant-kill for the arc-runner
+          #      image-verify PrometheusRule (stdlib-unittest, offline).
           rc=0
           docker run --rm \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
@@ -201,4 +203,9 @@ jobs:
             -w "$GITHUB_WORKSPACE" \
             python:3.12-slim \
             python3 kubernetes/opencode/receiver-mutant-kill.py || rc=1
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" \
+            python:3.12-slim \
+            python3 kubernetes/observability/arc-runner-image-verify-alerts-tests.py || rc=1
           exit $rc
