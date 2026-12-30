@@ -1942,6 +1942,43 @@ class FilterGateTests(CfgFixture):
         self.assertIsNone(plane_down.get_workitem_gate_fields(
             LIVE_PROJECT_UUID, "wi-x"))
 
+    # -- OPS-76 (review P2 #1/#4) : fail-closed STRICT sur labels non-liste -- #
+    def _gate_fields(self, status, raw_body):
+        cfg = self.make_cfg()
+
+        def transport(url, method, headers, data, timeout):
+            return status, raw_body
+
+        plane = app.PlaneClient(cfg, transport, "plane-test-token-not-real")
+        return plane.get_workitem_gate_fields(LIVE_PROJECT_UUID, "wi-x")
+
+    def test_gate_fields_none_when_labels_null(self):
+        # La régression fermée : `{"labels": null}` DOIT être INCONNU. L'ancien
+        # `or []` le transformait en « labels vides » -> dispatch (fail-open).
+        raw = json.dumps({"labels": None,
+                          "description_html": DEFAULT_CONTRACT_BODY}).encode()
+        self.assertIsNone(self._gate_fields(200, raw))
+
+    def test_gate_fields_none_when_labels_non_list(self):
+        for bad in ("bad", "", 0, {}, False, {"name": "kind:knowledge"}):
+            with self.subTest(labels=bad):
+                raw = json.dumps({"labels": bad,
+                                  "description_html": "x"}).encode()
+                self.assertIsNone(self._gate_fields(200, raw))
+
+    def test_gate_fields_none_when_non_dict_body(self):
+        # JSON valide mais liste nue (pas un dict) -> ILLISIBLE -> None.
+        self.assertIsNone(self._gate_fields(200, b"[]"))
+
+    def test_gate_fields_none_when_status_not_200(self):
+        # Corps parfaitement lisible MAIS statut != 200 -> None.
+        self.assertIsNone(self._gate_fields(500, b'{"labels": []}'))
+
+    def test_gate_fields_readable_when_labels_empty_list(self):
+        # `[]` explicite reste LISIBLE (([], body)) — le fix ne sur-bloque pas.
+        raw = json.dumps({"labels": [], "description_html": "x"}).encode()
+        self.assertEqual(self._gate_fields(200, raw), ([], "x"))
+
     # -- placement : APRÈS la gate d'état + no-uuid, AVANT machine/carte ----- #
     def test_gate_runs_before_machine_secret(self):
         # route vers une machine NON configurée (placeholder) + label interdit

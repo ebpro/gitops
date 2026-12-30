@@ -1201,9 +1201,10 @@ data:
             complètes {id, name, ...} + description_html (mesuré sur l'API
             Plane v1.5.1). Contrat défensif (même que les autres lectures
             PlaneClient) : tout échec (exception, statut != 200, corps non dict,
-            clé `labels` ABSENTE, labels non-liste) -> None = état INCONNU ;
-            l'appelant ne dispatche JAMAIS dans ce cas (fail-closed : la
-            prohibition OPS-76 est stricte). `labels` présent mais vide -> ([], body)."""
+            clé `labels` ABSENTE, labels NON-LISTE — y compris falsy : null, "",
+            0, {}, false) -> None = état INCONNU ; l'appelant ne dispatche JAMAIS
+            dans ce cas (fail-closed : la prohibition OPS-76 est stricte). Un
+            `labels` LISTE vide (`[]`) est lisible -> ([], body)."""
             url = self.base(project_uuid, wi_uuid) + "/?expand=labels"
             try:
                 status, body = self.t(
@@ -1214,9 +1215,11 @@ data:
             parsed = _safe_json(body)
             if status != 200 or not isinstance(parsed, dict):
                 return None
-            if "labels" not in parsed:
-                return None
-            raw_labels = parsed.get("labels") or []
+            # OPS-76 (review P2 #1/#4) : type STRICT avant tout défaut — l'ancien
+            # `parsed.get("labels") or []` transformait un `null` en « labels
+            # vides » (fail-OPEN silencieux). Toute valeur non-liste est INCONNUE
+            # -> None ; la clé absente l'est aussi (get -> None).
+            raw_labels = parsed.get("labels")
             if not isinstance(raw_labels, list):
                 return None
             names = [
