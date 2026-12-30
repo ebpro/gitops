@@ -17,6 +17,16 @@ Post-synthesis addendum (same branch): the live failurePolicy/validationActions 
 E1/E6 closes the single evidence gap flagged by the final synthesis stress-test — an
 already-correct assertion that lacked a quoted block; no claim changed.
 
+Revision 4 (post-delivery addendum, human-directed probes 2026-12-30): (a) `verify-qms-images`
+provenance probed to exhaustion — no artifact exists in any git repo, GitHub-wide code search,
+or local agent-session storage (E1 addendum); the applier is NOT attributable. (b) The upstream
+issue-search flagged as human-gated was run by the lead (human-approved "just check it
+yourself"): the status-conflict class has a merged upstream fix (kyverno/kyverno#15754,
+milestone 1.19.0) that is **provably NOT in the running v1.18.2**, and open issue
+kyverno/kyverno#19513 matches the `policy not evaluated` shape (§ Upstream status).
+(c) Recommendation #4 executed — restart-pattern ticket filed as **OPS-83**. No verdict,
+classification, or existing claim changed.
+
 ## Verdict (classification)
 
 Both symptoms reported in OPS-79 are **kyverno-side** (Kyverno v1.18.2 runtime behaviour),
@@ -98,6 +108,32 @@ $ kubectl get imagevalidatingpolicies.policies.kyverno.io verify-qms-images veri
 verify-qms-images: failurePolicy=Ignore | validationActions=["Audit"] | evaluation=
 verify-arc-runner-images: failurePolicy=Ignore | validationActions=["Audit"] | evaluation=
 ```
+
+Provenance probes (revision 4, read-only; honest negative — the applier is NOT attributable
+from available evidence):
+
+```
+$ kubectl get ivpol verify-qms-images -o json   # annotation inventory
+labels: null
+annotation keys: [argocd.argoproj.io/sync-wave, kubectl.kubernetes.io/last-applied-configuration,
+                  policies.kyverno.io/description, policies.kyverno.io/subject]
+# last-applied-configuration present => client-side `kubectl apply` (consistent with the
+# managedFields manager kubectl-client-side-apply). It carries argocd.argoproj.io/sync-wave: "0"
+# — the applier mimicked GitOps conventions — and a description citing the ebpro/ci-actions
+# `image-publish-and-gate` workflow and the quarkus-microservices/signatures repository.
+
+$ gh search code "verify-qms-images" --limit 20                 # => 0 matches (GitHub-wide)
+$ gh search code "quarkus-microservices/signatures" --limit 10  # => 0 matches
+$ gh search code "ImageValidatingPolicy" --owner ebpro          # => ONLY our own gitops artifacts
+                                                                #   (kubernetes/arc manifest, README,
+                                                                #    helm values comment)
+$ grep -rl "verify-qms-images" ~/.local/share/opencode          # => 0 matches (local agent-session
+                                                                #   storage: no session here created it)
+```
+
+Conclusion: a one-shot manual `kubectl apply` by an actor knowledgeable about the QMS CI
+chain, leaving **no artifact anywhere** (no git commit, no GitHub code, no local session
+record). Recommendation #2 stands unchanged (GitOps adoption or human-executed deletion).
 
 ### E2 — conflict loop targets `verify-qms-images`; rate is time-varying
 
@@ -274,9 +310,10 @@ policy; it is not itself an anomaly.
 
 ## Upstream status (research/scout, 2026-12-30)
 
-Scout (`ses_d3880bd72ffe1x8NiVxrih2wKO`) checked kyverno/kyverno upstream. Honest bottom
-line: **mechanism CONFIRMED from upstream source; filed-issue status NOT FOUND** — the
-scout environment has no GitHub issue-search tooling and refused to fabricate issue links.
+Scout (`ses_d3880bd72ffe1x8NiVxrih2wKO`) confirmed the mechanism from upstream source; the
+scout environment had no issue-search tooling and refused to fabricate links. **Revision 4
+(human-approved "just check it yourself"): the lead ran the issue-search via the GitHub API
+on 2026-12-30** — the results below supersede the scout's "NOT FOUND" for the conflict class.
 
 - **Dual status-writer + conflict-retry contract — CONFIRMED** (verbatim,
   `pkg/controllers/AGENTS.md`): "Generation and policy-status controllers both update CEL
@@ -295,10 +332,33 @@ scout environment has no GitHub issue-search tooling and refused to fabricate is
   scan-scheduler/reports-controller emission path is only medium-confidence — hypothesis,
   validate in a non-production window before relying on it.
   https://github.com/kyverno/website/blob/main/src/content/blog/announcing-kyverno-release-1.18/index.md
-- **Filed issues for either symptom: NOT FOUND** (tooling gap). 1.18.3/1.19 release notes
-  not locatable either. A human issue-search is the cheapest closure:
-  `repo:kyverno/kyverno "Resource Passed" empty`, `scanScheduler namespaceSelector ignored`,
-  `ImageValidatingPolicy status conflict loop`.
+- **Conflict class — upstream fix FOUND, provably absent from v1.18.2** (revision 4, GitHub
+  API): kyverno/kyverno#15126 "[Bug] Operation cannot be fulfilled" (closed 2026-05-05) is
+  the exact symptom on ImageValidatingPolicy status updates; the fix is
+  kyverno/kyverno#15754 "fix: retry on conflict when updating policy status" (merged to
+  `main` 2026-05-05, modifies `pkg/controllers/policystatus/controller.go`, milestone
+  **Kyverno Release 1.19.0**). Three independent signals it is NOT in the running v1.18.2:
+  (1) milestone 1.19.0 is unreleased as of 2026-12-30 (latest release v1.18.2, published
+  2026-07-10); (2) compare API `v1.18.2...7b31196` = `diverged` — the merge commit is not an
+  ancestor of the tag; (3) `controller.go` at tag v1.18.2 contains no retry/conflict logic.
+  ⇒ the observed conflict loop is a **known upstream bug fixed after 1.18.2**; clean closure
+  = upgrade to Kyverno >= 1.19.0 when released.
+  https://github.com/kyverno/kyverno/issues/15126 —
+  https://github.com/kyverno/kyverno/pull/15754
+- **`policy not evaluated` shape — closest open match FOUND** (revision 4):
+  kyverno/kyverno#19513 (OPEN, filed 2026-12-30T15:43:43Z under account `emmanuelbruno`,
+  label `triage`): "ImageValidatingPolicy (v1.18.2): image verification never completes …
+  synthesized failing 'policy not evaluated' rule" on self-hosted K3s v1.36.4 — same Kyverno
+  version, same cluster family, and its body quotes the policy name `verify-arc-runner-images`
+  plus the exact `policy not evaluated` message observed x65 in our v2 snapshot. Its Deny-mode
+  CI freeze (~264 denials/3h) is the **OPS-78 bucket** — kept separate per ticket scoping.
+  Relevance to OPS-79: strongest available upstream anchor for the
+  verification-never-completes class; whether it explains the empty-template pass events is
+  NOT established. https://github.com/kyverno/kyverno/issues/19513
+- **Pass-event template bug — still NO filed issue** (revision 4 searches): `"Resource Passed"`
+  (226 hits), `"policy not evaluated"` (57), scan+namespaceSelector (10) — top hits are
+  unrelated (VAP reports, CLI panics, verifyImages cache). The empty-template emission bug
+  remains unfiled; recommendation #3's filing offer stands.
 - Scout's discriminating experiment (independent of this doc's recommendations): bring
   `verify-qms-images` under git or remove it, then watch whether the conflict rate drops.
 
@@ -307,7 +367,7 @@ scout environment has no GitHub issue-search tooling and refused to fabricate is
 | Symptom | Side | Root cause (evidence level) |
 |---|---|---|
 | 69k truncated `PolicyViolation` events | **kyverno-side** | Scan path (`kyverno-scan` in reports-controller) emits `Resource Passed` events with a broken message template (`policy <name>/ :`), recorded across 39 namespaces for a policy pinned to `arc-runners`. Mechanism (selector ignored vs generic emission) = **hypothesis**; burst trigger (restarts vs 13:54:50Z `arc` sync/churn) = **not discriminated**. Upstream-bug candidate. |
-| `object has been modified` conflicts | **kyverno-side** + out-of-band artifact | No-op status rewrites of `verify-qms-images` (created outside GitOps 10:40:19Z) × in-process status-controller workers (single pod, ids 0/1/2) ⇒ intermittent optimistic-concurrency conflicts; rate time-varying (~6/min in window A's 5m08; 4 conflicts over window B's retained span). Self- vs peer-conflict not discriminated. |
+| `object has been modified` conflicts | **kyverno-side** + out-of-band artifact | No-op status rewrites of `verify-qms-images` (created outside GitOps 10:40:19Z) × in-process status-controller workers (single pod, ids 0/1/2) ⇒ intermittent optimistic-concurrency conflicts; rate time-varying (~6/min in window A's 5m08; 4 conflicts over window B's retained span). Self- vs peer-conflict not discriminated. Upstream fix for this class merged post-1.18.2 (kyverno/kyverno#15754, milestone 1.19.0 — not in the running version). |
 | ArgoCD / reconciler | **not implicated** | app `kyverno` Synced/Healthy since 08:22:59Z; app `arc` synced cleanly 13:54:50Z; `kubectl diff` clean; keycloak-reconciler unrelated to this object class. The kyverno container restart rounds remain **unexplained** (E4) — not attributable to ArgoCD, cause open. |
 
 ## Recommendations
@@ -323,15 +383,19 @@ scout environment has no GitHub issue-search tooling and refused to fabricate is
    sanctioned class for non-ArgoCD objects) — never an agent action; verify reachability of
    its audit consumers (QMS pipelines) first; do NOT touch `verify-arc-runner-images` or
    anything ArgoCD-managed.
-3. **Upstream** (human-gated): mechanism is source-confirmed, filed-issue status unknown
-   (§ Upstream status). A human GitHub issue-search is the cheapest closure; if filing, lead
-   with E3 (single-shape empty-template pass events across 39 namespaces) + E4 (unexplained
-   exit-0 restart rounds). Optional local mitigation to *evaluate* (not confirmed): the 1.18
-   `successEventActions` knob — scope over the scan path unverified.
-4. **New — restart pattern deserves its own ticket** (human): all three kyverno controllers
-   restart in ~10-minute cycles with exit 0 "Completed" at identical seconds, cause
-   unidentified (E4). This is a distinct anomaly from OPS-79's two symptoms and may be the
-   actual burst driver; it was NOT root-caused here.
+3. **Upstream** (issue-search DONE by lead 2026-12-30, human-approved; § Upstream status):
+   the conflict class is fixed by kyverno/kyverno#15754 (milestone 1.19.0, **not in the
+   running v1.18.2**) ⇒ clean closure = upgrade to Kyverno >= 1.19.0 when released (chart
+   3.8.2 pins 1.18.2; watch the 1.19.0 milestone). Open issue #19513 anchors the
+   verification-never-completes class. The pass-event template bug is still unfiled — if
+   filing, lead with E3 (single-shape empty-template pass events across 39 namespaces) + E4
+   (unexplained exit-0 restart rounds). Optional local mitigation to *evaluate* (not
+   confirmed): the 1.18 `successEventActions` knob — scope over the scan path unverified.
+4. **Restart pattern — TICKET FILED (OPS-83, 2026-12-30, human-approved "ok")**: all three
+   kyverno controllers restart in ~10-minute cycles with exit 0 "Completed" at identical
+   seconds, cause unidentified (E4). Distinct anomaly from OPS-79's two symptoms; may be the
+   actual burst driver; NOT root-caused here. OPS-83 carries the evidence pointers and
+   suggested read-only first probes.
 5. **Event-store hygiene** (optional): ~140k PolicyViolation events retained cluster-wide
    (oldest 2026-10-14); if etcd/event pressure matters, review the API-server event TTL —
    out of OPS-79 scope, noted only.
@@ -368,5 +432,7 @@ scout environment has no GitHub issue-search tooling and refused to fabricate is
   writes; only the qualitative "RV advances, payload byte-identical" claim stands (E5).
 - **Restart cause**: unidentified (E4); restartCount is cumulative and was never mapped to
   a window in any measurement.
-- **Upstream**: filed-issue status NOT FOUND (tooling gap); mechanism confirmed from source
-  only (§ Upstream status).
+- **Upstream** (updated revision 4): conflict-class fix located and proven absent from
+  v1.18.2 (#15754, milestone 1.19.0); #19513 open for the verification-never-completes
+  class; pass-event template bug still unfiled (§ Upstream status). Whether #19513's root
+  cause also explains our empty-template events is NOT established.
