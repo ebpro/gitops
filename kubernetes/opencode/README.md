@@ -278,7 +278,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 117 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 165 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 | `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
@@ -307,7 +307,22 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
    subPath) : ajouter un projet = un commit, aucun redeploy.
 4. Projet non routé → **HTTP 204 `unrouted`**, zéro appel réseau (ni Plane, ni
    opencode).
-5. Sinon : résolution machine → session (créée ou existante) → prompt → carte →
+5. **Filtre de dispatch (OPS-76)** — APRÈS la gate d'état (OPS-39, « unstarted »
+   uniquement) et la résolution uuid, AVANT tout travail machine/secrets/carte :
+   `GET /work-items/<uuid>/?expand=labels` lit labels **et** `description_html`
+   en **un** appel. Deux interdictions strictes, jamais de session, jamais de
+   worktree, jamais de carte, jamais de claim :
+   - label `kind:knowledge` ou `blocked:human-decision` (match **exact**,
+     la casse compte) → **204 `skip-label`** ;
+   - body sans les **5 champs canoniques** (`Objective`, `Strict Scope`,
+     `Anti-goals`, `DoD`, `Validation` — présence par colonne `Nom:` ou titre
+     `## Nom` / `<h2>Nom</h2>`, jamais par simple prose) → **204
+     `skip-contract`** ;
+   - lecture impossible (Plane HS, réponse illisible, clé `labels` absente) →
+     état INCONNU → **202 `gate-filter-unknown`**, jamais de fail-open : la
+     prohibition est stricte (« never dispatch »), le prochain évènement
+     retentera.
+6. Sinon : résolution machine → session (créée ou existante) → prompt → carte →
    mise sous veille.
 
 Réponses de `POST /plane` :
@@ -319,6 +334,9 @@ Réponses de `POST /plane` :
 | projet non routé (`_default: null`, `_disabled: true`) | 204 | `unrouted` |
 | jeton Plane absent du montage | 503 | `no-plane-token` |
 | uuid projet ou work-item indisponible | 202 | `no-uuid` |
+| filtre illisible (labels/body, OPS-76) | 202 | `gate-filter-unknown` |
+| label `kind:knowledge` / `blocked:human-decision` (OPS-76) | 204 | `skip-label` |
+| contrat 5 champs incomplet (OPS-76) | 204 | `skip-contract` |
 | machine sans URL connue | 202 | `unknown-machine` |
 | credential machine absent ou placeholder | 200 | `machine-not-configured` |
 | cap 3 dispatch/h atteint | 429 | `dispatch-cap` |
@@ -715,6 +733,9 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `event reçu delivery=… event=…` | évènement accepté (signature valide) |
 | `401 signature invalide (delivery=…)` | secret HMAC désaligné, ou en-tête absent |
 | `no-op : event non routé (project=… type=…)` | projet absent de `routes.json` (204) |
+| `skip OPS-76 : label interdit <label> (ticket <KEY>) -> pas de dispatch` | label interdit (204 `skip-label`) — aucun dispatch, aucun écrit |
+| `skip OPS-76 : contrat 5 champs incomplet (ticket <KEY>, manquants: …)` | body sans les 5 champs canoniques (204 `skip-contract`), champs manquants listés |
+| `no-op : filtre OPS-76 illisible (ticket <KEY>) -> ack 202` | lecture labels/body impossible (202 `gate-filter-unknown`) |
 | `create session <ses> (machine lsis-2, worktree <dir>) -> HTTP 201` | session créée dans le worktree isolé |
 | `projectID opencode introuvable pour <dir> … -> échec FORT (fail-closed OPS-26)` | projet absent du serveur opencode (502 `no-project-id`) |
 | `create worktree <KEY> -> HTTP <n> -> échec FORT (fail-closed OPS-26)` | création du worktree refusée (502 `no-worktree`) |
