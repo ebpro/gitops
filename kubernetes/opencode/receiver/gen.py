@@ -110,6 +110,16 @@ ROUTES = {
         "directory": "/home/bruno/compuscope",
         "agent": "orchestration/lead",
     },
+    # Projet Plane « REIA » (reia — board produit, PO Priscille / tech lead
+    # Emmanuel) -> clone lsis-2. Workspace Plane DÉDIÉ « immobilier » (hors
+    # ebpro) : le champ `workspace` de la route porte le workspace des appels
+    # Plane (commentaires/carte/claim/preuve) ; absent -> PLANE_WORKSPACE.
+    "915b83b8-f5ae-4e0a-967d-67ca51b42601": {
+        "machine": "lsis-2",
+        "directory": "/mnt/hdd/home/bruno/reia",
+        "agent": "orchestration/lead",
+        "workspace": "immobilier",
+    },
     "_default": None,
 }
 

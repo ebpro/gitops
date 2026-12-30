@@ -418,7 +418,8 @@ class SessionWatcher:
             LOG.error("planeApiToken absent -> carte finale non écrite (%s)",
                       _short(sid))
             return  # reste veillé : retry au tour suivant
-        plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+        plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"),
+                            workspace=ctx.get("workspace"))
         # OPS-70 : gate de complétion — la carte « terminé » et la
         # suppression du worktree n'émettent que sur PREUVE : work item ∈
         # {In Review, Done} (cf. COMPLETION_PROOF_STATES). Sans preuve, la
@@ -580,7 +581,8 @@ def _notify_plane_preserved(ctx: dict, logger, worktree_dir,
                 worktree_dir, ticket_key, reason,
             )
             return
-        plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+        plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"),
+                            workspace=ctx.get("workspace"))
         html_body = (
             "<p>Worktree préservé (garde OPS-58) — worktree preserved at "
             f"<code>{html.escape(str(worktree_dir))}</code> "
@@ -870,6 +872,42 @@ def verify_signature(secret: bytes, header_value, body: bytes) -> bool:
     return hmac.compare_digest(expected, header)
 
 
+WEBHOOK_SECRET_PREFIX = "planeWebhookSecret"
+
+
+def load_webhook_secrets(cfg: Config) -> list:
+    """OPS-87 : tous les secrets HMAC webhook acceptés. Le fichier primaire
+    (`WEBHOOK_SECRET_PATH`, webhook workspace `ebpro`) d'abord, puis tout
+    fichier `planeWebhookSecret*` du répertoire monté (ex.
+    `planeWebhookSecretImmobilier`, webhook du workspace `immobilier`).
+    Dédupliqué par contenu, ordre déterministe (primaire puis noms de fichiers
+    triés). Ne lève jamais, ne logge jamais le contenu. Répertoire absent ou
+    illisible -> seule la liste primaire (éventuellement vide -> le handler
+    répond 401, comportement inchangé)."""
+    secrets = []
+    primary = read_bytes_file(cfg.webhook_secret_path)
+    if primary:
+        secrets.append(primary)
+    try:
+        names = sorted(os.listdir(cfg.dispatch_dir))
+    except OSError:
+        return secrets
+    for name in names:
+        if not name.startswith(WEBHOOK_SECRET_PREFIX):
+            continue
+        val = read_bytes_file(os.path.join(cfg.dispatch_dir, name))
+        if val and val not in secrets:
+            secrets.append(val)
+    return secrets
+
+
+def verify_signature_any(secrets, header_value, body: bytes) -> bool:
+    """OPS-87 : la signature vaut si elle correspond à UN des secrets acceptés
+    (un webhook Plane par workspace, chacun avec son secret HMAC ; tous
+    POSTent sur la même URL receveur). Liste vide/None -> False (401)."""
+    return any(verify_signature(s, header_value, body) for s in (secrets or ()))
+
+
 # --------------------------------------------------------------------------- #
 # Table de routage (JSON, relue par event)                                     #
 # --------------------------------------------------------------------------- #
@@ -1064,10 +1102,14 @@ def basic_opencode(password: str) -> str:
 
 
 class PlaneClient:
-    def __init__(self, cfg: Config, transport, token: str):
+    def __init__(self, cfg: Config, transport, token: str, workspace=None):
         self.cfg = cfg
         self.t = transport
         self.token = token
+        # OPS-87 : workspace Plane PAR ROUTE (ex. REIA -> « immobilier »).
+        # Absent/None -> repli sur le workspace global PLANE_WORKSPACE
+        # (rétrocompatibilité des contextes de veille antérieurs, sans crash).
+        self.workspace = workspace or cfg.plane_workspace
 
     def _hdr(self):
         return {
@@ -1078,7 +1120,7 @@ class PlaneClient:
 
     def base(self, project_uuid, workitem_uuid):
         return (
-            f"{self.cfg.plane_api_base}/workspaces/{self.cfg.plane_workspace}"
+            f"{self.cfg.plane_api_base}/workspaces/{self.workspace}"
             f"/projects/{project_uuid}/work-items/{workitem_uuid}"
         )
 
@@ -1116,7 +1158,7 @@ class PlaneClient:
         Le webhook réel ne porte pas toujours `project_identifier` -> lookup.
         Tout échec (status != 200, corps non dict, exception) -> None."""
         url = (
-            f"{self.cfg.plane_api_base}/workspaces/{self.cfg.plane_workspace}"
+            f"{self.cfg.plane_api_base}/workspaces/{self.workspace}"
             f"/projects/{project_uuid}/"
         )
         try:
@@ -1221,7 +1263,7 @@ class PlaneClient:
         """Fallback quand `data.id` n'est pas un uuid : lookup par sequence_id
         (accepté « une lookup par event » par le contrat, section C)."""
         url = (
-            f"{self.cfg.plane_api_base}/workspaces/{self.cfg.plane_workspace}"
+            f"{self.cfg.plane_api_base}/workspaces/{self.workspace}"
             f"/projects/{project_uuid}/work-items/?sequence_id={sequence_id}"
         )
         status, body = self.t(url, "GET", self._hdr(), None, self.cfg.http_timeout)
@@ -1625,7 +1667,8 @@ def _proof_for_expiry(cfg, transport, ctx):
         token = read_bytes_file(cfg.plane_token_path)
         if not token:
             return False, None
-        plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+        plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"),
+                            workspace=ctx.get("workspace"))
         return completion_proof(plane, ctx.get("project_uuid"),
                                 ctx.get("wi_uuid"))
     except Exception as exc:  # noqa: BLE001 — fail-safe : pas de preuve
@@ -1985,12 +2028,17 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
     machine = str(route.get("machine"))
     directory = str(route.get("directory", ""))
     ticket_key = event.ticket_key(slug)
+    # OPS-87 : workspace Plane PAR ROUTE (défaut PLANE_WORKSPACE). REIA vit
+    # dans le workspace dédié « immobilier » -> toutes les lectures/écritures
+    # Plane (gate, card, claim, preuve, commentaires) passent par ce workspace.
+    workspace = str(route.get("workspace") or cfg.plane_workspace)
 
     token = read_bytes_file(cfg.plane_token_path)
     if not token:
         LOG.error("planeApiToken absent -> impossible d'écrire la card")
         return Result(503, "no-plane-token")
-    plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"))
+    plane = PlaneClient(cfg, transport, token.decode("utf-8", "replace"),
+                        workspace=workspace)
 
     # Work-item uuid : data.id sinon lookup par sequence_id.
     project_uuid = event.project_uuid
@@ -2170,7 +2218,8 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
             work_dir = worktree_dir  # le travail se fait DANS le worktree
             prompt_id = prompt_identity(ticket_key, event.sequence_id)
             prompt_text = _dispatch_prompt(ticket_key, work_dir, route, event,
-                                           code=resolved_code)
+                                           code=resolved_code,
+                                           workspace=workspace)
             title = session_title(
                 plane, project_uuid, wi_uuid, event.project_identifier,
                 event.sequence_id, event.name, ticket_key, code=resolved_code,
@@ -2218,7 +2267,7 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
                 session_id, machine, directory, ticket_key, project_uuid,
                 wi_uuid, base, password, cfg, transport, now,
                 project_id=project_id, worktree_dir=worktree_dir,
-                code=resolved_code,
+                code=resolved_code, workspace=workspace,
             ))
         else:
             # Self-heal AVANT le throttle : un event trop rapproché ne doit pas
@@ -2235,7 +2284,8 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
                         event.sequence_id, ticket_key,
                     )
                     prompt_text = _dispatch_prompt(ticket_key, directory, route,
-                                                   event, code=resolved_code)
+                                                   event, code=resolved_code,
+                                                   workspace=workspace)
                     if _deliver_prompt(oc, session_id, ticket_key, prompt_id,
                                        prompt_text):
                         prompted = True
@@ -2252,7 +2302,7 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
                             project_uuid, wi_uuid, base, password, cfg, transport,
                             now,
                             project_id=heal_pid, worktree_dir=heal_wt,
-                            code=resolved_code,
+                            code=resolved_code, workspace=workspace,
                         ))
                 # hm is None (état inconnu) -> rien, retry au prochain event.
             # Rate-limit des PATCH de card (>= 30 s entre deux updates d'une même
@@ -2344,13 +2394,17 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
 
 def _watch_ctx(session_id, machine, directory, ticket_key, project_uuid,
                wi_uuid, base_url, password, cfg, transport, now,
-               project_id=None, worktree_dir=None, code=None) -> dict:
+               project_id=None, worktree_dir=None, code=None,
+               workspace=None) -> dict:
     """Contexte de veille fin-de-session pour une session dispatchée. `password`
     n'est jamais loggé ni mis dans la carte (veille = même credential Basic que
     le dispatch, en mémoire seulement). `project_id`/`worktree_dir` (OPS-26) :
     cleanup du worktree isolé à l'outcome terminal ; absents sur le chemin
     self-heal d'une session ANTÉRIEURE à OPS-26 -> cleanup skip. `code` :
-    code humain du ticket, pour le nom de branche du cleanup manuel."""
+    code humain du ticket, pour le nom de branche du cleanup manuel.
+    `workspace` (OPS-87) : workspace Plane de la route pour les appels du
+    veilleur (card finale, preuve, notice OPS-58) ; absent/None -> repli sur
+    PLANE_WORKSPACE (contextes historiques sans cette clé)."""
     return {
         "session_id": session_id,
         "machine": machine,
@@ -2366,6 +2420,7 @@ def _watch_ctx(session_id, machine, directory, ticket_key, project_uuid,
         "project_id": project_id,
         "worktree_dir": worktree_dir,
         "code": code,
+        "workspace": workspace,
     }
 
 
@@ -2409,7 +2464,8 @@ def _deliver_prompt(oc: OpencodeClient, session_id: str, ticket_key: str,
     return False
 
 
-def _dispatch_prompt(ticket_key, directory, route, event, code=None) -> str:
+def _dispatch_prompt(ticket_key, directory, route, event, code=None,
+                     workspace=None) -> str:
     """Texte de la session headless : contexte le ticket, n'invente pas d'ordre
     au-delà de « prends en charge ce ticket dans ce dépôt ». L'agent lui-même
     relit le ticket sur Plane (session = worker, board = mémoire).
@@ -2419,15 +2475,19 @@ def _dispatch_prompt(ticket_key, directory, route, event, code=None) -> str:
     erreur le 2026-12-17) ni un fragment d'uuid projet tronqué. Sans `code`
     résolu, fallback ticket_key (univoque).
 
+    `workspace` (OPS-87) : le prompt nomme le workspace Plane de la route —
+    `immobilier` pour REIA, défaut `ebpro` (route ou paramètre absent).
+
     L'instruction de branche est resume-or-create (OPS-39 DoD #8) : un
     replay/self-heal ne meurt jamais sur une branche `agent/<code>` déjà
     créée (elle est reprise), et jamais d'écrasement forcé."""
     code = code or ticket_key
+    ws = str(workspace or (route or {}).get("workspace") or "ebpro")
     état = f", état « {event.state_name} »" if event.state_name else ""
     return (
         f"[dispatch] Ticket {code} — évènement Plane "
         f"« {event.event_type or 'update'} »{état}. Dépôt de travail : "
-        f"{directory}. Relis le ticket sur Plane (workspace ebpro), prends-le en "
+        f"{directory}. Relis le ticket sur Plane (workspace {ws}), prends-le en "
         f"charge et produis la preuve attendue ; le merge reste HITL (humain). "
         f"Isolation (OPS-26) : ce dépôt est un worktree git dédié à {code}, "
         f"posé en détaché sur origin/main. AVANT tout commit, crée ta branche : "
@@ -2541,9 +2601,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         body = self.rfile.read(length) if length > 0 else b""
-        secret = read_bytes_file(self.cfg.webhook_secret_path)
+        secrets = load_webhook_secrets(self.cfg)
         sig = self.headers.get("X-Plane-Signature")
-        if not verify_signature(secret, sig, body):
+        if not verify_signature_any(secrets, sig, body):
             # Log sobre : delivery id + event name seulement (contrat).
             LOG.warning("401 signature invalide (delivery=%s)",
                         self.headers.get("X-Plane-Delivery", "-"))

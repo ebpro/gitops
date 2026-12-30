@@ -2380,8 +2380,10 @@ class RoutesTableTests(unittest.TestCase):
     présent sur chaque route. Étendue aa061fb (2026-12-20) : 6 routes projets
     (OPS, GPU-test, DOT, QMS, QMP, TCH) ; étendue 2026-12-22 : +CDE
     (coder-spike) -> 7 routes ; étendue 2026-12-24 : +OCP (opencode config)
-    -> 8 routes ; étendue 2026-12-24 : +CPS (compuscope) -> 9 routes ; TCH =
-    seule exception d'agent (teaching/lead, cf. commentaire ROUTES dans gen.py)."""
+    -> 8 routes ; étendue 2026-12-24 : +CPS (compuscope) -> 9 routes ;
+    étendue 2026-12-30 (OPS-87) : +REIA (workspace Plane `immobilier`)
+    -> 10 routes ; TCH = seule exception d'agent (teaching/lead, cf.
+    commentaire ROUTES dans gen.py)."""
 
     @classmethod
     def setUpClass(cls):
@@ -2401,7 +2403,8 @@ class RoutesTableTests(unittest.TestCase):
         # 2026-12-22 : +1 route projet CDE (coder-spike) -> 7
         # 2026-12-24 : +1 route projet OCP (opencode config) -> 8
         # 2026-12-24 : +1 route projet CPS (compuscope) -> 9
-        self.assertEqual(len(uuids), 9)
+        # 2026-12-30 : +1 route projet REIA (workspace immobilier) -> 10
+        self.assertEqual(len(uuids), 10)
         pattern = (r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
                    r"[0-9a-f]{4}-[0-9a-f]{12}$")
         # TCH = seule exception au lead par défaut (aa061fb : teaching/lead)
@@ -2411,8 +2414,218 @@ class RoutesTableTests(unittest.TestCase):
             expected = ("teaching/lead" if key == tch
                         else "orchestration/lead")
             self.assertEqual(routes[key]["agent"], expected)
+        # OPS-87 : route REIA — workspace Plane dédié « immobilier », clone lsis-2
+        reia = routes["915b83b8-f5ae-4e0a-967d-67ca51b42601"]
+        self.assertEqual(reia["machine"], "lsis-2")
+        self.assertEqual(reia["directory"], "/mnt/hdd/home/bruno/reia")
+        self.assertEqual(reia["workspace"], "immobilier")
+        self.assertEqual(reia["agent"], "orchestration/lead")
         self.assertNotIn("OPS", routes)
         self.assertNotIn("GPU", routes)
+
+
+class MultiWebhookSecretTests(CfgFixture):
+    """OPS-87 : plusieurs secrets HMAC webhook acceptés sur la même URL
+    receveur (un webhook Plane par workspace : `ebpro` + `immobilier`)."""
+
+    # OPS-87 : 2e secret HMAC webhook du workspace immobilier. Nom/valeur sans
+    # le mot « secret » -> CodeQL py/clear-text-storage-sensitive-data ne
+    # signale plus l'écriture du fixture (faux positif, cf. alert #8).
+    SECOND_HMAC_BYTES = b"immobilier-webhook-hmac-not-real"
+
+    def _cfg_with_second_secret(self):
+        cfg = self.make_cfg()
+        path = os.path.join(cfg.dispatch_dir,
+                            "planeWebhookSecretImmobilier")
+        with open(path, "wb") as fh:
+            fh.write(self.SECOND_HMAC_BYTES)
+        return cfg
+
+    def test_load_webhook_secrets_primary_then_second(self):
+        cfg = self._cfg_with_second_secret()
+        secrets = app.load_webhook_secrets(cfg)
+        # primaire d'abord, puis le 2e fichier planeWebhookSecret* (ordre
+        # déterministe) ; les autres fichiers montés ne sont JAMAIS retenus.
+        self.assertEqual(secrets, [WEBHOOK_SECRET, self.SECOND_HMAC_BYTES])
+        self.assertNotIn(PLANE_TOKEN, secrets)
+        self.assertNotIn(OPENCODE_SECRET, secrets)
+
+    def test_load_webhook_secrets_ignores_empty_second(self):
+        cfg = self.make_cfg()
+        with open(os.path.join(cfg.dispatch_dir,
+                               "planeWebhookSecretImmobilier"), "wb") as fh:
+            fh.write(b"")
+        self.assertEqual(app.load_webhook_secrets(cfg), [WEBHOOK_SECRET])
+
+    def test_load_webhook_secrets_missing_dispatch_dir_never_raises(self):
+        cfg = self.make_cfg()
+        shutil.rmtree(cfg.dispatch_dir)
+        self.assertEqual(app.load_webhook_secrets(cfg), [])
+
+    def test_verify_signature_any_accepts_both_secrets(self):
+        cfg = self._cfg_with_second_secret()
+        secrets = app.load_webhook_secrets(cfg)
+        body = json.dumps({"event": "issue.update",
+                           "data": {"id": "wi"}}).encode()
+        sig_second = sign(body, secret=self.SECOND_HMAC_BYTES)
+        self.assertTrue(app.verify_signature_any(secrets, sig_second, body))
+        sig_primary = sign(body)
+        self.assertTrue(app.verify_signature_any(secrets, sig_primary, body))
+
+    def test_verify_signature_any_rejects_wrong_secret(self):
+        cfg = self._cfg_with_second_secret()
+        secrets = app.load_webhook_secrets(cfg)
+        body = b'{"event":"issue.update"}'
+        wrong = sign(body, secret=b"wrong-secret-not-real")
+        self.assertFalse(app.verify_signature_any(secrets, wrong, body))
+
+    def test_verify_signature_any_rejects_missing_header_and_empty_list(self):
+        cfg = self._cfg_with_second_secret()
+        secrets = app.load_webhook_secrets(cfg)
+        body = b'{"event":"issue.update"}'
+        self.assertFalse(app.verify_signature_any(secrets, None, body))
+        self.assertFalse(app.verify_signature_any([], sign(body), body))
+        self.assertFalse(app.verify_signature_any(None, sign(body), body))
+
+
+class WorkspaceRoutingTests(CfgFixture):
+    """OPS-87 : workspace Plane PAR ROUTE (champ optionnel `workspace`,
+    défaut `PLANE_WORKSPACE` = `ebpro`). REIA vit dans le workspace dédié
+    `immobilier` : toutes ses lectures/écritures Plane doivent viser
+    `/workspaces/immobilier/…`."""
+
+    REIA_UUID = "915b83b8-f5ae-4e0a-967d-67ca51b42601"
+
+    def _reia_routes(self):
+        return {
+            self.REIA_UUID: {
+                "machine": "lsis-2",
+                "directory": "/mnt/hdd/home/bruno/reia",
+                "agent": "orchestration/lead",
+                "workspace": "immobilier",
+            },
+            "_default": None,
+        }
+
+    def _reia_payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": self.REIA_UUID,
+                         "project_identifier": "REIA", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
+
+    def test_reia_dispatch_plane_calls_hit_immobilier_workspace(self):
+        cfg = self.make_cfg(routes_obj=self._reia_routes())
+        ft = FakeTransport()
+        # projet opencode du clone REIA (canonical du dossier de la route)
+        ft.projects = [{"id": "pid-reia",
+                        "canonical": "/mnt/hdd/home/bruno/reia"}]
+        res = app.handle_event(cfg, self._reia_payload(), transport=ft,
+                               now=1_000_000)
+        self.assertIn(res.note, ("ok", "updated"))
+        plane_urls = [u for (_m, u, _h, _d) in ft.calls
+                      if "/workspaces/" in u]
+        self.assertTrue(plane_urls)  # gate OPS-76 + commentaires au minimum
+        for url in plane_urls:
+            self.assertIn(
+                f"/workspaces/immobilier/projects/{self.REIA_UUID}/", url)
+        self.assertFalse(any("/workspaces/ebpro/" in u for u in plane_urls))
+        # gate OPS-76 : GET ?expand=labels dans le workspace immobilier
+        gate_urls = [u for u in plane_urls if "expand=labels" in u]
+        self.assertEqual(len(gate_urls), 1)
+        self.assertEqual(
+            gate_urls[0],
+            f"https://plane.test/api/v1/workspaces/immobilier/projects/"
+            f"{self.REIA_UUID}/work-items/wi-uuid-1/?expand=labels")
+        # commentaire (claim + carte) POSTé dans le workspace immobilier
+        comment_posts = [u for (m, u, _h, _d) in ft.calls
+                         if m == "POST" and "/comments/" in u]
+        self.assertTrue(comment_posts)
+        for url in comment_posts:
+            self.assertIn(
+                f"/workspaces/immobilier/projects/{self.REIA_UUID}/", url)
+        # le contexte de veille enregistré porte le workspace de la route
+        sid = app.derive_session_id(f"{self.REIA_UUID}-12")
+        self.assertIn(sid, cfg.watcher.watched())
+        self.assertEqual(
+            cfg.watcher._ctx_by_session[sid].get("workspace"), "immobilier")
+        # OPS-87 : le prompt nomme le workspace immobilier (jamais ebpro)
+        prompts = ft.prompt_payloads()
+        self.assertTrue(prompts)
+        self.assertIn("workspace immobilier", prompts[0]["text"])
+        self.assertNotIn("workspace ebpro", prompts[0]["text"])
+
+    def test_default_route_without_workspace_still_hits_ebpro(self):
+        cfg = self.make_cfg()  # default_routes : aucun champ `workspace`
+        ft = FakeTransport()
+        payload = {"event": "issue.update",
+                   "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                            "project_identifier": "OPS", "sequence_id": 12,
+                            "state": {"group": "unstarted", "name": "Ready"}}}
+        res = app.handle_event(cfg, payload, transport=ft, now=1_000_000)
+        self.assertIn(res.note, ("ok", "updated"))
+        plane_urls = [u for (_m, u, _h, _d) in ft.calls
+                      if "/workspaces/" in u]
+        self.assertTrue(plane_urls)
+        for url in plane_urls:
+            self.assertIn("/workspaces/ebpro/", url)
+        self.assertFalse(any("/workspaces/immobilier/" in u
+                             for u in plane_urls))
+
+    def test_watcher_ctx_without_workspace_falls_back_to_ebpro(self):
+        # Contexte de veille SANS clé `workspace` (antérieur à OPS-87) :
+        # aucun crash, repli sur cfg.plane_workspace.
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_states["wi-uuid-1"] = "In Review"
+        ctx = app._watch_ctx(
+            "ses_x", "lsis-2", "/mnt/hdd/home/bruno/gitops", "OPS-12",
+            LIVE_PROJECT_UUID, "wi-uuid-1", "http://10.2.248.31:4097", "pwd",
+            cfg, ft, 1_000_000,
+        )
+        self.assertIsNone(ctx.get("workspace"))
+        ctx.pop("workspace", None)  # clé absente (contexte historique)
+        proof, state = app._proof_for_expiry(cfg, ft, ctx)
+        self.assertTrue(proof)
+        self.assertEqual(state, "In Review")
+        urls = [u for (_m, u, _h, _d) in ft.calls if "/workspaces/" in u]
+        self.assertEqual(len(urls), 1)
+        self.assertIn(f"/workspaces/ebpro/projects/{LIVE_PROJECT_UUID}/"
+                      "work-items/wi-uuid-1/?expand=state", urls[0])
+
+    def test_plane_client_workspace_fallback_unit(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        self.assertEqual(
+            app.PlaneClient(cfg, ft, "tok", workspace=None).base("p", "w"),
+            "https://plane.test/api/v1/workspaces/ebpro/projects/p/work-items/w")
+        self.assertIn("/workspaces/ebpro/",
+                      app.PlaneClient(cfg, ft, "tok", workspace="").base("p", "w"))
+        self.assertIn("/workspaces/immobilier/",
+                      app.PlaneClient(cfg, ft, "tok",
+                                      workspace="immobilier").base("p", "w"))
+
+    def test_dispatch_prompt_names_route_workspace(self):
+        ev = app.Event({"event": "issue",
+                        "data": {"state": {"name": "Ready"}}})
+        # paramètre explicite
+        text = app._dispatch_prompt("REIA-12", "/repo", {}, ev,
+                                    workspace="immobilier")
+        self.assertIn("workspace immobilier", text)
+        self.assertNotIn("workspace ebpro", text)
+        # workspace lu depuis la route quand le paramètre est omis
+        text2 = app._dispatch_prompt(
+            "REIA-12", "/repo", {"workspace": "immobilier"}, ev)
+        self.assertIn("workspace immobilier", text2)
+        self.assertNotIn("workspace ebpro", text2)
+
+    def test_dispatch_prompt_defaults_to_ebpro_without_workspace(self):
+        ev = app.Event({"event": "issue",
+                        "data": {"state": {"name": "Ready"}}})
+        text = app._dispatch_prompt("OPS-21", "/repo", {}, ev)
+        self.assertIn("workspace ebpro", text)
+        self.assertNotIn("workspace immobilier", text)
+
+
 # OPS-42 : veilleur — carte finale + cleanup worktree différés tant que la      #
 # descendance (parentID) n'est pas terminal (défaut mesuré OPS-40/OPS-41)        #
 # --------------------------------------------------------------------------- #

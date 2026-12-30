@@ -278,16 +278,17 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 165 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 175 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 | `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
 
 1. Plane (ns `plane`) POSTe sur
-   `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. Le webhook
-   est **workspace-wide** (workspace `ebpro`, famille « Work items ») : il couvre
-   tous les projets du workspace, le filtrage est fait par le receveur, pas par
-   Plane.
+   `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. Un webhook
+   **workspace-wide** existe **par workspace Plane** (OPS-87) : celui d'`ebpro`
+   et celui d'`immobilier` (projet REIA) postent sur la **même** URL receveur,
+   chacun avec son propre secret HMAC. Chaque webhook couvre tous les projets
+   de son workspace, le filtrage est fait par le receveur, pas par Plane.
 
    > **Côté Plane, cette URL de cluster doit figurer dans
    > `WEBHOOK_ALLOWED_HOSTS`** (garde SSRF de Plane : une URL qui résout une IP
@@ -300,9 +301,13 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 2. **Signature** : `X-Plane-Signature` = `hex(hmac_sha256(secret, corps))`,
    vérifiée sur les **octets bruts** du corps (jamais sur une re-sérialisation :
    un réordonnancement de clés change le digest) en comparaison à temps constant
-   (`verify_signature`, `app.py` L284-293). Le secret est lu dans
-   `/etc/opencode-dispatch/planeWebhookSecret`. Signature absente, malformée ou
-   fausse → **401 `invalid signature`**, log sobre (delivery id seulement).
+   (`verify_signature` / `verify_signature_any`, `app.py`). **Multi-secret
+   (OPS-87)** : la signature est acceptée si elle correspond à **n'importe
+   quel** fichier `planeWebhookSecret*` du répertoire monté
+   (`load_webhook_secrets`) — le primaire `/etc/opencode-dispatch/planeWebhookSecret`
+   (workspace `ebpro`) et le 2e `planeWebhookSecretImmobilier` (workspace
+   `immobilier`, projet REIA). Signature absente, malformée ou fausse → **401
+   `invalid signature`**, log sobre (delivery id seulement).
 3. `routes.json` est **relue à chaque évènement** (montage répertoire, pas
    subPath) : ajouter un projet = un commit, aucun redeploy.
 4. Projet non routé → **HTTP 204 `unrouted`**, zéro appel réseau (ni Plane, ni
@@ -389,6 +394,11 @@ kubectl -n opencode get endpoints opencode-receiver
   ne déclenche que s'il porte une `machine`).
 - **`"_disabled": true`** = circuit global : aucun dispatch, quel que soit le
   projet.
+- **`workspace` (optionnel, OPS-87)** = workspace Plane des appels API de la
+  route (gate OPS-76, commentaires/carte, claim, preuves, lookups). Absent →
+  défaut `PLANE_WORKSPACE` (`ebpro`). Cas REIA (uuid
+  `915b83b8-f5ae-4e0a-967d-67ca51b42601`) : `"workspace": "immobilier"`, clone
+  `lsis-2` `/mnt/hdd/home/bruno/reia`.
 - **`"_machines"`** = override optionnel de la table machine→URL (toléré, pas
   requis).
 - **Table machine→URL statique, dans le code** (`resolve_machine_base`,
@@ -417,7 +427,8 @@ clé** : le nom du fichier est le nom de clé que lit `app.py`.
 |---|---|---|
 | `pod`, `lsis-1`, `lsis-2`, `pcgpu` | `secret/opencode/dispatch`, property homonyme | mot de passe du `opencode serve` de chaque machine (Basic `opencode:<mdp>`) |
 | `planeApiToken` | `secret/plane` → `leadApiToken` | écriture de la carte (en-tête `X-Api-Key`, surface `/api/v1/`) |
-| `planeWebhookSecret` | `secret/opencode/dispatch` → `planeWebhookSecret`, **`optional: true`** | vérification HMAC des webhooks |
+| `planeWebhookSecret` | `secret/opencode/dispatch` → `planeWebhookSecret`, **`optional: true`** | vérification HMAC des webhooks (workspace `ebpro`) |
+| `planeWebhookSecretImmobilier` | `secret/opencode/dispatch` → `planeWebhookSecretImmobilier` (seedé 2026-12-30) | 2e secret HMAC — webhook du workspace `immobilier` (REIA) ; lu par le glob `planeWebhookSecret*` de `app.py` |
 
 - **Relecture par requête** : chaque lecture est un `open()` sur le fichier monté
   (`read_bytes_file`, `app.py` L253-261) → une rotation posée dans Vault est
@@ -791,9 +802,10 @@ suivant du ticket recrée alors la session avec le même id dérivé.
    échoue (Plane indisponible), la session sort quand même du registre et la
    carte reste figée. Seule l'absence du jeton Plane (`planeApiToken absent`) est
    ré-essayée au tour suivant.
-4. **Webhook workspace-wide** : tous les projets de `ebpro` arrivent ici ; le
-   filtrage est `routes.json` (204 `unrouted` par évènement non routé) — le
-   webhook ne peut pas être rétréci à un seul projet.
+4. **Webhooks workspace-wide** (un par workspace Plane, OPS-87) : `ebpro` et
+   `immobilier` postent sur la même URL receveur ; tous les projets de chaque
+   workspace arrivent ici ; le filtrage est `routes.json` (204 `unrouted` par
+   évènement non routé) — un webhook ne peut pas être rétréci à un seul projet.
 5. **Panne des métadonnées Plane** (lookup projet / work-item) : le prompt et le
    titre retombent sur le `ticket_key` complet (ex. `OPS-21`) — le dispatch reste
    valide, seul le titre est moins parlant.
