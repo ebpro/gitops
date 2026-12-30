@@ -52,7 +52,7 @@ jobs:
           enc=${enc//=/%3D}
           txn="ops69-probe-$(date +%s%N)"
           resp=$(curl -sS --connect-timeout 5 --max-time 20 -w '\n%{http_code}' \
-            -X POST \
+            -X PUT \
             -H "Authorization: Bearer $MATRIX_FAMILLE_TOKEN" \
             -H 'Content-Type: application/json' \
             -d '{"msgtype":"m.text","body":"OPS-69 reachability probe - ebpro-org CI runner -> matrix.famillebruno.net:8443 OK (matrix notification plumbing)"}' \
