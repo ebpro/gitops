@@ -13,6 +13,10 @@ figures: 14h–53,572, 15:00–15:13–15,583, early–670; sum = 69,825 = that 
 count exactly). Revision 2 had addressed all first-review findings; revision 3 changes are
 arithmetic/wording only — no verdict, classification, or substantive claim changed.
 
+Post-synthesis addendum (same branch): the live failurePolicy/validationActions measurement now quoted in
+E1/E6 closes the single evidence gap flagged by the final synthesis stress-test — an
+already-correct assertion that lacked a quoted block; no claim changed.
+
 ## Verdict (classification)
 
 Both symptoms reported in OPS-79 are **kyverno-side** (Kyverno v1.18.2 runtime behaviour),
@@ -39,8 +43,9 @@ reconciler-side:
    optimistic-concurrency conflicts on it — rate time-varying: ~6/min in the 15:02–15:07Z
    window (31 conflicts / 5m08), then 4 conflicts over the entire retained-log span after
    15:13:25Z (window B; no per-minute denominator preserved for it — E2).
-   Self-conflict vs peer-conflict is not discriminated. Audit-only + failurePolicy=Ignore ⇒
-   log/CPU noise, no functional blockage.
+   Self-conflict vs peer-conflict is not discriminated. Audit-only + failurePolicy=Ignore
+   (both fields measured live on both policies — E1/E6) ⇒ log/CPU noise, no functional
+   blockage.
 3. **`verify-arc-runner-images` itself is clean**: live spec == git HEAD (`kubectl diff`
    exit 0), namespaceSelector intact, `validationActions: [Audit]`. The ArgoCD app `arc`
    (path `kubernetes/arc`) synced it at 13:54:49→50Z Succeeded; the app `kyverno` has been
@@ -84,6 +89,15 @@ $ ls kubernetes/arc/ | grep -i qms
 Spec: Audit, **no namespaceSelector (cluster-wide)**, glob
 `harbor.ebruno.fr/quarkus-microservices/ms-*`, large `status.autogen` block (kinds:
 `cronjobs`, `defaults`).
+
+Enforcement fields re-measured 2026-12-30 (read-only; closes the synthesis-flagged gap
+where the verdict's "failurePolicy=Ignore" clause was asserted without a quoted block):
+
+```
+$ kubectl get imagevalidatingpolicies.policies.kyverno.io verify-qms-images verify-arc-runner-images -o jsonpath='{range .items[*]}{.metadata.name}: failurePolicy={.spec.failurePolicy} | validationActions={.spec.validationActions} | evaluation={.spec.evaluation}{"\n"}{end}'
+verify-qms-images: failurePolicy=Ignore | validationActions=["Audit"] | evaluation=
+verify-arc-runner-images: failurePolicy=Ignore | validationActions=["Audit"] | evaluation=
+```
 
 ### E2 — conflict loop targets `verify-qms-images`; rate is time-varying
 
@@ -250,6 +264,9 @@ kubectl diff clean vs c5090d7 ("OPS-77: re-pin ARC runner image to signed sha256
 managedFields: argocd-controller Apply on spec @13:54:50Z + kyverno Update on STATUS SUBRESOURCE ONLY
 @2026-12-29T21:57:40Z  → the "two writers" pattern is the standard spec/status split, not a rogue writer.
 ```
+
+Re-measured 2026-12-30 (read-only, same probe as E1): `spec.failurePolicy = "Ignore"` on this
+policy as well — the Audit+Ignore harm-boundedness claim (rec 1) is measured on BOTH policies.
 
 Note: the IVPOL "two writers in managedFields" observation in the ticket is the normal
 Kubernetes controller pattern (spec owner ≠ status subresource owner), present on every
