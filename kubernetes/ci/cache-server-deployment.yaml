@@ -7,9 +7,12 @@ metadata:
     app.kubernetes.io/name: cache-server
     app.kubernetes.io/instance: cache-server
 spec:
-  replicas: 1
+  replicas: 2
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: cache-server
@@ -17,21 +20,44 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: "434240b675a7"
-        # OPS-62 (2026-12-21) — restart trigger for the ConfigMap change
-        # (OIDC issuer pin + CACHE_MAX_SIZE_BYTES cap). The cache-server
-        # consumes its config via envFrom at pod start only; an ArgoCD-synced
-        # ConfigMap edit does NOT restart running pods, so bumping the
-        # pod-template hash forces the rollout. Strategy is Recreate
-        # (single replica): expect seconds-to-minutes downtime. Currently
-        # inert — the actions-cache bucket holds 0 objects — so zero user
-        # impact. Value = sha256 of cache-server-configmap.yaml, first 12
-        # hex (llm-gateway convention); recompute on every ConfigMap edit.
+        checksum/config: "44728e37ad12"
+        # OPS-62 (2026-12-21) — restart trigger for ConfigMap changes; re-bumped
+        # by OPS-72 (2026-12-30) for the sqlite -> PostgreSQL migration. The
+        # cache-server consumes its config via envFrom at pod start only; an
+        # ArgoCD-synced ConfigMap edit does NOT restart running pods, so bumping
+        # the pod-template hash forces the rollout. Since OPS-72 the strategy is
+        # RollingUpdate (2 replicas): zero-downtime rollout (maxUnavailable 0).
+        # Value = sha256 of cache-server-configmap.yaml, first 12 hex
+        # (llm-gateway convention); recompute on every ConfigMap edit.
       labels:
         app.kubernetes.io/name: cache-server
         app.kubernetes.io/instance: cache-server
     spec:
       automountServiceAccountToken: false
+      # OPS-72 — spread the 2 replicas across nodes (preferred, not required:
+      # a hard rule would leave the second replica Pending whenever the two
+      # eligible nodes cannot both host one — e.g. during maintenance).
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: cache-server
+                    app.kubernetes.io/instance: cache-server
+      # OPS-72 — lima-k3s-agent is tainted kubernetes.io/arch=arm64:NoSchedule
+      # (Kyverno node-arm64-arch-taint). Without this toleration both replicas
+      # stay pinned on compute-lsis-2 (the only untainted node) and the
+      # anti-affinity spread is illusory. Image is multi-arch (measured:
+      # docs/cache-server-resilience.md §2). Pattern:
+      # helm/releases/arc/arm-scale-set-values.yaml.
+      tolerations:
+        - key: "kubernetes.io/arch"
+          operator: "Equal"
+          value: "arm64"
+          effect: "NoSchedule"
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -65,6 +91,18 @@ spec:
                 secretKeyRef:
                   name: cache-server
                   key: MANAGEMENT_API_KEY
+            # OPS-72 — postgres credentials (ESO secret cache-server-db-credentials,
+            # Vault leaf postgresql/cache-server — HITL seeding prerequisite).
+            - name: DB_POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: cache-server-db-credentials
+                  key: username
+            - name: DB_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: cache-server-db-credentials
+                  key: password
           volumeMounts:
             - name: data
               mountPath: /data
@@ -100,8 +138,12 @@ spec:
               cpu: 500m
               memory: 512Mi
       volumes:
+        # OPS-72 — the PVC-backed data volume is gone (sqlite index retired with
+        # DB_DRIVER=postgres; cache-server-pvc.yaml removed, cache measured inert:
+        # 0 objects in Garage, 94 KB index — docs/cache-server-resilience.md §4B).
+        # /data stays a writable emptyDir: the container runs
+        # readOnlyRootFilesystem and the plan (§6 step 3) keeps the mount point.
         - name: data
-          persistentVolumeClaim:
-            claimName: cache-server-data
+          emptyDir: {}
         - name: tmp
           emptyDir: {}

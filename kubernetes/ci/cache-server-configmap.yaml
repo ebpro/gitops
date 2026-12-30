@@ -9,8 +9,20 @@ data:
   STORAGE_S3_SOCKET_TIMEOUT_MS: "10000"
   AWS_REGION: "garage"
   AWS_ENDPOINT_URL: "http://garage.garage.svc.cluster.local:3900"
-  DB_DRIVER: "sqlite"
-  DB_SQLITE_PATH: "/data/cache.db"
+  # OPS-72 (2026-12-30) — sqlite -> PostgreSQL (CNPG cache-server-db, ns ci):
+  # removes the pod/sqlite SPOF (single-writer index on an RWO node-pinned PVC)
+  # and enables 2-replica HA (upstream recipe: S3 + PostgreSQL = many replicas;
+  # storage is already S3/Garage). The server runs migrations on startup.
+  # DB_POSTGRES_USER / DB_POSTGRES_PASSWORD arrive via secretKeyRef on the ESO
+  # secret cache-server-db-credentials (Deployment) — Vault leaf
+  # secret/postgresql/cache-server is a HITL seeding prerequisite (see
+  # kubernetes/postgresql/cache-server-db.yaml). Discrete env vars, NOT
+  # DB_POSTGRES_URL: avoids the connection-string special-character encoding
+  # trap (AGENTS.md) for passwords with / @ # = : + ?.
+  DB_DRIVER: "postgres"
+  DB_POSTGRES_HOST: "cache-server-db-rw.ci.svc.cluster.local"
+  DB_POSTGRES_PORT: "5432"
+  DB_POSTGRES_DATABASE: "cacheserver"
   API_BASE_URL: "http://cache-server.ci.svc:3000"
   CACHE_CLEANUP_OLDER_THAN_DAYS: "90"
   ENABLE_DIRECT_DOWNLOADS: "false"
