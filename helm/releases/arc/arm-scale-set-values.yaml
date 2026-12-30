@@ -59,11 +59,14 @@ template:
       - name: harbor-node-pull
     containers:
       - name: runner
-        # 2026-12-29 OPS-1: re-pinned to sha256:c535a22d... (2026-12-26 falcondev-base
-        # build, tag sha-7fc1c15, runner 2.339.0 — replaces the 2026-10-14 build
-        # sha256:72ac7d9f... whose runner version is GitHub-deprecated: exit 7, ARC
-        # wedge, CI frozen 24h+). Legacy tag signature required by Kyverno 1.15.
-        image: harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:c535a22d855a764780b815e02f849c8d635ceda82d155af935ed993b6cdbde42
+        # 2026-12-30 OPS-77: re-pinned to sha256:c9a0665e... (2026-12-29 build of main
+        # a071748, tag sha-a071748, runner 2.339.0 — Dockerfile and digest-pinned
+        # falcondev base identical to the sha-7fc1c15 build; compare 7fc1c15..a071748
+        # touches only runner-image.yml). Signed at build time by the normal cosign
+        # keyless job (run 52532451534, refs/heads/main identity) in the legacy tag
+        # format Kyverno IVPOL reads — replaces sha256:c535a22d... (2026-12-26 build,
+        # tag sha-7fc1c15) whose signature required the resign-legacy workaround.
+        image: harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:c9a0665ef12c003edc400c93d7f1d6bd89559c5da5a2d4a9eafa62761e9d8b51
         command: ["/home/runner/run.sh"]
         env:
           # OPS-62 falcondev fork : le fork honore CUSTOM_ACTIONS_RESULTS_URL (ACTIONS_RESULTS_URL ignoré ; slash final obligatoire)

@@ -6,7 +6,7 @@
 # 1.15.0 -> 1.18.2 upgrade (chart 3.5.0 -> 3.8.2).
 #
 # WHY the migration is mandatory, not cosmetic:
-#   The keyless cosign re-signature of the pinned runner digest (legacy tag
+#   The keyless cosign re-signature of the runner digest pinned at the time (legacy tag
 #   format, `sha256-c535a22d....sig`, signed 2026-12-29) carries a Fulcio
 #   certificate chained through an intermediate CA. The classic cpol cosign
 #   verifier sets ONLY Fulcio roots (`fulcioroots.Get()`) in Kyverno 1.15 AND
