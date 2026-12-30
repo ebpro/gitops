@@ -1,0 +1,22 @@
+# PodDisruptionBudget for catalog-service dev (OPS-67 — first PDB in the
+# repo, authored fresh per ADR-024 D6).
+#
+# Choice: maxUnavailable: 1 with replicas: 1. A dev cell must not block node
+# drains (kubectl drain / runner-leave.sh) — minAvailable: 1 would forbid
+# voluntary eviction of the only replica. This PDB documents the intent at
+# dev; staging/prod cells will tighten it with their replica counts.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: catalog-service
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-service
+    app.kubernetes.io/part-of: qms
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: catalog-service

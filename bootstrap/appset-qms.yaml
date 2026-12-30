@@ -1,0 +1,66 @@
+# ADR-024 D1/D2 — per-tenant ApplicationSet for QMS (OPS-67).
+#
+# Mirrors bootstrap/appset-manifests.yaml (git directories generator,
+# finalizer resources-finalizer.argocd.argoproj.io, ESO ignoreDifferences,
+# automated prune/selfHeal, retry, syncOptions) with the tenant differences:
+#   - project: qms (NEVER `platform` — ADR-024 D1)
+#   - generator path glob: apps/qms/*/*  (one Application per <env>/<svc> cell)
+#   - destination namespace derived from the env segment: qms-<env>
+#     (dev -> qms-dev, staging -> qms-staging, prod -> qms-prod — the three
+#     namespaces allowlisted in the qms AppProject; NO wildcard)
+#   - the kyverno.io ignoreDifferences block is intentionally dropped: no
+#     Kyverno ClusterPolicy lives under the qms project (platform tier).
+#
+# Application name: qms-<env>-<svc> (e.g. qms-dev-catalog-service).
+# sync-wave 12 runs after bootstrap/appproject-qms.yaml (wave 0): the tenant
+# project must exist before the generated Applications reference it.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: qms-apps
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "12"
+spec:
+  generators:
+    - git:
+        repoURL: https://github.com/ebpro/gitops
+        revision: main
+        directories:
+          - path: apps/qms/*/*
+  template:
+    metadata:
+      name: 'qms-{{path[2]}}-{{path.basename}}'
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: qms
+      ignoreDifferences:
+        - group: external-secrets.io
+          kind: ExternalSecret
+          jqPathExpressions:
+            - '.spec.data[].remoteRef.conversionStrategy'
+            - '.spec.data[].remoteRef.decodingStrategy'
+            - '.spec.data[].remoteRef.metadataPolicy'
+            - '.spec.target.deletionPolicy'
+      source:
+        repoURL: https://github.com/ebpro/gitops
+        targetRevision: main
+        path: '{{path}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'qms-{{path[2]}}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        retry:
+          limit: 10
+          backoff:
+            duration: 5s
+            factor: 2
+            maxDuration: 1m
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+          - ApplyOutOfSyncOnly=true

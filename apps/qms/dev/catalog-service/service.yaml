@@ -1,0 +1,21 @@
+# ClusterIP Service for catalog-service (OPS-67) — consumed by the
+# ServiceMonitor (/q/metrics) and future in-cluster QMS consumers.
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-service
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-service
+    app.kubernetes.io/part-of: qms
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8080
+      protocol: TCP
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: catalog-service

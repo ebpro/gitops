@@ -1,0 +1,39 @@
+# ADR-024 D6 — per-cell CNPG cluster for catalog-service (dev, OPS-67).
+# Mirrors kubernetes/postgresql/open-webui-db.yaml (image pin, instances 1,
+# initdb database/owner, storageClass local-path, max_connections "200",
+# enableSuperuserAccess, resources).
+#
+# FOLLOW-UP (deliberate omission): the barmanObjectStore `backup` stanza is
+# NOT set for this dev cell — no garage backup credentials secret is in scope
+# of OPS-67. Backups for qms DB cells are a separate ticket.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: catalog-db
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-db
+    app.kubernetes.io/part-of: qms
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie
+  instances: 1
+  bootstrap:
+    initdb:
+      database: catalog_db
+      owner: catalog
+  storage:
+    size: 2Gi
+    storageClass: local-path
+  postgresql:
+    parameters:
+      max_connections: "200"
+  enableSuperuserAccess: true
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi

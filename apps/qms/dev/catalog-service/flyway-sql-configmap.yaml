@@ -1,0 +1,161 @@
+# Flyway SQL migrations for catalog-service (ADR-024 D6 / OPS-67).
+# Carried verbatim from the starter repo migration set (V1..V4). Mounted
+# into the catalog-service-flyway Job at /flyway/sql. A ConfigMap value
+# change requires re-running the Job (Jobs are immutable): see the
+# flyway-job.yaml note.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: catalog-service-flyway-sql
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-service
+    app.kubernetes.io/component: flyway
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+data:
+  V1__create_products_table.sql: |
+    -- Initial schema: Create Products table
+    CREATE TABLE products (
+        id BIGSERIAL PRIMARY KEY,
+        sku VARCHAR(100) UNIQUE NOT NULL,
+        name VARCHAR(255) NOT NULL,
+        price NUMERIC(19,2) NOT NULL,
+        stock INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+
+    -- Create indexes
+    CREATE INDEX idx_products_sku ON products(sku);
+    CREATE INDEX idx_products_stock ON products(stock);
+  V2__create_outbox_events.sql: |
+    -- Create sequence for outbox events
+    CREATE SEQUENCE outbox_events_seq START 1 INCREMENT 50;
+
+    -- Create Outbox Events Table for transactional event publishing
+    CREATE TABLE outbox_events (
+        id BIGINT PRIMARY KEY DEFAULT nextval('outbox_events_seq'),
+        event_type VARCHAR(255) NOT NULL,
+        aggregate_id VARCHAR(255) NOT NULL,
+        event_data TEXT NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        published_at TIMESTAMP,
+        processed BOOLEAN NOT NULL DEFAULT false,
+        CONSTRAINT uk_outbox_id UNIQUE (id)
+    );
+
+    -- Index for polling queries
+    CREATE INDEX idx_outbox_processed_created
+        ON outbox_events(processed, created_at);
+
+    -- Index for aggregate lookups
+    CREATE INDEX idx_outbox_aggregate_id
+        ON outbox_events(aggregate_id);
+  V3__migrate_products_id_bigserial_to_uuid.sql: |
+    -- ============================================================
+    -- V3: Conversion BIGSERIAL → UUID sur la table products
+    -- ============================================================
+    -- Contexte:
+    --   V1 a créé products.id en BIGSERIAL (BIGINT auto-incrémenté).
+    --   Le domaine et l'entité JPA (ProductEntity) utilisent UUID comme
+    --   identifiant, assigné côté application (pas côté DB).
+    --   Cette migration aligne le schéma DB sans perte de données.
+    --
+    -- Stratégie (zéro perte de données):
+    --   1. Ajouter une colonne UUID temporaire
+    --   2. Générer des UUID pour les lignes existantes
+    --   3. Mettre à jour outbox_events.aggregate_id (si numérique → nouveau UUID)
+    --   4. Permuter: supprimer l'ancienne PK BIGSERIAL, promouvoir la nouvelle
+    --   5. Recréer les index
+    --
+    -- Prérequis: PostgreSQL 13+ (gen_random_uuid() natif, sans extension)
+    -- ============================================================
+
+    -- ── ÉTAPE 1 : Colonne UUID temporaire ────────────────────────
+    ALTER TABLE products ADD COLUMN new_id UUID;
+
+    -- ── ÉTAPE 2 : Générer un UUID pour chaque ligne existante ────
+    --   NOTE : Les nouvelles insertions applicatives fourniront leur propre UUID.
+    --          Cette étape ne concerne que les lignes déjà présentes en base.
+    UPDATE products
+    SET new_id = gen_random_uuid();
+
+    -- ── ÉTAPE 3 : Mettre à jour outbox_events.aggregate_id ───────
+    --   Les événements publiés avant cette migration stockent l'ancien
+    --   identifiant numérique (BIGINT) sous forme de texte dans aggregate_id.
+    --   On les remplace par le nouvel UUID correspondant.
+    --   Les aggregate_id déjà en format UUID ne correspondent pas à
+    --   `p.id::TEXT` (entier), donc ils ne sont pas modifiés (sécurisé).
+    UPDATE outbox_events oe
+    SET    aggregate_id = p.new_id::TEXT
+    FROM   products p
+    WHERE  oe.aggregate_id = p.id::TEXT;
+
+    -- ── ÉTAPE 4 : Supprimer les index dépendants ─────────────────
+    DROP INDEX IF EXISTS idx_products_sku;
+    DROP INDEX IF EXISTS idx_products_stock;
+
+    -- ── ÉTAPE 5 : Supprimer l'ancienne clé primaire BIGSERIAL ────
+    --   DROP CONSTRAINT supprime la contrainte PK.
+    --   DROP COLUMN id supprime également la séquence products_id_seq
+    --   créée implicitement par BIGSERIAL.
+    ALTER TABLE products DROP CONSTRAINT products_pkey;
+    ALTER TABLE products DROP COLUMN id;
+
+    -- ── ÉTAPE 6 : Promouvoir new_id → id ─────────────────────────
+    ALTER TABLE products RENAME COLUMN new_id TO id;
+
+    -- NOT NULL obligatoire (l'application fournit toujours un UUID)
+    ALTER TABLE products ALTER COLUMN id SET NOT NULL;
+
+    -- Clé primaire sur la nouvelle colonne UUID
+    ALTER TABLE products ADD CONSTRAINT products_pkey PRIMARY KEY (id);
+
+    -- Pas de DEFAULT gen_random_uuid() : les UUID sont générés et
+    -- validés côté domaine (ProductId / UUID.randomUUID()), pas côté DB.
+    -- Cela évite des insertions silencieuses sans identifiant métier.
+
+    -- ── ÉTAPE 7 : Recréer les index ──────────────────────────────
+    CREATE INDEX idx_products_sku    ON products(sku);
+    CREATE INDEX idx_products_stock  ON products(stock);
+
+    -- ── VÉRIFICATION (commentaire de référence) ──────────────────
+    -- Après migration, le schéma attendu est :
+    --
+    --   \d products
+    --   Column    │ Type              │ Nullable
+    --   ──────────┼───────────────────┼──────────
+    --   id        │ uuid              │ not null   ← PK (assigné par l'app)
+    --   sku       │ varchar(100)      │ not null
+    --   name      │ varchar(255)      │ not null
+    --   price     │ numeric(19,2)     │ not null
+    --   stock     │ integer           │ not null
+    --   created_at│ timestamp         │
+    --   updated_at│ timestamp         │
+    --
+    -- La séquence products_id_seq n'existe plus.
+    --
+    -- ⚠ DETTE TECHNIQUE : ProductEntity.@Version (Long version) attend
+    --   une colonne `version BIGINT` absente du schéma depuis V1.
+    --   À corriger dans V4__add_products_version_column.sql :
+    --     ALTER TABLE products ADD COLUMN version BIGINT NOT NULL DEFAULT 0;
+
+
+  V4__add_products_version_column.sql: |
+    -- ============================================================
+    -- V4: Ajout de la colonne version pour l'optimistic locking JPA
+    -- ============================================================
+    -- Contexte:
+    --   ProductEntity déclare @Version private Long version.
+    --   Hibernate exige une colonne `version` dans la table products
+    --   pour le verrouillage optimiste (optimistic locking).
+    --   Cette colonne était absente depuis V1 → erreur de schéma.
+    --
+    -- Valeur initiale = 0 pour toutes les lignes existantes,
+    -- ce qui correspond à l'état "non modifié" attendu par Hibernate.
+    -- ============================================================
+
+    ALTER TABLE products
+        ADD COLUMN version BIGINT NOT NULL DEFAULT 0;
+

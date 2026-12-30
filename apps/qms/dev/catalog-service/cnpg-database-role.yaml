@@ -1,0 +1,24 @@
+# ADR-024 D6 — application role for catalog-db (OPS-67).
+# Mirrors kubernetes/postgresql/open-webui-dbrole.yaml. The password comes
+# from the ExternalSecret target secret `catalog-db-credentials` (keys
+# `username` / `password`, see db-external-secret.yaml).
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: catalog
+  namespace: qms-dev
+  labels:
+    app.kubernetes.io/name: catalog-db
+    app.kubernetes.io/part-of: qms
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  cluster:
+    name: catalog-db
+  comment: catalog-service application role (qms dev)
+  connectionLimit: -1
+  name: catalog
+  ensure: present
+  login: true
+  passwordSecret:
+    name: catalog-db-credentials

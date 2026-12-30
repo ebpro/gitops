@@ -1,0 +1,45 @@
+# ADR-024 D1/D2 — dedicated AppProject for the `qms` tenant (OPS-67).
+#
+# PLACEMENT DEVIATION: the ticket named infrastructure/argocd-project-qms.yaml,
+# but infrastructure/ is in NO ArgoCD sync chain (the root Application
+# `gitops-platform` in root-app.yaml syncs ONLY path `bootstrap`). Syncing
+# infrastructure/ wholesale would pull argocd-project-platform.yaml under
+# selfHeal and risk lima.yaml. The qms scaffolding therefore lives in
+# bootstrap/ (the only root-synced tier) so it is materialized by git and
+# NEVER by a hand `kubectl apply`.
+#
+# Restrictions (ADR-024 D1/D2):
+#   - sourceRepos is the single gitops repository — NO '*' (the platform
+#     AppProject's wildcard is NOT reused for a tenant project).
+#   - destinations are the three qms namespaces ONLY — NO wildcard namespace.
+#   - cluster-scoped rights are limited to Namespace (so the tenant can never
+#     create CRDs, ClusterRoles, webhooks, ...). No Kyverno ClusterPolicy lives
+#     under this project (platform tier — separate OPS ticket).
+#   - No `roles` wildcard policies (mirrors none of platform's role block on
+#     purpose; tenant RBAC is not in scope of OPS-67).
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: qms
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  description: >
+    QMS tenant applications (ADR-024). Scoped to the gitops repository and to
+    the qms-dev, qms-staging and qms-prod namespaces only.
+
+  sourceRepos:
+    - https://github.com/ebpro/gitops
+
+  destinations:
+    - namespace: qms-dev
+      server: https://kubernetes.default.svc
+    - namespace: qms-staging
+      server: https://kubernetes.default.svc
+    - namespace: qms-prod
+      server: https://kubernetes.default.svc
+
+  clusterResourceWhitelist:
+    - group: ''
+      kind: Namespace

@@ -1,0 +1,62 @@
+# ADR-024 D1/D2 — the three QMS tenant namespaces (OPS-67).
+#
+# Declared explicitly in git (same rationale as kubernetes/*/namespace.yaml):
+# an ApplicationSet with an empty spec.destination.namespace does NOT create the
+# namespace on ArgoCD v3.5.1. sync-wave "-1" guarantees creation before the
+# AppProject (wave 0) and the qms-apps ApplicationSet (wave 12) that target
+# them. They are cluster-scoped Namespace resources, allowed both by the root
+# project `platform` and by the qms AppProject's clusterResourceWhitelist.
+#
+# POD SECURITY (ADR-024 D6): this is the FIRST Pod Security Standards
+# "restricted" namespace in this repository. enforce=restricted means every
+# pod in these namespaces must satisfy the restricted profile (runAsNonRoot,
+# no privilege escalation, all capabilities dropped, seccompProfile
+# RuntimeDefault/Localhost, read-only root filesystem enforced by the cell
+# manifests per the D6 runtime contract).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: qms-dev
+  labels:
+    app.kubernetes.io/name: qms
+    app.kubernetes.io/part-of: qms
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: qms-staging
+  labels:
+    app.kubernetes.io/name: qms
+    app.kubernetes.io/part-of: qms
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: qms-prod
+  labels:
+    app.kubernetes.io/name: qms
+    app.kubernetes.io/part-of: qms
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
