@@ -1,15 +1,12 @@
-# Image pinned by immutable digest sha256:c9a0665ef12c003edc400c93d7f1d6bd89559c5da5a2d4a9eafa62761e9d8b51
-# (2026-12-30 OPS-77 re-pin: Harbor OCI-index digest of tag sha-a071748 = main
-# HEAD a071748 at build time, 2026-12-29 — falcondev base digest-pinned, GitHub
-# Actions runner 2.339.0, i.e. NOT deprecated; Dockerfile identical to the
-# sha-7fc1c15 build, compare 7fc1c15..a071748 touches only runner-image.yml).
-# Signed at build time by the normal cosign keyless job (run 52532451534,
-# refs/heads/main identity) in the legacy tag format Kyverno reads
-# (kyverno/kyverno#16664) — no resign-legacy workaround needed.
-# Replaces sha256:c535a22d... (2026-12-26 build, tag sha-7fc1c15, signature
-# written 2026-12-29 via the resign-legacy job) and, before that,
-# sha256:72ac7d9f... (2026-10-14 build, runner version deprecated ~2026-12-28:
-# fresh runners exit 7 → ARC Outdated-phase wedge, ci-gate frozen 24h+).
+# Image pinned by immutable digest sha256:2b22bf228ee130aae786e9c56aaf817808792da178aa5ca7a3775e2f0a73d161
+# (2026-12-30 OPS-62: tagged production build runner-v1.2.0 @ c5538ff, run
+# 52747571919 — 11/11 green incl. the async tag-verification gate fix. Image
+# content identical to the OPS-77 pin sha256:c9a0665e... (tag sha-a071748):
+# a071748..c5538ff touches only runner-image.yml and tests. Tag-build signature
+# (@refs/tags/runner-v1.2.0) re-signed by the resign-legacy job (run
+# 52799523456) under the refs/heads/main identity Kyverno IVPOL requires).
+# History: OPS-77 pin sha-a071748 (2026-12-29); sha256:c535a22d... (resign-legacy
+# workaround); sha256:72ac7d9f... (runner deprecated ~2026-12-28, exit-7 wedge).
 # The human-readable tags sha-7fc1c15 / sha-a071748 remain in git history.
 # imagePullPolicy IfNotPresent is safe with digest references.
 # No job-step container type declared: the vendored chart then renders the bare
@@ -53,10 +50,10 @@ template:
       - name: harbor-node-pull
     containers:
       - name: runner
-        # Signed main-branch build (run 52532451534, 2026-12-29, tag sha-a071748) —
-        # the agents toolchain ships from the main line. OPS-77 re-pin: pin == the
-        # digest the mutable channels (main/latest) resolve to.
-        image: harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:c9a0665ef12c003edc400c93d7f1d6bd89559c5da5a2d4a9eafa62761e9d8b51
+        # Signed production build (tagged runner-v1.2.0 @ c5538ff, run
+        # 52747571919; resign-legacy run 52799523456 re-signed it under the
+        # refs/heads/main identity) — OPS-62 pin, replaces the OPS-77 digest.
+        image: harbor.ebruno.fr/quarkus-microservices/quarkus-ci-runner@sha256:2b22bf228ee130aae786e9c56aaf817808792da178aa5ca7a3775e2f0a73d161
         imagePullPolicy: IfNotPresent
         command: ["/home/runner/run.sh"]
         env:
