@@ -131,6 +131,15 @@ spec:
       interval: 60s
       scrapeTimeout: 10s
 ---
+# Kyverno ServiceMonitors (OPS-80 root cause, measured 2026-12-30): chart 3.8.x
+# labels its Services per component (app.kubernetes.io/name =
+# kyverno-admission-controller / kyverno-background-controller /
+# kyverno-cleanup-controller — NO Service carries name=kyverno, and the old
+# "cleaner" component is now "cleanup-controller"), and names the metrics port
+# "metrics-port" (Service *-metrics, port 8000), never "metrics". The previous
+# hand-written selectors/ports matched nothing => zero targets => zero
+# kyverno_* series. jobLabel app.kubernetes.io/name => jobs are named after the
+# component labels below.
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -145,9 +154,9 @@ spec:
       - kyverno
   selector:
     matchLabels:
-      app.kubernetes.io/name: kyverno
+      app.kubernetes.io/name: kyverno-admission-controller
   endpoints:
-    - port: metrics
+    - port: metrics-port
       path: /metrics
       interval: 30s
       scrapeTimeout: 10s
@@ -155,7 +164,7 @@ spec:
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: kyverno-cleaner
+  name: kyverno-background-controller
   namespace: kyverno
   labels:
     release: kube-prometheus
@@ -166,9 +175,30 @@ spec:
       - kyverno
   selector:
     matchLabels:
-      app.kubernetes.io/name: kyverno-cleaner
+      app.kubernetes.io/name: kyverno-background-controller
   endpoints:
-    - port: metrics
+    - port: metrics-port
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kyverno-cleanup-controller
+  namespace: kyverno
+  labels:
+    release: kube-prometheus
+spec:
+  jobLabel: app.kubernetes.io/name
+  namespaceSelector:
+    matchNames:
+      - kyverno
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kyverno-cleanup-controller
+  endpoints:
+    - port: metrics-port
       path: /metrics
       interval: 30s
       scrapeTimeout: 10s
