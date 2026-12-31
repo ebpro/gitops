@@ -60,7 +60,7 @@ spec:
   endpoints:
     - port: metrics
       # [HYPOTHÈSE] chemin promhttp standard de Coder sur 2112 — à confirmer
-      # au premier scrape (Targets Prometheus : job `coder` / cible code 200).
+      # au premier scrape (Targets Prometheus : job `coder-metrics` / cible code 200).
       path: /metrics
       interval: 30s
       scrapeTimeout: 10s

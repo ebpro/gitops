@@ -26,7 +26,12 @@
 #      github.com + *.github.com (clone envbuilder), *.githubusercontent.com
 #      (objects/raw/pkg-containers), ghcr.io + *.ghcr.io (envbuilder pull),
 #      code-server.dev + *.code-server.dev (install code-server à chaque
-#      démarrage — quirk du module code-server). Ports 80/443 (redirections).
+#      démarrage — quirk du module code-server), docker.io (+ *.docker.io,
+#      index/auth/registry-1.docker.io, production.cloudflare.docker.com) —
+#      l'ENVBUILDER_FALLBACK_IMAGE du template est codercom/enterprise-base:ubuntu
+#      (docker.io) : sans ces FQDN, le default-deny tuerait le chemin de
+#      fallback d'envbuilder (filet de sécurité mort si le build devcontainer
+#      primary échoue). Ports 80/443 (redirections).
 #
 # NOTE DE VERIFICATION : les labels cibles sont établis depuis le GIT
 # (template main.tf + chart vendoré). La vérification live
@@ -93,6 +98,13 @@ spec:
         - matchPattern: "*.ghcr.io"
         - matchName: code-server.dev
         - matchPattern: "*.code-server.dev"
+        # docker.io : ENVBUILDER_FALLBACK_IMAGE du template = codercom/enterprise-base:ubuntu
+        # (docker.io) — fallback d'envbuilder si le build devcontainer primary échoue.
+        - matchName: index.docker.io
+        - matchPattern: "*.docker.io"
+        - matchName: registry-1.docker.io
+        - matchName: auth.docker.io
+        - matchName: production.cloudflare.docker.com
       toPorts:
         - ports:
             - port: "443"

@@ -427,7 +427,7 @@ Branche `agent/CDE-3-coder-hardening` (basée `origin/main`). Chaque artefact = 
 - **Endpoint** : `CODER_PROMETHEUS_ADDRESS` défaut **0.0.0.0:2112** (chart `templates/_coder.tpl`), mais l'endpoint ne vit QUE si `CODER_PROMETHEUS_ENABLE="true"` — le chart ne déclare le containerPort `prometheus-http` **2112** que dans ce cas (`_coder.tpl` l.113-123). D'où l'ajout de l'env dans `helm/releases/coder/values.yaml` + bump `?v=2` → **`?v=3`** dans `bootstrap/app-coder.yaml` (cache-buster ArgoCD).
 - **Manifeste** : Service `coder-metrics` (ns coder, ClusterIP, port `metrics` 2112 → targetPort 2112, selector = labels du pod chart `app.kubernetes.io/name: coder` + `instance: coder`) + ServiceMonitor `coder` (ns coder, label `release: kube-prometheus` — convention repo ; Prometheus a `serviceMonitorSelectorNilUsesHelmValues: false` → accepté) scrapant `/metrics` toutes les 30s (scrapeTimeout 10s).
 - **Non-exposition** : le port 2112 n'est PAS ajouté au Service public `coder` (IngressRoute ne route que le port 80).
-- **Chemin `/metrics`** : **[HYPOTHÈSE]** endpoint promhttp standard de Coder ; à confirmer au premier scrape (Prometheus Targets : job `coder` → 200).
+- **Chemin `/metrics`** : **[HYPOTHÈSE]** endpoint promhttp standard de Coder ; à confirmer au premier scrape (Prometheus Targets : job `coder-metrics` → 200).
 - **Effet au merge** : l'env modifie le pod template → rollout du Deployment `coder` (attendu).
 
 ### (C) Egress des pods workspace — `kubernetes/cilium/coder-workspace-egress.yaml`
@@ -437,7 +437,7 @@ Branche `agent/CDE-3-coder-hardening` (basée `origin/main`). Chaque artefact = 
   1. DNS vers `kube-dns` (ns `kube-system`, UDP/TCP 53, `rules.dns matchPattern: "*"` — requis pour peupler le cache `toFQDNs`) ;
   2. serveur coder in-cluster (pod `app.kubernetes.io/name: coder` ns coder, port **8080**) ;
   3. sortie publique `https://coder.ebruno.fr` = `CODER_AGENT_URL` : `toCIDR 10.2.248.31/32` port 443 (nœud `compute-lsis-2`, DNAT svclb→Traefik) + `toEndpoints traefik` ns `kube-system` ports 8443/443 — pattern repris de `kubernetes/cilium/ci-network-policies.yaml` (`woodpecker-pipeline-egress`) ;
-  4. FQDN internet : `github.com`, `*.github.com`, `*.githubusercontent.com`, `ghcr.io`, `*.ghcr.io`, `code-server.dev`, `*.code-server.dev`, ports 80/443 — clone envbuilder, pulls ghcr.io depuis le process envbuilder, install code-server à chaque démarrage (IPs GitHub rotatives → `toFQDNs` obligatoire).
+  4. FQDN internet : `github.com`, `*.github.com`, `*.githubusercontent.com`, `ghcr.io`, `*.ghcr.io`, `code-server.dev`, `*.code-server.dev`, et `docker.io` (`*.docker.io`, `index.docker.io`, `registry-1.docker.io`, `auth.docker.io`, `production.cloudflare.docker.com`) — ports 80/443 — clone envbuilder, pulls ghcr.io depuis le process envbuilder, install code-server à chaque démarrage (IPs GitHub rotatives → `toFQDNs` obligatoire) ; docker.io est ouvert pour le fallback envbuilder (`ENVBUILDER_FALLBACK_IMAGE` du template = `codercom/enterprise-base:ubuntu`, docker.io — sans ces FQDN le default-deny tuerait ce filet de sécurité).
 - **Écriture git-only** : pas d'apply ; une policy dont le selector ne matcherait aucun pod est inerte (échec sûr).
 - **Risque résiduel** : les labels cibles sont établis depuis le git (template + chart) ; la vérification live `kubectl get pods -n coder --show-labels` n'a pas pu être faite par l'agent (kubectl refusé) — à confirmer par l'humain avant merge. Un label de pod workspace non conforme rendrait la policy sans effet (pas de blocage réseau).
 
