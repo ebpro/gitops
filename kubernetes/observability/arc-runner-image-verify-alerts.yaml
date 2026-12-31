@@ -71,7 +71,7 @@ spec:
             severity: critical
           annotations:
             summary: "Échec de vérification de signature des images runners ARC (verify-arc-runner-images)"
-            description: "une évaluation de l'ImageValidatingPolicy verify-arc-runner-images a rendu result ∈ {fail,error,warn(ing)?} (_count>0 sur la série fraîche, lookback ~5m). Capteur qui aurait dû déclencher lors de la gelure CI du 2026-12-30 (Deny runtime-broken : « policy not evaluated », 264 dénis, EphemeralRunnerSets ai-review/arm-4xpkv/wwc8m, zéro pod runner créable). Vérifier : kubernetes/arc/kyverno-runner-image-verify.yaml (validationActions=[Audit] = l'état prouvé ; ne jamais re-pousser [Audit, Deny] sans test d'admission vert), les logs du pod kyverno-admission-controller (ns kyverno), et la signature de l'image runner re-pinnée. dashboard_url: https://grafana.ebruno.fr"
+            description: "une évaluation de l'ImageValidatingPolicy verify-arc-runner-images a rendu result ∈ {fail,error,warn(ing)?} (_count>0 sur la série fraîche, lookback ~5m). Capteur qui aurait dû déclencher lors de la gelure CI du 2026-12-30 (Deny runtime-broken : « policy not evaluated », 264 dénis, EphemeralRunnerSets ai-review/arm-4xpkv/wwc8m, zéro pod runner créable). Vérifier : kubernetes/arc/kyverno-runner-image-verify.yaml (validationActions=[Deny] depuis le flip OPS-90 2026-12-31, canary vert PR #120 ; revert d'urgence = 1 ligne [Deny]→[Audit]), les logs du pod kyverno-admission-controller (ns kyverno), et la signature de l'image runner re-pinnée. dashboard_url: https://grafana.ebruno.fr"
 
         - alert: KyvernoAdmissionControllerScrapeDown
           # Anti-silence idle-safe (OPS-81, classe OPS-80 « Kyverno not scraped ») :

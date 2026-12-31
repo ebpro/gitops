@@ -37,22 +37,30 @@
 # (no automatic pod imagePullSecrets, no cross-namespace lookup — chart/doc
 # "Known limitations"); the secret already lives in the kyverno namespace.
 #
-# STATE: Audit-only — EMERGENCY REVERT of the OPS-75 enforcement flip
-# (2026-12-30). Timeline: PR #95 = [Audit], the proven state. PR #99 shipped
-# [Audit, Enforce] — rejected by the API server at apply time (the IVPOL
-# validationActions enum is Deny/Audit/Warn; "Enforce" is legacy
-# ClusterPolicy vocabulary). PR #104 shipped [Audit, Deny] — schema-valid and
-# the sync went green, BUT at RUNTIME the Deny path denied EVERY new runner
-# pod with "Policy verify-arc-runner-images failed: policy not evaluated"
-# (arc-controller logs: 264 denials in 15 min, ALL EphemeralRunnerSets
-# affected: ai-review, arm-4xpkv, wwc8m) → the whole CI runner fleet froze
-# (zero runner pods creatable). Reverted to [Audit] — the only empirically
-# proven state. LESSON: the [Audit, Deny] combination is schema-valid but
-# runtime-broken on Kyverno 1.18.2; even a bare [Deny] is UNVERIFIED here —
-# any re-attempt of enforcement needs a proven-green admission test FIRST
-# (the OPS-1 evidence predates the Deny flip and does not cover it).
-# failurePolicy stays Ignore (fail-open). Re-pin rule unchanged: never flip
-# enforcement on the same change that upgrades Kyverno or re-signs.
+# STATE: Deny (ENFORCED) — OPS-90 flip (human-approved 2026-12-31,
+# canary-first path). Timeline: PR #95 = [Audit] (proven). PR #99
+# [Audit, Enforce] rejected at apply (IVPOL enum is Deny/Audit/Warn;
+# "Enforce" is legacy ClusterPolicy vocabulary). PR #104 [Audit, Deny] on
+# Kyverno 1.18.2 — runtime-broken: "policy not evaluated" denied EVERY
+# runner pod (264 denials/15 min, fleet freeze, kyverno/kyverno#19513).
+# Emergency revert #106 → [Audit]. Kyverno 1.19.2 (chart 3.9.2, #113) then
+# made the Deny class re-testable: OPS-90 canary (PR #120,
+# ivpol-canary-deny = mirror of this policy in bare [Deny], scoped to
+# namespace kyverno-ivpol-canary) proved GREEN on 2026-12-31 — signed
+# pinned digest ADMITTED (verification completes + passes under Deny),
+# fake digest DENIED with a genuine terminal error; the #19513
+# "policy not evaluated" class did NOT reproduce under 1.19.2.
+# This flip ships bare [Deny] — the exact canary-proven combination;
+# [Audit, Deny] (the 1.18.2 runtime-broken combo) is deliberately NOT
+# re-introduced.
+# CAVEAT (measured on the canary): under [Deny], an evaluation error
+# (registry 404, Rekor/TUF unreachable) becomes a DENIAL — failurePolicy:
+# Ignore covers webhook-level failures only, not evaluation errors. An
+# infra outage during runner-pod creation = temporary CI stall,
+# self-recovering via ARC retries (unlike the permanent 1.18.2 freeze).
+# failurePolicy stays Ignore. Re-pin rule unchanged: never flip enforcement
+# on the same change that upgrades Kyverno or re-signs. Emergency revert =
+# this file [Deny]→[Audit] (1 line).
 # =============================================================================
 apiVersion: policies.kyverno.io/v1
 kind: ImageValidatingPolicy
@@ -62,8 +70,8 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
     policies.kyverno.io/subject: Pod
     policies.kyverno.io/description: >-
-      Audit that every quarkus-ci-runner image used by a Pod in arc-runners
-      carries a cosign keyless signature whose Fulcio SAN is exactly the
+      Enforce (Deny) that every quarkus-ci-runner image used by a Pod in
+      arc-runners carries a cosign keyless signature whose Fulcio SAN is exactly the
       runner-image workflow of the ebpro/quarkus-ci-runner repository on the
       main branch (GitHub Actions OIDC identity), timestamped on public-good
       Rekor.
@@ -80,7 +88,7 @@ spec:
       enabled: false
   failurePolicy: Ignore
   validationActions:
-    - Audit
+    - Deny
   webhookConfiguration:
     timeoutSeconds: 30
   matchConstraints:
