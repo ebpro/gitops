@@ -1,0 +1,100 @@
+# Two containers, one pod, one Service (design §1):
+#   web   : nginx — static SPA on :8080 + /api/ reverse proxy to 127.0.0.1:8787
+#   proxy : node  — GET-only same-origin allowlist proxy to plane.ebruno.fr
+#
+# IMAGE TAGS ARE PLACEHOLDERS (REPLACE_SHORT_SHA) — the dependency ticket
+# (env-first token provider + Dockerfiles + Woodpecker image build to Harbor
+# bruno/plane-kanban-web / bruno/plane-kanban-proxy) had NOT merged as of
+# OPS-97 authoring: measured plane-kanban main @ 73679dd ships NO Dockerfile.
+# ArgoCD will render ImagePullBackOff until the images exist; flipping the
+# tag is a values-level edit in this file (no structural change needed).
+#
+# Probes (design §7 leaves them to the OPS lane at apply time):
+#   web   : readiness + liveness on :8080 — nginx listens on 0.0.0.0 and
+#           serves the SPA at / (200), probeable today.
+#   proxy : NONE — measured proxy/server.ts has no /healthz (only the GET
+#           allowlist routes) and binds 127.0.0.1 only, so neither a TCP
+#           probe (kubelet targets the pod IP) nor an HTTP probe can reach
+#           it. Deferred until the dependency ticket adds a health endpoint.
+#
+# securityContext (design §7, OPS lane): conservative — privilege-escalation
+# denied per container; runAsNonRoot/uid deliberately NOT forced because the
+# dependency images do not exist yet and their uid is unknown (forcing
+# runAsNonRoot against a root-based image would crash-loop the pod). Add the
+# pin when the dependency ticket fixes the image user.
+#
+# resources: OPS-lane judgment (design §7 draft omits them); small static
+# SPA + thin proxy, sized for the 2-node cluster.
+#
+# PLANE_WORKSPACE_SLUG: the proxy pins DEFAULT_WORKSPACE_SLUG='ebpro'
+# (proxy/server.ts) and reads no env override — no env var needed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plane-kanban
+  namespace: plane-kanban
+  labels:
+    app.kubernetes.io/name: plane-kanban
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: plane-kanban
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: plane-kanban
+    spec:
+      imagePullSecrets:
+        - name: harbor-bruno-pull
+      containers:
+        - name: web
+          image: harbor.ebruno.fr/bruno/plane-kanban-web:REPLACE_SHORT_SHA
+          securityContext:
+            allowPrivilegeEscalation: false
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+        - name: proxy
+          image: harbor.ebruno.fr/bruno/plane-kanban-proxy:REPLACE_SHORT_SHA
+          securityContext:
+            allowPrivilegeEscalation: false
+          env:
+            - name: PLANE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: plane-kanban
+                  key: PLANE_API_TOKEN
+          resources:
+            requests:
+              cpu: 10m
+              memory: 48Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: plane-kanban-nginx

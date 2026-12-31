@@ -1,0 +1,42 @@
+# IngressRoute for kanban.ebruno.fr (design §2 SSO schema).
+#   entryPoint websecure, certResolver letsencrypt-ovh (fleet ACME DNS-01 OVH —
+#   NOT cert-manager; the *.ebruno.fr cert is Traefik's).
+#   priority 20: /oauth2/  -> oauth2-proxy (cross-ns Service reference, pattern
+#               proven by kubernetes/opencode/ingress-hosts.yaml)
+#   priority 10: everything else -> ns-local fwd-auth duplicate + headers
+#               middleware -> Service plane-kanban:8080 (the nginx web
+#               container; /api/ is proxied in-pod to the loopback proxy).
+# No PathPrefix stripping anywhere: Plane serves from / and the proxy's GET
+# allowlist matches full /api/... pathnames. The /oauth2/ route carries NO
+# middleware (design §2 + fleet pattern kubernetes/opencode/ingress-hosts.yaml):
+# fwd-auth on it would redirect-loop the OAuth dance.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: plane-kanban-ingress
+  namespace: plane-kanban
+  labels:
+    app.kubernetes.io/name: plane-kanban
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`kanban.ebruno.fr`) && PathPrefix(`/oauth2/`)
+      priority: 20
+      services:
+        - name: oauth2-proxy
+          namespace: oauth2-proxy
+          port: 4180
+    - kind: Rule
+      match: Host(`kanban.ebruno.fr`) && !PathPrefix(`/oauth2/`)
+      priority: 10
+      middlewares:
+        - name: fwd-auth
+        - name: plane-kanban-headers
+      services:
+        - name: plane-kanban
+          namespace: plane-kanban
+          port: 8080
+  tls:
+    certResolver: letsencrypt-ovh

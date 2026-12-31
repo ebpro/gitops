@@ -1,0 +1,14 @@
+# Declared explicitly in git because the plane-kanban Application is
+# self-managed (argocd-application.yaml lives INSIDE the watched path) and its
+# first apply is a one-time manual OPS-lane action — CreateNamespace=true alone
+# is not a reliable guarantee on ArgoCD v3.5.1 (measured pattern, see
+# kubernetes/opencode/namespace.yaml). sync-wave "-1" guarantees the namespace
+# is created before the wave-0 workloads (ExternalSecret, Deployment, ...).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: plane-kanban
+  labels:
+    app.kubernetes.io/name: plane-kanban
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
