@@ -403,6 +403,52 @@ Workspace `pilot-test` : build `succeeded` — PVC `10Gi` `local-path` `Bound`, 
 
 ---
 
+## 5 ter. Hardening — quota, métriques, egress, branding (CDE-3)
+
+Branche `agent/CDE-3-coder-hardening` (basée `origin/main`). Chaque artefact = manifeste git uniquement (aucun apply kubectl — le merge + sync ArgoCD fera foi).
+
+### (A) ResourceQuota — `kubernetes/postgresql/coder-resourcequota.yaml`
+
+- **Mesure** : la consommation réelle n'a pas pu être lue par `kubectl` (policy shell `kubectl*` refusée pour l'agent `builders/implement`) ; les chiffres sont **dérivés des sources git** qui déterminent chaque pod du ns :
+  - serveur coder (1 pod, `helm/vendor/coder/charts/libcoder/templates/_coder.yaml` : `coder.resources` vide → défauts **requests+limits 2000m / 4096Mi**) ;
+  - `coder-db` CNPG (`kubernetes/postgresql/coder-db.yaml` `resources:` : **requests 250m / 512Mi, limits 500m / 1Gi**) ;
+  - pod workspace solen-pilot (`docs/coder-templates/solen-pilot/main.tf` : **requests 250m / 512Mi**, **limits cpu = paramètre `cpu` (défaut 2), memory = paramètre `memory` (défaut 4 → 4Gi)**) — 2 workspaces actifs (état mesuré lead 2026-12-31 ; `pilot-test` documenté §5 bis(e)).
+  - **Somme avec 2 workspaces** : `requests.cpu = 2750m`, `requests.memory = 5632Mi`, `limits.cpu = 6500m`, `limits.memory = 13312Mi`.
+- **Valeurs posées** : `requests.cpu "6"`, `requests.memory 12Gi`, `limits.cpu "10"`, `limits.memory 24Gi`, `pods "20"`.
+  - couvre la somme mesurée (marge ×2 pour workspaces supplémentaires) ;
+  - laisse démarrer un workspace standard **2 CPU / 8 Gi** : 4+1+8 = 13Gi ≤ 24Gi, 2+0.5+2 = 4.5 CPU ≤ 10 ; **2** workspaces 8Gi tiennent (21Gi ≤ 24Gi), un 3e dépasserait (29Gi) → borne effective ≈ 2 workspaces 8Gi ou ~3 workspaces 4Gi ;
+  - borne also cohérente avec le headroom nœud `compute-lsis-2` mesuré 2026-12-21 (§3.1 : ≈ 25 GiB / 16 CPU en marge requests-based) : `requests.memory 12Gi` ≤ 25 GiB, `requests.cpu 6` ≤ 16 CPU.
+- **Emplacement / ordre de sync** : posé dans `kubernetes/postgresql/` (app `postgresql-manifests`, wave 15) qui porte DÉJÀ `coder-namespace.yaml` (sync-wave **-1**) et tous les manifests coder-db. `kubernetes/coder/` comme chemin AppSet est **exclu** : `bootstrap/appset-manifests.yaml` nomme l'Application `{{path.basename}}` → `coder` collisionnerait avec l'Application standalone `coder` (`bootstrap/app-coder.yaml`). La quota est en sync-wave **0** dans la même app → le ns (wave -1) existe toujours avant elle (pas de race).
+- **Risque résiduel** : une ResourceQuota avec `requests/limits cpu+memory` impose que TOUT pod du ns déclare ces requests ET limits, sinon l'API server refuse sa création. Les 3 formes de pods actuelles les déclarent ; un pod ad-hoc sans resources (ex. `kubectl run`) sera rejeté — attendu.
+
+### (B) Métriques Prometheus — `kubernetes/observability/coder-metrics.yaml` + values `CODER_PROMETHEUS_ENABLE`
+
+- **Support chart** : le chart vendu 2.39.9 n'a **AUCUN ServiceMonitor natif** (grep `servicemonitor` sur `helm/vendor/coder/` : 0 occurrence). Le Service rendu (`coder`, port `http` 80) n'expose pas le port metrics.
+- **Endpoint** : `CODER_PROMETHEUS_ADDRESS` défaut **0.0.0.0:2112** (chart `templates/_coder.tpl`), mais l'endpoint ne vit QUE si `CODER_PROMETHEUS_ENABLE="true"` — le chart ne déclare le containerPort `prometheus-http` **2112** que dans ce cas (`_coder.tpl` l.113-123). D'où l'ajout de l'env dans `helm/releases/coder/values.yaml` + bump `?v=2` → **`?v=3`** dans `bootstrap/app-coder.yaml` (cache-buster ArgoCD).
+- **Manifeste** : Service `coder-metrics` (ns coder, ClusterIP, port `metrics` 2112 → targetPort 2112, selector = labels du pod chart `app.kubernetes.io/name: coder` + `instance: coder`) + ServiceMonitor `coder` (ns coder, label `release: kube-prometheus` — convention repo ; Prometheus a `serviceMonitorSelectorNilUsesHelmValues: false` → accepté) scrapant `/metrics` toutes les 30s (scrapeTimeout 10s).
+- **Non-exposition** : le port 2112 n'est PAS ajouté au Service public `coder` (IngressRoute ne route que le port 80).
+- **Chemin `/metrics`** : **[HYPOTHÈSE]** endpoint promhttp standard de Coder ; à confirmer au premier scrape (Prometheus Targets : job `coder` → 200).
+- **Effet au merge** : l'env modifie le pod template → rollout du Deployment `coder` (attendu).
+
+### (C) Egress des pods workspace — `kubernetes/cilium/coder-workspace-egress.yaml`
+
+- **Portée** : `CiliumNetworkPolicy` egress-only dont le `endpointSelector` cible UNIQUEMENT `app.kubernetes.io/name: coder-workspace` — label du pod-template du template solen-pilot (`docs/coder-templates/solen-pilot/main.tf` l.194). Le serveur coder (labels chart `app.kubernetes.io/name: coder`…) et `coder-db` (CNPG) ne sont **pas** affectés.
+- **Règles** (default-deny egress pour les seuls pods workspace) :
+  1. DNS vers `kube-dns` (ns `kube-system`, UDP/TCP 53, `rules.dns matchPattern: "*"` — requis pour peupler le cache `toFQDNs`) ;
+  2. serveur coder in-cluster (pod `app.kubernetes.io/name: coder` ns coder, port **8080**) ;
+  3. sortie publique `https://coder.ebruno.fr` = `CODER_AGENT_URL` : `toCIDR 10.2.248.31/32` port 443 (nœud `compute-lsis-2`, DNAT svclb→Traefik) + `toEndpoints traefik` ns `kube-system` ports 8443/443 — pattern repris de `kubernetes/cilium/ci-network-policies.yaml` (`woodpecker-pipeline-egress`) ;
+  4. FQDN internet : `github.com`, `*.github.com`, `*.githubusercontent.com`, `ghcr.io`, `*.ghcr.io`, `code-server.dev`, `*.code-server.dev`, ports 80/443 — clone envbuilder, pulls ghcr.io depuis le process envbuilder, install code-server à chaque démarrage (IPs GitHub rotatives → `toFQDNs` obligatoire).
+- **Écriture git-only** : pas d'apply ; une policy dont le selector ne matcherait aucun pod est inerte (échec sûr).
+- **Risque résiduel** : les labels cibles sont établis depuis le git (template + chart) ; la vérification live `kubectl get pods -n coder --show-labels` n'a pas pu être faite par l'agent (kubectl refusé) — à confirmer par l'humain avant merge. Un label de pod workspace non conforme rendrait la policy sans effet (pas de blocage réseau).
+
+### (D) Branding — report-only, rien implémenté
+
+- **Core v2.39.9 (non-Premium), trouvé dans le repo** : uniquement la personnalisation du bouton OIDC — `CODER_OIDC_SIGN_IN_TEXT` (libellé) et `CODER_OIDC_ICON_URL` (icône), documentés dans la config reference v2.39.7 (§3.5, lignes 11–12 du tableau). Aucun logo/thème/apparence globale côté serveur n'est documenté dans le chart vendoré ni dans les docs présentes au repo.
+- **Marqué Enterprise/Premium dans le chart vendoré / docs** : `coder.replicaCount` HA, `coder.workspaceProxy`, `provisionerDaemon` (daemons externes), `CODER_SCIM_AUTH_HEADER`, `--allow-user-autostop=false` (restreindre l'override TTL utilisateur).
+- **Décision** : conformément au contrat (report-only, pas de hack/fork), **aucune** variable de branding n'est ajoutée. Si l'humain veut la cosmétique gratuite : ajouter les 2 variables `CODER_OIDC_SIGN_IN_TEXT`/`CODER_OIDC_ICON_URL` dans `coder.env` (values.yaml + bump `?v=`), zéro changement de chart.
+
+---
+
 ## 6. Capacity & placement
 
 - `nodeSelector: kubernetes.io/hostname: compute-lsis-2` (amd64) — posé en C1 (`helm/releases/coder/values.yaml`).
@@ -420,3 +466,4 @@ Workspace `pilot-test` : build `succeeded` — PVC `10Gi` `local-path` `Bound`, 
 - **Coder OIDC v2.39.7** : `coder.com/docs/@v2.39.7/admin/users/oidc-auth/` ; `.../oidc-auth/refresh-tokens` ; cross-check raw tag v2.39.7 ; config-reference (métadonnées v2.39.5).
 - **ARC (annexe)** : docs.github.com « deploying-runner-scale-sets-with-actions-runner-controller » ; raw chart `actions-runner-controller` (`charts/gha-runner-scale-set/...`, fixtures `values_extra_containers.yaml`, `values_dind_merge_spec.yaml`, `values_listener_template.yaml`, ADR `2023-07-18-customize-listener-pod.md`) ; `api.github.com/repos/actions/actions-runner-controller/issues/3159` ; kubernetes.io blog « native sidecar containers » (2023-08-25).
 - **Artefacts git C1-C3** : `bootstrap/app-coder.yaml`, `helm/vendor/coder/` (+ PROVENANCE.md), `helm/releases/coder/values.yaml`, `kubernetes/postgresql/coder-*.yaml`, `kubernetes/postgresql/coder-oidc-external-secret.yaml`, `kubernetes/ingress/coder-ingress.yaml`, `kubernetes/observability/sso-canary-probes.yaml` (`sso-canary-coder`), `bootstrap/keycloak-reconciler/configmap.yaml`, `kubernetes/keycloak-realm/platform-realm-configmap.yaml`.
+- **Artefacts hardening (branche `agent/CDE-3-coder-hardening`)** : `kubernetes/postgresql/coder-resourcequota.yaml`, `kubernetes/observability/coder-metrics.yaml`, `kubernetes/cilium/coder-workspace-egress.yaml`, `helm/releases/coder/values.yaml` (`CODER_PROMETHEUS_ENABLE`), `bootstrap/app-coder.yaml` (`?v=3`).

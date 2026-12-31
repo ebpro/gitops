@@ -78,6 +78,16 @@ coder:
       value: '{"access_type":"offline"}'
     - name: CODER_DISABLE_PASSWORD_AUTH
       value: "true"
+    # CDE-3 hardening (B) — métriques Prometheus : sans cette env, l'endpoint
+    # :2112 n'est pas servi ET le chart ne déclare pas le containerPort
+    # `prometheus-http` (templates/_coder.tpl l.113-123 : rendu seulement si la
+    # valeur est exactement "true"). L'adresse reste le défaut chart
+    # CODER_PROMETHEUS_ADDRESS=0.0.0.0:2112 (nécessaire au scrape depuis un
+    # autre pod). Aucun port metrics sur le Service public `coder` — la cible
+    # in-cluster est le Service `coder-metrics` + ServiceMonitor `coder`
+    # (kubernetes/observability/coder-metrics.yaml).
+    - name: CODER_PROMETHEUS_ENABLE
+      value: "true"
 
   # Défaut du chart = LoadBalancer → INTERDIT ici (k3s sans LB cloud ;
   # exposition via IngressRoute Traefik, jalon C3).

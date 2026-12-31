@@ -1,0 +1,49 @@
+# CDE-3 hardening (A) — ResourceQuota du namespace `coder` : borne la
+# consommation du ns (serveur coder + coder-db CNPG + pods workspaces) sans
+# bloquer un workspace standard 2 CPU / 8 Gi.
+#
+# EMPLACEMENT : ce manifest vit dans `kubernetes/postgresql/` (app
+# `postgresql-manifests`, wave 15) — c'est le répertoire qui porte DÉJÀ la
+# création du Namespace `coder` (kubernetes/postgresql/coder-namespace.yaml,
+# sync-wave -1) et tous les manifests coder-db. Un répertoire dédié
+# `kubernetes/coder/` est EXCLU : l'ApplicationSet `kubernetes-manifests`
+# (bootstrap/appset-manifests.yaml) nomme ses Applications
+# `{{path.basename}}` → `coder` entrerait en collision avec l'Application
+# standalone `coder` (bootstrap/app-coder.yaml, même nom dans ns argocd).
+#
+# ORDRE DE SYNC (pas de race avec le ns) : sync-wave "0" ici, le Namespace
+# `coder` est en sync-wave "-1" dans la MÊME Application → le ns existe
+# toujours avant l'apply de la quota.
+#
+# DIMENSIONNEMENT (dérivé des sources git, voir docs/coder.md § hardening) :
+#   - serveur coder (1 pod, défauts chart libcoder : requests+limits
+#     2000m / 4096Mi)
+#   - coder-db (1 pod CNPG : requests 250m / 512Mi, limits 500m / 1Gi)
+#   - workspace (au repos 2 workpaces template solen-pilot : requests 250m /
+#     512Mi, limits = paramètres cpu/memory, défauts 2 CPU / 4 Gi)
+#   somme avec 2 workspaces : requests.cpu 2750m, requests.memory 5632Mi,
+#   limits.cpu 6500m, limits.memory 13312Mi
+#   → quota : requests 6 CPU / 12Gi, limits 10 CPU / 24Gi, pods 20
+#     (laisse démarrer server+db + 2 workspaces 2cpu/8Gi : 4Gi+1Gi+16Gi=21Gi
+#      ≤ 24Gi et 2+0.5+4=6.5 CPU ≤ 10 ; 3 workspaces 2cpu/8Gi dépasseraient
+#      29Gi > 24Gi → borne réelle ~2 workspaces 8Gi ou ~3 workspaces 4Gi).
+#
+# CONSÉQUENCE D'ADMISSION (loi Kubernetes) : poser requests/limits cpu+memory
+# dans une ResourceQuota impose que TOUT pod du ns déclare ces requests ET
+# limits, sinon l'API server refuse sa création. Les 3 formes de pods du ns
+# les déclarent (chart server, CNPG coder-db, template solen-pilot). Un pod
+# ad-hoc sans resources (ex. kubectl run) sera rejeté — attendu.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: coder-quota
+  namespace: coder
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  hard:
+    requests.cpu: "6"
+    requests.memory: 12Gi
+    limits.cpu: "10"
+    limits.memory: 24Gi
+    pods: "20"

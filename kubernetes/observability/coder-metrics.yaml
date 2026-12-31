@@ -1,0 +1,66 @@
+# CDE-3 hardening (B) — métriques Prometheus du serveur Coder (ns coder).
+#
+# POURQUOI UN MANIFEST ICI ET PAS DANS LE CHART : le chart vendu 2.39.9
+# (helm/vendor/coder/) n'a AUCUN support ServiceMonitor natif (grep
+# `servicemonitor` sur le tarball : 0 occurrence ; templates = Deployment,
+# Service, ServiceAccount, RBAC, Ingress/HTTPRoute — rien de metrics). Le
+# Service rendu par le chart (`coder`, port `http` 80 uniquement) n'expose PAS
+# le port metrics. Précédent de ce contournement : microcks
+# (kubernetes/observability/microcks-metrics-service.yaml).
+#
+# ENDPOINT : Coder expose `CODER_PROMETHEUS_ADDRESS` (défaut 0.0.0.0:2112 via
+# templates/_coder.tpl) mais l'endpoint ne vit QUE si `CODER_PROMETHEUS_ENABLE`
+# vaut "true" (le chart ne déclare le containerPort `prometheus-http` 2112 que
+# dans ce cas — helm/vendor/coder/templates/_coder.tpl l.113-123). L'env est
+# posée dans helm/releases/coder/values.yaml (bump ?v=2→3 dans
+# bootstrap/app-coder.yaml pour casser le cache ArgoCD).
+#
+# Le Service `coder-metrics` ci-dessous ré-expose le port 2112 des pods coder
+# à Prometheus (in-cluster uniquement, pas d'ingress) ; le ServiceMonitor
+# scrape /metrics sur le port nommé `metrics`. Label `release: kube-prometheus`
+# = convention des ServiceMonitors du repo (sélecteur Prometheus :
+# serviceMonitorSelectorNilUsesHelmValues: false → tous les SM sont acceptés).
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coder-metrics
+  namespace: coder
+  labels:
+    app.kubernetes.io/name: coder-metrics
+    app.kubernetes.io/part-of: coder
+spec:
+  type: ClusterIP
+  selector:
+    # Labels du pod du Deployment `coder` rendus par le chart :
+    # coder.labels → app.kubernetes.io/name: coder + app.kubernetes.io/instance: coder
+    app.kubernetes.io/name: coder
+    app.kubernetes.io/instance: coder
+  ports:
+    - name: metrics
+      port: 2112
+      targetPort: 2112
+      protocol: TCP
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: coder
+  namespace: coder
+  labels:
+    release: kube-prometheus
+spec:
+  jobLabel: app.kubernetes.io/name
+  namespaceSelector:
+    matchNames:
+      - coder
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: coder-metrics
+  endpoints:
+    - port: metrics
+      # [HYPOTHÈSE] chemin promhttp standard de Coder sur 2112 — à confirmer
+      # au premier scrape (Targets Prometheus : job `coder` / cible code 200).
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
