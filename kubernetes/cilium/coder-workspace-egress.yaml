@@ -1,0 +1,113 @@
+# CDE-3 hardening (C) — CiliumNetworkPolicy d'EGRESS des SEULS pods workspace
+# Coder (ns coder). Écrit en git seulement (pas d'apply ici) ; ArgoCD (app
+# `cilium`, path kubernetes/cilium) fera foi après merge.
+#
+# PORTÉE VOLONTAIREMENT RÉDUITE : le endpointSelector cible
+# `app.kubernetes.io/name: coder-workspace` — label du pod-template du
+# Deployment rendu par le template Coder solen-pilot
+# (docs/coder-templates/solen-pilot/main.tf, `.spec.template.metadata.labels =
+# {"app.kubernetes.io/name" = "coder-workspace"}`). Il ne matche NI le pod du
+# serveur coder (labels chart : app.kubernetes.io/name: coder, instance coder,
+# part-of coder, helm.sh/chart…), NI le pod coder-db (CNPG : cnpg.io/cluster:
+# coder-db…). Une policy egress ne restreint pas l'ingress : le trafic
+# navigateur → workspace passe par le proxy coderd et reste couvert.
+#
+# EGRESS AUTORISÉ (default-deny egress pour les seuls pods workspace) :
+#   1. DNS kube-dns (UDP/TCP 53, rules dns "*") — indispensable au cache
+#      toFQDNs (une policy toFQDNs exige que Cilium voie/proxifie le DNS).
+#   2. Serveur Coder in-cluster (pod app.kubernetes.io/name=coder ns coder,
+#      port http 8080) — agent Coder / DERP relay direct.
+#   3. Sortie publique https://coder.ebruno.fr (CODER_AGENT_URL) : DNS →
+#      10.2.248.31 = nœud compute-lsis-2, DNAT svclb → Traefik. Pattern
+#      repris de kubernetes/cilium/ci-network-policies.yaml
+#      (woodpecker-pipeline-egress : toCIDR 10.2.248.31/32 + toEndpoints
+#      traefik ns kube-system).
+#   4. Internet par FQDN (IPs GitHub/ghcr rotatives → toFQDNs obligatoire) :
+#      github.com + *.github.com (clone envbuilder), *.githubusercontent.com
+#      (objects/raw/pkg-containers), ghcr.io + *.ghcr.io (envbuilder pull),
+#      code-server.dev + *.code-server.dev (install code-server à chaque
+#      démarrage — quirk du module code-server), docker.io (+ *.docker.io,
+#      index/auth/registry-1.docker.io, production.cloudflare.docker.com) —
+#      l'ENVBUILDER_FALLBACK_IMAGE du template est codercom/enterprise-base:ubuntu
+#      (docker.io) : sans ces FQDN, le default-deny tuerait le chemin de
+#      fallback d'envbuilder (filet de sécurité mort si le build devcontainer
+#      primary échoue). Ports 80/443 (redirections).
+#
+# NOTE DE VERIFICATION : les labels cibles sont établis depuis le GIT
+# (template main.tf + chart vendoré). La vérification live
+# (`kubectl get pods -n coder --show-labels`) n'a PAS pu être exécutée par
+# l'agent (shell kubectl refusé par la policy locale builders/implement) —
+# consignée en risque résiduel ; une policy dont le selector ne matche aucun
+# pod est inerte (échec sûr, aucun blocage réseau).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: coder-workspace-egress
+  namespace: coder
+spec:
+  description: >-
+    Egress minimal des pods workspace Coder (app.kubernetes.io/name=coder-workspace) :
+    DNS kube-dns, serveur coder in-cluster, Traefik/svclb (CODER_AGENT_URL),
+    FQDN GitHub + ghcr.io + code-server.dev. N'affecte pas le serveur coder ni coder-db.
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: coder-workspace
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: coder
+            k8s:io.kubernetes.pod.namespace: coder
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    - toCIDR:
+        - "10.2.248.31/32"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: traefik
+            k8s:io.kubernetes.pod.namespace: kube-system
+      toPorts:
+        - ports:
+            - port: "8443"
+              protocol: TCP
+            - port: "443"
+              protocol: TCP
+    - toFQDNs:
+        - matchName: github.com
+        - matchPattern: "*.github.com"
+        - matchPattern: "*.githubusercontent.com"
+        - matchName: ghcr.io
+        - matchPattern: "*.ghcr.io"
+        - matchName: code-server.dev
+        - matchPattern: "*.code-server.dev"
+        # docker.io : ENVBUILDER_FALLBACK_IMAGE du template = codercom/enterprise-base:ubuntu
+        # (docker.io) — fallback d'envbuilder si le build devcontainer primary échoue.
+        - matchName: index.docker.io
+        - matchPattern: "*.docker.io"
+        - matchName: registry-1.docker.io
+        - matchName: auth.docker.io
+        - matchName: production.cloudflare.docker.com
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "80"
+              protocol: TCP

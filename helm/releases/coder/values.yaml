@@ -78,6 +78,34 @@ coder:
       value: '{"access_type":"offline"}'
     - name: CODER_DISABLE_PASSWORD_AUTH
       value: "true"
+    # CDE-3 hardening (B) — métriques Prometheus : sans cette env, l'endpoint
+    # :2112 n'est pas servi ET le chart ne déclare pas le containerPort
+    # `prometheus-http` (templates/_coder.tpl l.113-123 : rendu seulement si la
+    # valeur est exactement "true"). L'adresse reste le défaut chart
+    # CODER_PROMETHEUS_ADDRESS=0.0.0.0:2112 (nécessaire au scrape depuis un
+    # autre pod). Aucun port metrics sur le Service public `coder` — la cible
+    # in-cluster est le Service `coder-metrics` + ServiceMonitor `coder`
+    # (kubernetes/observability/coder-metrics.yaml).
+    - name: CODER_PROMETHEUS_ENABLE
+      value: "true"
+    # CDE-3 hardening (D) — branding OIDC core (non-Premium, zéro changement de
+    # chart). Sémantique prouvée config-reference v2.39.7 :
+    #   - CODER_OIDC_SIGN_IN_TEXT : « The text to show on the OpenID Connect
+    #     sign in button » (défaut « OpenID Connect ») — libellé COMPLET du
+    #     bouton, remplacé tel quel par l'UI (OAuthSignInForm.tsx :
+    #     `authMethods.oidc.signInText || "OpenID Connect"`), pas un suffixe.
+    #   - CODER_OIDC_ICON_URL : URL de l'icône du bouton. Valeur = icône
+    #     Keycloak embarquée dans le serveur Coder lui-même (site/static/icon/
+    #     keycloak.svg au tag v2.39.9, 1903 o, servie same-origin sur /icon/
+    #     par site/site.go) : zéro asset ajouté au repo, zéro URL externe.
+    #     Chemin RELATIF volontaire : l'accès humain passe par le tunnel
+    #     :8443 et :443 est filtré depuis le VLAN utilisateur (docs/coder.md
+    #     §5(g)) — une URL absolue https://coder.ebruno.fr/... (port 443)
+    #     échouerait depuis le laptop.
+    - name: CODER_OIDC_SIGN_IN_TEXT
+      value: "Se connecter avec SSO (ebruno)"
+    - name: CODER_OIDC_ICON_URL
+      value: "/icon/keycloak.svg"
 
   # Défaut du chart = LoadBalancer → INTERDIT ici (k3s sans LB cloud ;
   # exposition via IngressRoute Traefik, jalon C3).
