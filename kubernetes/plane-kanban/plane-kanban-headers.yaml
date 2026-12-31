@@ -1,0 +1,19 @@
+# Single headers Middleware for kanban.ebruno.fr (design §1; pattern proven by
+# kubernetes/opencode/ingress-hosts.yaml — one middleware carrying sslRedirect,
+# sslHost and the HSTS block together, no chain). Applied to BOTH routes:
+# the /oauth2/ route gets it so the login redirects are HTTPS-canonicalised and
+# HSTS-covered too.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: plane-kanban-headers
+  namespace: plane-kanban
+  labels:
+    app.kubernetes.io/name: plane-kanban
+spec:
+  headers:
+    sslRedirect: true
+    sslHost: kanban.ebruno.fr
+    stsSeconds: 63072000
+    stsIncludeSubdomains: true
+    stsPreload: true

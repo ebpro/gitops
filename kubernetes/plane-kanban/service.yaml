@@ -1,0 +1,17 @@
+# Single Service on :8080 → the `web` container only. The proxy stays
+# loopback-internal (127.0.0.1 inside the pod); nothing outside the pod ever
+# talks to it directly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: plane-kanban
+  namespace: plane-kanban
+  labels:
+    app.kubernetes.io/name: plane-kanban
+spec:
+  selector:
+    app.kubernetes.io/name: plane-kanban
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

@@ -1,0 +1,61 @@
+# Self-managed ArgoCD Application for the plane-kanban overlay (OPS-97 scope b).
+#
+# BOOTSTRAP NOTE (ticket OPS-97, scope b): this Application is SELF-MANAGED —
+# it lives inside the very path it watches (kubernetes/plane-kanban/), and
+# kubernetes/plane-kanban is deliberately NOT in the kubernetes-manifests
+# AppSet directory list (bootstrap/appset-manifests.yaml). Nothing applies
+# this manifest automatically: its FIRST apply is a ONE-TIME MANUAL OPS-lane
+# action:
+#
+#     kubectl apply -f kubernetes/plane-kanban/argocd-application.yaml
+#
+# After that, ArgoCD owns everything in this directory — including this very
+# manifest (self-reference) — and all future changes flow through git.
+# Deleting the Application cascades (finalizer): the whole overlay goes with
+# it, which is the fleet intent (AppSet template finalizers).
+#
+# Spec convention: clone of the kubernetes-manifests AppSet template
+# (bootstrap/appset-manifests.yaml) — the fleet convention for kubernetes/
+# overlays: project platform, finalizer, ESO ignoreDifferences (ESO v2.7.0
+# writes spec defaults server-side — conversionStrategy/decodingStrategy/
+# metadataPolicy/deletionPolicy — without these the ExternalSecret would show
+# OutOfSync forever), automated prune/selfHeal, bounded retry, and the same
+# three syncOptions. The template's Kyverno ignoreDifferences block is
+# omitted: this overlay carries no Kyverno resources.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: plane-kanban
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: platform
+  ignoreDifferences:
+    - group: external-secrets.io
+      kind: ExternalSecret
+      jqPathExpressions:
+        - '.spec.data[].remoteRef.conversionStrategy'
+        - '.spec.data[].remoteRef.decodingStrategy'
+        - '.spec.data[].remoteRef.metadataPolicy'
+        - '.spec.target.deletionPolicy'
+  source:
+    repoURL: https://github.com/ebpro/gitops
+    targetRevision: main
+    path: kubernetes/plane-kanban
+  destination:
+    server: https://kubernetes.default.svc
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 10
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 1m
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true

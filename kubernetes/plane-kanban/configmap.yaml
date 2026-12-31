@@ -1,0 +1,30 @@
+# nginx server config for the `web` container (static SPA + /api/ reverse
+# proxy to the in-pod `proxy` container). Mounted at /etc/nginx/conf.d, which
+# REPLACES the image's default.conf (nginx listens on 8080, not 80).
+#
+# Two load-bearing details (design §1, review findings):
+# 1. `proxy_pass http://127.0.0.1:8787;` carries NO URI component, so the
+#    original URI /api/... is forwarded UNCHANGED — REQUIRED: the proxy's
+#    GET-only allowlist matches full pathnames (proxy/allowlist.ts).
+#    Stripping /api/ would 404 every call.
+# 2. `proxy_set_header Host localhost:8787;` — the proxy's DNS-rebinding
+#    guard (proxy/server.ts HOST_RE) rejects non-loopback Host headers with
+#    403; without the rewrite every API call would 403.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: plane-kanban-nginx
+  namespace: plane-kanban
+  labels:
+    app.kubernetes.io/name: plane-kanban
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      root /usr/share/nginx/html;
+      location / { try_files $uri /index.html; }
+      location /api/ {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header Host localhost:8787;
+      }
+    }
