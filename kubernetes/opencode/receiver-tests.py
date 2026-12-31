@@ -2618,12 +2618,20 @@ class WorkspaceRoutingTests(CfgFixture):
         self.assertIn("workspace immobilier", text2)
         self.assertNotIn("workspace ebpro", text2)
 
-    def test_dispatch_prompt_defaults_to_ebpro_without_workspace(self):
+    def test_dispatch_prompt_default_workspace_param(self):
+        ev = app.Event({"event": "issue",
+                        "data": {"state": {"name": "Ready"}}})
+        text = app._dispatch_prompt("OPS-21", "/repo", {}, ev,
+                                    default_workspace="ebpro")
+        self.assertIn("workspace ebpro", text)
+        self.assertNotIn("workspace immobilier", text)
+
+    def test_dispatch_prompt_without_workspace_omits_mention(self):
         ev = app.Event({"event": "issue",
                         "data": {"state": {"name": "Ready"}}})
         text = app._dispatch_prompt("OPS-21", "/repo", {}, ev)
-        self.assertIn("workspace ebpro", text)
-        self.assertNotIn("workspace immobilier", text)
+        self.assertIn("Relis le ticket sur Plane, prends-le en", text)
+        self.assertNotIn("(workspace", text)
 
 
 # OPS-42 : veilleur — carte finale + cleanup worktree différés tant que la      #
