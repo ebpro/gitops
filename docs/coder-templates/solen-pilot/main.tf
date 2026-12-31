@@ -88,6 +88,27 @@ data "coder_parameter" "repo" {
   default      = "https://github.com/ebpro/coder-pilot"
 }
 
+data "coder_parameter" "workspace_node" {
+  name         = "workspace_node"
+  display_name = "Workspace node"
+  description  = "Node the workspace pod is scheduled on. compute-lsis-2 = amd64 (default, untainted); lima-arm64 = arm64 node (tainted kubernetes.io/arch=arm64:NoSchedule)."
+  type         = "string"
+  default      = "compute-lsis-2"
+  icon         = "/emojis/1f5a5.png"
+  mutable      = true
+  option {
+    name        = "compute-lsis-2 (amd64)"
+    value       = "compute-lsis-2"
+    description = "amd64 control-plane node (default)."
+  }
+  option {
+    name        = "lima-arm64 (arm64)"
+    value       = "lima-arm64"
+    description = "arm64 worker node (lima-k3s-agent, tainted)."
+  }
+  order = 5
+}
+
 data "coder_parameter" "fallback_image" {
   default      = "codercom/enterprise-base:ubuntu"
   description  = "This image runs if the devcontainer fails to build."
@@ -112,6 +133,10 @@ locals {
   git_author_name            = coalesce(data.coder_workspace_owner.me.full_name, data.coder_workspace_owner.me.name)
   git_author_email           = data.coder_workspace_owner.me.email
   repo_url                   = data.coder_parameter.repo.value
+  # Node selection: lima-arm64 schedules the workspace pod on the arm64 node
+  # (tainted kubernetes.io/arch=arm64:NoSchedule) and switches the agent/IDE arch.
+  is_arm64   = data.coder_parameter.workspace_node.value == "lima-arm64"
+  agent_arch = local.is_arm64 ? "arm64" : data.coder_provisioner.me.arch
   envbuilder_env = {
     "CODER_AGENT_TOKEN" : coder_agent.main.token,
     # Use the docker gateway if the access URL is 127.0.0.1
@@ -197,6 +222,21 @@ resource "kubernetes_deployment_v1" "main" {
       spec {
         security_context {}
 
+        node_selector = local.is_arm64 ? {
+          "kubernetes.io/arch" = "arm64"
+        } : null
+
+        # kubernetes provider block name is singular: `toleration` (Block List).
+        dynamic "toleration" {
+          for_each = local.is_arm64 ? [1] : []
+          content {
+            key      = "kubernetes.io/arch"
+            operator = "Equal"
+            value    = "arm64"
+            effect   = "NoSchedule"
+          }
+        }
+
         container {
           name              = "dev"
           image             = local.devcontainer_builder_image
@@ -259,7 +299,7 @@ resource "kubernetes_deployment_v1" "main" {
 }
 
 resource "coder_agent" "main" {
-  arch           = data.coder_provisioner.me.arch
+  arch           = local.agent_arch
   os             = "linux"
   startup_script = <<-EOT
     set -e
@@ -298,6 +338,24 @@ resource "coder_agent" "main" {
   }
 }
 
+module "code_server" {
+  count    = data.coder_workspace.me.start_count
+  source   = "registry.coder.com/coder/code-server/coder"
+  version  = "1.6.0"
+  agent_id = coder_agent.main.id
+  folder   = "/workspaces"
+}
+
+module "jetbrains_gateway" {
+  count          = data.coder_workspace.me.start_count
+  source         = "registry.coder.com/coder/jetbrains-gateway/coder"
+  agent_id       = coder_agent.main.id
+  folder         = "/workspaces"
+  arch           = local.agent_arch
+  jetbrains_ides = ["IU"]
+  default        = "IU"
+}
+
 resource "coder_metadata" "container_info" {
   count       = data.coder_workspace.me.start_count
   resource_id = coder_agent.main.id
@@ -308,5 +366,9 @@ resource "coder_metadata" "container_info" {
   item {
     key   = "git url"
     value = local.repo_url
+  }
+  item {
+    key   = "workspace node"
+    value = data.coder_parameter.workspace_node.value
   }
 }
