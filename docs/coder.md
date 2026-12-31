@@ -401,6 +401,21 @@ Workspace `pilot-test` : build `succeeded` — PVC `10Gi` `local-path` `Bound`, 
 
 **Bruit attendu à ignorer** : erreurs agent `docker ps` / `refresh containers failed` (pas de daemon → conception DP4-a).
 
+### (f) Autostop 8h — activation 2026-12-31 (template v2.1)
+
+**Mécanique** : l'autostop est **natif/core** (aucun module registre). Il se configure au niveau **template** via `default_ttl_ms` (+ `activity_bump_ms`), hérité par les workspaces **créés depuis** le template ; un workspace peut porter son propre TTL (override) tant que `allow_user_autostop=true` (défaut core). Restreindre l'override utilisateur (`--allow-user-autostop=false`) est une fonction **Premium** — non utilisée.
+
+**Activation** (config serveur, pas de changement `main.tf`, pas de re-push) :
+
+```
+coder templates edit solen-pilot --default-ttl 8h -O coder   # duration Go acceptée : 8h
+```
+
+- Avant : `default_ttl_ms = 0`, `activity_bump_ms = 3600000` (1h, défaut — **inchangé**).
+- Après : `default_ttl_ms = 28800000` (8h), `activity_bump_ms = 3600000` (`GET /api/v2/templates`).
+
+**Workspaces existants** (l'héritage ne joue qu'à la création) : appliqué via l'API `PUT /api/v2/workspaces/{id}/ttl` corps `{"ttl_ms": 28800000}` → **204** pour `pilot-test` et `pilot-arm64` (ids récupérés via `GET /api/v2/workspaces?owner=me`). Vérification lecture : `GET /api/v2/workspaces/{id}` (et la liste) → `ttl_ms: 28800000` pour les deux ; l'endpoint `GET .../ttl` n'existe pas en lecture (**405**, write-only).
+
 ---
 
 ## 6. Capacity & placement
