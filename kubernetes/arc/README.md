@@ -318,6 +318,27 @@ evidence predates the Deny flip and does not cover it). `failurePolicy` stays
 `Ignore` (fail-open) by deliberate contract; tightening it to `Fail` is a
 separate, human-decided change.
 
+**Enforcement gate — FLIPPED to bare `[Deny]` (OPS-90, 2026-12-31)**: the
+canary-first path was human-approved and executed. PR #120 shipped
+`ivpol-canary-deny` (`kubernetes/kyverno-policies/ivpol-canary-deny-test.yaml`,
+mirror of this policy in bare `[Deny]`, scoped to namespace
+`kyverno-ivpol-canary`). Admission test **GREEN** on Kyverno 1.19.2: the
+signed pinned digest (`sha256:2b22bf22…`) was ADMITTED (verification
+completes and passes under Deny), and a fake digest was DENIED with a
+genuine terminal error — the kyverno#19513 `policy not evaluated` class did
+**not** reproduce under 1.19.2. `verify-arc-runner-images` now ships bare
+`[Deny]` — the canary-proven combination; `[Audit, Deny]` (the 1.18.2
+runtime-broken combo) is deliberately not re-introduced. **Caveat (measured
+on the canary):** under `[Deny]`, an evaluation error (registry 404,
+Rekor/TUF unreachable) becomes a DENIAL — `failurePolicy: Ignore` covers
+webhook-level failures only; an infra outage during runner-pod creation is
+a temporary, self-recovering CI stall (ARC retries), unlike the permanent
+1.18.2 freeze. **Post-flip verification:** first fresh runner pod admitted
++ OPS-81 metric series (`kyverno_image_validating_policy_execution_duration_seconds_count`,
+`result` label) still emitted under Deny mode. **Canary cleanup:** PR
+removing the canary manifest + namespace after the flip is verified.
+**Emergency revert:** this file `[Deny]`→`[Audit]` (1 line, PR < 2 min).
+
 **Stuck `queued` runs**: graceful cancel does not unblock runs queued against a
 dead label family; use `POST .../actions/runs/<id>/force-cancel`.
 
