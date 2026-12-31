@@ -1,227 +1,91 @@
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+# migrated to policies.kyverno.io/v1 MutatingPolicy for Kyverno v1.20.0 /
+# chart 3.10.0 — OPS-93 (2026-12-31); legacy ClusterPolicy types are no longer
+# enforced as of Kyverno 1.20; CEL body validated with kyverno CLI v1.20.0
+# (apply matrix: mutate/no-op/idempotency/skip green).
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
 metadata:
   name: plane-sso-env-patch
 spec:
-  admission: true
-  background: false
-  emitWarning: false
-  validationFailureAction: Audit
-  rules:
-  - name: inject-plane-admin
-    skipBackgroundRequests: true
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-          names:
-          - plane-admin-wl-*
-          namespaces:
-          - plane
-    mutate:
-      patchStrategicMerge:
-        spec:
-          containers:
-          - name: plane-admin
-            env:
-                - name: IS_GITEA_ENABLED
-                  value: "1"
-                - name: GITEA_HOST
-                  value: https://gitea.ebruno.fr
-                - name: GITEA_CLIENT_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: id
-                - name: GITEA_CLIENT_SECRET
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: secret
-  - name: inject-plane-api
-    skipBackgroundRequests: true
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-          names:
-          - plane-api-wl-*
-          namespaces:
-          - plane
-    mutate:
-      patchStrategicMerge:
-        spec:
-          containers:
-          - name: plane-api
-            env:
-                - name: IS_GITEA_ENABLED
-                  value: "1"
-                - name: GITEA_HOST
-                  value: https://gitea.ebruno.fr
-                - name: GITEA_CLIENT_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: id
-                - name: GITEA_CLIENT_SECRET
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: secret
-  - name: inject-plane-beat-worker
-    skipBackgroundRequests: true
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-          names:
-          - plane-beat-worker-wl-*
-          namespaces:
-          - plane
-    mutate:
-      patchStrategicMerge:
-        spec:
-          containers:
-          - name: plane-beat-worker
-            env:
-                - name: IS_GITEA_ENABLED
-                  value: "1"
-                - name: GITEA_HOST
-                  value: https://gitea.ebruno.fr
-                - name: GITEA_CLIENT_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: id
-                - name: GITEA_CLIENT_SECRET
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: secret
-  - name: inject-plane-live
-    skipBackgroundRequests: true
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-          names:
-          - plane-live-wl-*
-          namespaces:
-          - plane
-    mutate:
-      patchStrategicMerge:
-        spec:
-          containers:
-          - name: plane-live
-            env:
-                - name: IS_GITEA_ENABLED
-                  value: "1"
-                - name: GITEA_HOST
-                  value: https://gitea.ebruno.fr
-                - name: GITEA_CLIENT_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: id
-                - name: GITEA_CLIENT_SECRET
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: secret
-  - name: inject-plane-space
-    skipBackgroundRequests: true
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-          names:
-          - plane-space-wl-*
-          namespaces:
-          - plane
-    mutate:
-      patchStrategicMerge:
-        spec:
-          containers:
-          - name: plane-space
-            env:
-                - name: IS_GITEA_ENABLED
-                  value: "1"
-                - name: GITEA_HOST
-                  value: https://gitea.ebruno.fr
-                - name: GITEA_CLIENT_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: id
-                - name: GITEA_CLIENT_SECRET
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: secret
-  - name: inject-plane-web
-    skipBackgroundRequests: true
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-          names:
-          - plane-web-wl-*
-          namespaces:
-          - plane
-    mutate:
-      patchStrategicMerge:
-        spec:
-          containers:
-          - name: plane-web
-            env:
-                - name: IS_GITEA_ENABLED
-                  value: "1"
-                - name: GITEA_HOST
-                  value: https://gitea.ebruno.fr
-                - name: GITEA_CLIENT_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: id
-                - name: GITEA_CLIENT_SECRET
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: secret
-  - name: inject-plane-worker
-    skipBackgroundRequests: true
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-          names:
-          - plane-worker-wl-*
-          namespaces:
-          - plane
-    mutate:
-      patchStrategicMerge:
-        spec:
-          containers:
-          - name: plane-worker
-            env:
-                - name: IS_GITEA_ENABLED
-                  value: "1"
-                - name: GITEA_HOST
-                  value: https://gitea.ebruno.fr
-                - name: GITEA_CLIENT_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: id
-                - name: GITEA_CLIENT_SECRET
-                  valueFrom:
-                    secretKeyRef:
-                      name: plane-gitea-oauth
-                      key: secret
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: ['v1']
+        resources: ['pods']
+        operations: ['CREATE', 'UPDATE']
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: plane
+  matchConditions:
+    - name: is-plane-workload-pod
+      expression: object.metadata.name.startsWith("plane-") && object.metadata.name.contains("-wl-")
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ["admin", "api", "beat-worker", "live", "space", "web", "worker"].filter(role,
+            object.metadata.name.startsWith("plane-" + role + "-wl-") &&
+            object.spec.containers.exists(c, c.name == "plane-" + role) &&
+            "env" in object.spec.containers.filter(c, c.name == "plane-" + role)[0] &&
+            !object.spec.containers.filter(c, c.name == "plane-" + role)[0].env.exists(e, e.name == "IS_GITEA_ENABLED"))
+          .map(role, JSONPatch{
+            op: "add",
+            path: "/spec/containers/" + string(object.spec.containers.map(c, c.name).indexOf("plane-" + role)) + "/env/-",
+            value: Object.spec.containers.env{name: "IS_GITEA_ENABLED", value: "1"}
+          })
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ["admin", "api", "beat-worker", "live", "space", "web", "worker"].filter(role,
+            object.metadata.name.startsWith("plane-" + role + "-wl-") &&
+            object.spec.containers.exists(c, c.name == "plane-" + role) &&
+            "env" in object.spec.containers.filter(c, c.name == "plane-" + role)[0] &&
+            !object.spec.containers.filter(c, c.name == "plane-" + role)[0].env.exists(e, e.name == "GITEA_HOST"))
+          .map(role, JSONPatch{
+            op: "add",
+            path: "/spec/containers/" + string(object.spec.containers.map(c, c.name).indexOf("plane-" + role)) + "/env/-",
+            value: Object.spec.containers.env{name: "GITEA_HOST", value: "https://gitea.ebruno.fr"}
+          })
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ["admin", "api", "beat-worker", "live", "space", "web", "worker"].filter(role,
+            object.metadata.name.startsWith("plane-" + role + "-wl-") &&
+            object.spec.containers.exists(c, c.name == "plane-" + role) &&
+            "env" in object.spec.containers.filter(c, c.name == "plane-" + role)[0] &&
+            !object.spec.containers.filter(c, c.name == "plane-" + role)[0].env.exists(e, e.name == "GITEA_CLIENT_ID"))
+          .map(role, JSONPatch{
+            op: "add",
+            path: "/spec/containers/" + string(object.spec.containers.map(c, c.name).indexOf("plane-" + role)) + "/env/-",
+            value: Object.spec.containers.env{name: "GITEA_CLIENT_ID", valueFrom: Object.spec.containers.env.valueFrom{secretKeyRef: Object.spec.containers.env.valueFrom.secretKeyRef{name: "plane-gitea-oauth", key: "id"}}}
+          })
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ["admin", "api", "beat-worker", "live", "space", "web", "worker"].filter(role,
+            object.metadata.name.startsWith("plane-" + role + "-wl-") &&
+            object.spec.containers.exists(c, c.name == "plane-" + role) &&
+            "env" in object.spec.containers.filter(c, c.name == "plane-" + role)[0] &&
+            !object.spec.containers.filter(c, c.name == "plane-" + role)[0].env.exists(e, e.name == "GITEA_CLIENT_SECRET"))
+          .map(role, JSONPatch{
+            op: "add",
+            path: "/spec/containers/" + string(object.spec.containers.map(c, c.name).indexOf("plane-" + role)) + "/env/-",
+            value: Object.spec.containers.env{name: "GITEA_CLIENT_SECRET", valueFrom: Object.spec.containers.env.valueFrom{secretKeyRef: Object.spec.containers.env.valueFrom.secretKeyRef{name: "plane-gitea-oauth", key: "secret"}}}
+          })
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ["admin", "api", "beat-worker", "live", "space", "web", "worker"].filter(role,
+            object.metadata.name.startsWith("plane-" + role + "-wl-") &&
+            object.spec.containers.exists(c, c.name == "plane-" + role) &&
+            !("env" in object.spec.containers.filter(c, c.name == "plane-" + role)[0]))
+          .map(role, JSONPatch{
+            op: "add",
+            path: "/spec/containers/" + string(object.spec.containers.map(c, c.name).indexOf("plane-" + role)) + "/env",
+            value: [
+              Object.spec.containers.env{name: "IS_GITEA_ENABLED", value: "1"},
+              Object.spec.containers.env{name: "GITEA_HOST", value: "https://gitea.ebruno.fr"},
+              Object.spec.containers.env{name: "GITEA_CLIENT_ID", valueFrom: Object.spec.containers.env.valueFrom{secretKeyRef: Object.spec.containers.env.valueFrom.secretKeyRef{name: "plane-gitea-oauth", key: "id"}}},
+              Object.spec.containers.env{name: "GITEA_CLIENT_SECRET", valueFrom: Object.spec.containers.env.valueFrom{secretKeyRef: Object.spec.containers.env.valueFrom.secretKeyRef{name: "plane-gitea-oauth", key: "secret"}}}
+            ]
+          })
