@@ -2243,7 +2243,8 @@ data:
                 prompt_id = prompt_identity(ticket_key, event.sequence_id)
                 prompt_text = _dispatch_prompt(ticket_key, work_dir, route, event,
                                                code=resolved_code,
-                                               workspace=workspace)
+                                               workspace=workspace,
+                                               default_workspace=cfg.plane_workspace)
                 title = session_title(
                     plane, project_uuid, wi_uuid, event.project_identifier,
                     event.sequence_id, event.name, ticket_key, code=resolved_code,
@@ -2309,7 +2310,8 @@ data:
                         )
                         prompt_text = _dispatch_prompt(ticket_key, directory, route,
                                                        event, code=resolved_code,
-                                                       workspace=workspace)
+                                                       workspace=workspace,
+                                                       default_workspace=cfg.plane_workspace)
                         if _deliver_prompt(oc, session_id, ticket_key, prompt_id,
                                            prompt_text):
                             prompted = True
@@ -2489,7 +2491,7 @@ data:
 
 
     def _dispatch_prompt(ticket_key, directory, route, event, code=None,
-                         workspace=None) -> str:
+                         workspace=None, default_workspace=None) -> str:
         """Texte de la session headless : contexte le ticket, n'invente pas d'ordre
         au-delà de « prends en charge ce ticket dans ce dépôt ». L'agent lui-même
         relit le ticket sur Plane (session = worker, board = mémoire).
@@ -2500,18 +2502,23 @@ data:
         résolu, fallback ticket_key (univoque).
 
         `workspace` (OPS-87) : le prompt nomme le workspace Plane de la route —
-        `immobilier` pour REIA, défaut `ebpro` (route ou paramètre absent).
+        `immobilier` pour REIA. Le défaut vient de `default_workspace` (alimenté
+        par `cfg.plane_workspace` aux call sites, source unique de vérité ; aucun
+        littéral `ebpro` dans app.py hors le défaut de `Config.plane_workspace`) ;
+        sans workspace ni défaut résolu, la mention `(workspace …)` est omise.
 
         L'instruction de branche est resume-or-create (OPS-39 DoD #8) : un
         replay/self-heal ne meurt jamais sur une branche `agent/<code>` déjà
         créée (elle est reprise), et jamais d'écrasement forcé."""
         code = code or ticket_key
-        ws = str(workspace or (route or {}).get("workspace") or "ebpro")
+        ws = str(workspace or (route or {}).get("workspace") or default_workspace
+                 or "")
+        ws_suffix = f" (workspace {ws})" if ws else ""
         état = f", état « {event.state_name} »" if event.state_name else ""
         return (
             f"[dispatch] Ticket {code} — évènement Plane "
             f"« {event.event_type or 'update'} »{état}. Dépôt de travail : "
-            f"{directory}. Relis le ticket sur Plane (workspace {ws}), prends-le en "
+            f"{directory}. Relis le ticket sur Plane{ws_suffix}, prends-le en "
             f"charge et produis la preuve attendue ; le merge reste HITL (humain). "
             f"Isolation (OPS-26) : ce dépôt est un worktree git dédié à {code}, "
             f"posé en détaché sur origin/main. AVANT tout commit, crée ta branche : "
@@ -2610,8 +2617,10 @@ data:
                 return False, "credential dir absent"
             # Sans la clé HMAC partagée avec Plane, TOUT event ferait 401 : le pod
             # n'est pas « prêt » à servir. On ne teste que l'EXISTENCE du fichier
-            # (read_bytes_file -> None si absent) ; on ne logge/lit jamais le contenu
-            # (la clé planeWebhookSecret n'existe pas encore en Vault — handoff).
+            # (read_bytes_file -> None si absent) ; on ne logge/lit jamais le contenu.
+            # La clé est REQUISE dans Vault : une clé absente fait échouer la sync
+            # ESO de tout le Secret `opencode-dispatch` et le pod ne démarre pas —
+            # ce chemin ne couvre que le cas d'un pod vivant sans fichier monté.
             if read_bytes_file(self.cfg.webhook_secret_path) is None:
                 return False, "planeWebhookSecret absent"
             return True, "ready"

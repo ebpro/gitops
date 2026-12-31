@@ -278,7 +278,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 175 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 178 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 | `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
@@ -306,7 +306,10 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
    quel** fichier `planeWebhookSecret*` du répertoire monté
    (`load_webhook_secrets`) — le primaire `/etc/opencode-dispatch/planeWebhookSecret`
    (workspace `ebpro`) et le 2e `planeWebhookSecretImmobilier` (workspace
-   `immobilier`, projet REIA). Signature absente, malformée ou fausse → **401
+   `immobilier`, projet REIA). **Invariant préfixe** : tout fichier monté dont
+   le nom commence par `planeWebhookSecret` est accepté comme secret HMAC des
+   webhooks → n'ajouter sous ce préfixe **que** des secrets HMAC de webhook
+   Plane. Signature absente, malformée ou fausse → **401
    `invalid signature`**, log sobre (delivery id seulement).
 3. `routes.json` est **relue à chaque évènement** (montage répertoire, pas
    subPath) : ajouter un projet = un commit, aucun redeploy.
@@ -427,7 +430,7 @@ clé** : le nom du fichier est le nom de clé que lit `app.py`.
 |---|---|---|
 | `pod`, `lsis-1`, `lsis-2`, `pcgpu` | `secret/opencode/dispatch`, property homonyme | mot de passe du `opencode serve` de chaque machine (Basic `opencode:<mdp>`) |
 | `planeApiToken` | `secret/plane` → `leadApiToken` | écriture de la carte (en-tête `X-Api-Key`, surface `/api/v1/`) |
-| `planeWebhookSecret` | `secret/opencode/dispatch` → `planeWebhookSecret`, **`optional: true`** | vérification HMAC des webhooks (workspace `ebpro`) |
+| `planeWebhookSecret` | `secret/opencode/dispatch` → `planeWebhookSecret` (requis) | vérification HMAC des webhooks (workspace `ebpro`) — clé REQUISE : ce CRD n'a pas de `optional` dans `remoteRef`, une clé absente = sync ESO en échec |
 | `planeWebhookSecretImmobilier` | `secret/opencode/dispatch` → `planeWebhookSecretImmobilier` (seedé 2026-12-30) | 2e secret HMAC — webhook du workspace `immobilier` (REIA) ; lu par le glob `planeWebhookSecret*` de `app.py` |
 
 - **Relecture par requête** : chaque lecture est un `open()` sur le fichier monté
@@ -437,10 +440,11 @@ clé** : le nom du fichier est le nom de clé que lit `app.py`.
   le webhook — **la source de vérité est le webhook Plane (UI)**. La valeur est
   recopiée dans le store gopass de l'hôte admin (entrée
   `opencode/dispatch/plane-webhook-secret`), seedée dans Vault, et collée à
-  l'identique dans le champ « secret » du webhook Plane. `optional: true` : tant
-  que la clé Vault est absente, le Secret se crée **sans** ce fichier — le pod
-  vit, `/readyz` répond `planeWebhookSecret absent`, et le passage en ready est
-  automatique dès le seed Vault (refresh 5m).
+  l'identique dans le champ « secret » du webhook Plane. **La clé est requise
+  dans Vault** (pas de `optional:` dans `remoteRef` côté CRD ESO v1 mesuré) :
+  si elle manque, la sync de **tout** le Secret `opencode-dispatch` échoue et
+  le pod ne démarre pas. `/readyz` `planeWebhookSecret absent` = cas d'un pod
+  vivant dont le fichier monté a disparu, pas un état toléré au déploiement.
 - **Placeholder** `PENDING-MIRROR-lsis1` (`app.py` L70) : une machine dont le
   secret vaut ce littéral (ou est absent/vide) produit un **échec fort** — carte
   « machine non configurée », aucun appel opencode, aucune boucle de 401.
@@ -471,13 +475,15 @@ clé** : le nom du fichier est le nom de clé que lit `app.py`.
   `msg_` ; un id rejoué ne double jamais le travail.
 - **Texte du prompt** : contexte minimal, aucune instruction inventée —
   `[dispatch] Ticket <code> — évènement Plane « <event> »[, état « <state> »].
-  Dépôt de travail : <directory>. Relis le ticket sur Plane (workspace ebpro),
+  Dépôt de travail : <directory>. Relis le ticket sur Plane (workspace <ws>),
   prends-le en charge et produis la preuve attendue ; le merge reste HITL
   (humain). Isolation (OPS-26) : ce dépôt est un worktree git dédié à <code>,
   posé en détaché sur origin/main. AVANT tout commit, crée ta branche :
   git fetch origin main && git switch -c agent/<code> origin/main. Ne committe
   jamais sur la branche d'un autre ticket.` (le code humain est préféré au
-  `ticket_key` ; fallback `ticket_key`.)
+  `ticket_key` ; fallback `ticket_key`.) `<ws>` = champ `workspace` de la route
+  (ex. `immobilier` pour REIA), défaut `cfg.plane_workspace` (`ebpro`), omis si
+  aucun workspace n'est résolu.
 - **Auth** sur le `opencode serve` : `Authorization: Basic base64("opencode:" +
   mot de passe)` — jamais de token dans l'URL.
 - **Cap** : 3 dispatch par ticket et par heure (`DISPATCH_CAP=3`,
