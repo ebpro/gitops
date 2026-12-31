@@ -72,3 +72,22 @@ kyverno-api:
     app.kubernetes.io/instance: kyverno
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/part-of: kyverno
+
+# --- Kyverno CRD migration post-upgrade hook — DISABLED (OPS-68, 2026-12-30) --
+# (a) Observed failure: after the chart 3.9.2 upgrade (merge 0f0c894) the
+# post-upgrade hook Job `kyverno-migrate-resources` fails `Error: Unauthorized`
+# on its first resource (measured 2026-12-30T20:28:20Z).
+# (b) Mechanism: ArgoCD ran the hook; on failure hook-delete-policy
+# `hook-failed` deleted the hook's ClusterRole/ClusterRoleBinding/SA
+# (confirmed absent live) while the Job itself was ORPHANED because the
+# chart's delete-policy line is commented out
+# (chart template templates/hooks/post-upgrade-migrate-resources.yaml line 85).
+# (c) Safe today: Kyverno v1.19.2 is fully healthy post-upgrade (4 controllers
+# 1/1, legacy ClusterPolicies intact, IVPOL verify-qms-images live and
+# evaluating). The legacy→CEL policy migration is explicitly a separate future
+# effort, prerequisite for Kyverno 1.20 (see header comments above).
+# (d) Revisit trigger: when the 1.20 migration effort starts, re-enable this
+# hook and root-cause the 401.
+crds:
+  migration:
+    enabled: false
