@@ -251,6 +251,32 @@ resource "kubernetes_deployment_v1" "main" {
             }
           }
 
+          # OPS-99 (CDE-4 §5) : clés des providers IA via secretKeyRef — la valeur ne
+          # traverse JAMAIS l'état Terraform (résolution au runtime du pod). Secret rendu
+          # par l'ExternalSecret kubernetes/postgresql/coder-ai-keys.yaml (ns coder, source
+          # Vault secret/ai/coder-providers). Propagées par envbuilder au conteneur construit
+          # (même mécanisme que CODER_AGENT_TOKEN, CDE-4 §5.1) puis héritées par le coder agent.
+          dynamic "env" {
+            for_each = toset(["OURANOS_API_KEY", "LIS_LAB_API_KEY"])
+            content {
+              name = env.value
+              value_from {
+                secret_key_ref {
+                  name = "coder-ai-keys"
+                  key  = env.value
+                }
+              }
+            }
+          }
+
+          # Non secrète : URL de base du gateway ouranos1 (vLLM). Défaut du runbook CDE-4 §5,
+          # en attente de l'arbitrage réseau LIS (CDE-4 §8(a)) ; le gateway est un job SLURM
+          # dont le nœud peut dériver (CDE-4 §3 — risque de drift documenté).
+          env {
+            name  = "OURANOS_BASE_URL"
+            value = "http://10.0.0.12:8000/v1"
+          }
+
           resources {
             requests = {
               "cpu"    = "250m"
@@ -303,6 +329,78 @@ resource "coder_agent" "main" {
   os             = "linux"
   startup_script = <<-EOT
     set -e
+    # OPS-99 (CDE-4 §5.3) : config opencode des providers IA (ouranos1 + chatlab).
+    # Contenu identique à templates/opencode-workspace.json (repo coder-spike) ; les
+    # tokens {env:...} sont substitués par opencode au chargement (substitution texte brut
+    # avant parsing ; variable non définie -> chaîne vide). Heredoc quoted : aucune
+    # expansion shell. User du workspace : jovyan (remoteUser du devcontainer coder-pilot).
+    mkdir -p "$HOME/.config/opencode"
+    cat > "$HOME/.config/opencode/opencode.json" <<'JSONEOF'
+    {
+      "$schema": "https://opencode.ai/config.json",
+      "providers": {
+        "ouranos1": {
+          "name": "Ouranos1",
+          "package": "@opencode/ai/providers/openai-compatible",
+          "settings": {
+            "baseURL": "{env:OURANOS_BASE_URL}",
+            "apiKey": "{env:OURANOS_API_KEY}",
+            "timeout": 1200000,
+            "headerTimeout": 300000,
+            "chunkTimeout": 180000
+          },
+          "models": {
+            "default": {
+              "name": "Ouranos GPU (stable slot)",
+              "limit": {
+                "context": 131072,
+                "output": 16384
+              },
+              "capabilities": {
+                "reasoning": {
+                  "supported": true,
+                  "effort": ["xhigh", "high", "low", "off"]
+                }
+              }
+            },
+            "qwen4-35b-a3b": {
+              "name": "qwen4-35b-a3b",
+              "limit": {
+                "context": 131072,
+                "output": 16384
+              },
+              "capabilities": {
+                "reasoning": {
+                  "supported": true,
+                  "effort": ["xhigh", "high", "low", "off"]
+                }
+              }
+            }
+          }
+        },
+        "chatlab": {
+          "name": "LIS Lab",
+          "package": "@opencode/ai/providers/openai-compatible",
+          "settings": {
+            "baseURL": "https://chat.lis-lab.fr/api",
+            "apiKey": "{env:LIS_LAB_API_KEY}",
+            "timeout": 900000,
+            "headerTimeout": 300000,
+            "chunkTimeout": 120000
+          },
+          "models": {
+            "lismodel1": {
+              "name": "LIS model 1 (DeepSeek V4.1 Flash)",
+              "limit": {
+                "context": 1048576,
+                "output": 16384
+              }
+            }
+          }
+        }
+      }
+    }
+    JSONEOF
   EOT
   dir            = "/workspaces"
 
