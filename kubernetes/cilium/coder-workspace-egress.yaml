@@ -32,6 +32,9 @@
 #      (docker.io) : sans ces FQDN, le default-deny tuerait le chemin de
 #      fallback d'envbuilder (filet de sécurité mort si le build devcontainer
 #      primary échoue). Ports 80/443 (redirections).
+#   5. Provider IA chatlab (OPS-99 / CDE-4 §6.3) : chat.lis-lab.fr en 443
+#      SEUL (API https ; le port 80 n'est PAS ouvert pour ce FQDN — entrée
+#      egress dédiée plus bas, distincte du bloc FQDN public 80/443).
 #
 # NOTE DE VERIFICATION : les labels cibles sont établis depuis le GIT
 # (template main.tf + chart vendoré). La vérification live
@@ -48,7 +51,7 @@ spec:
   description: >-
     Egress minimal des pods workspace Coder (app.kubernetes.io/name=coder-workspace) :
     DNS kube-dns, serveur coder in-cluster, Traefik/svclb (CODER_AGENT_URL),
-    FQDN GitHub + ghcr.io + code-server.dev. N'affecte pas le serveur coder ni coder-db.
+    FQDN GitHub + ghcr.io + code-server.dev + chat.lis-lab.fr (provider IA chatlab, OPS-99). N'affecte pas le serveur coder ni coder-db.
   endpointSelector:
     matchLabels:
       app.kubernetes.io/name: coder-workspace
@@ -88,6 +91,18 @@ spec:
         - ports:
             - port: "8443"
               protocol: TCP
+            - port: "443"
+              protocol: TCP
+    # OPS-99 (CDE-4 §6.3) : provider IA chatlab — https://chat.lis-lab.fr/api
+    # (rproxy -> 139.124.22.49, Internet public). Le DNS proxifié Cilium est déjà
+    # couvert par rules dns "*" plus haut. Port 443 SEUL (strict scope ticket :
+    # l'API est https). NB : ouranos1 (gateway vLLM 10.0.0.12:8000) est VOLONTAIREMENT
+    # ABSENT — chemin IP bloqué par le firewall LIS en attente d'arbitrage (CDE-4
+    # §8(a)) ; une règle toCIDR serait aujourd'hui inactive (CDE-4 §6.3).
+    - toFQDNs:
+        - matchName: chat.lis-lab.fr
+      toPorts:
+        - ports:
             - port: "443"
               protocol: TCP
     - toFQDNs:

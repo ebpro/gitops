@@ -1,0 +1,48 @@
+# OPS-99 (CDE-4 §4/§6.2) — ESO: Vault secret/ai/coder-providers -> K8s Secret
+# coder-ai-keys (ns coder). Consumer: template Coder solen-pilot
+# (docs/coder-templates/solen-pilot/main.tf) via secretKeyRef sur le pod
+# workspace — clés des providers IA ouranos1 + chatlab (OURANOS_API_KEY,
+# LIS_LAB_API_KEY).
+#
+# PLACEMENT: kubernetes/postgresql/ (syncé par l'app postgresql-manifests,
+# wave 15) selon la convention documentée dans bootstrap/app-coder.yaml
+# (« Les Secrets du ns coder sont créés par ESO sous app-postgresql ») —
+# comme coder-db-external-secret.yaml et coder-oidc-external-secret.yaml.
+# PAS kubernetes/coder/: appset-manifests.yaml nomme chaque app générée
+# '{{path.basename}}' → collision avec l'app standalone `coder`
+# (bootstrap/app-coder.yaml) si le path était ajouté à l'AppSet.
+#
+# DIFFÉRENCE CRITIQUE avec coder-db-external-secret.yaml: les clés sont
+# exposées sous leurs noms LITTÉRAUX (OURANOS_API_KEY / LIS_LAB_API_KEY) —
+# consommées par secret_key_ref key=<nom de la variable d'env> côté template.
+# Un miroir littéral de coder-db renommerait en url/username/password ->
+# CreateContainerConfigError au démarrage du pod workspace (CDE-4 §4).
+#
+# PRÉREQUIS (HITL): la feuille Vault secret/ai/coder-providers (KV-v2
+# user-path, SANS préfixe secret/data/) doit être seedée AVANT le sync, sinon
+# l'ESO rapporte SecretSyncedError et réessaie — inoffensif. Valeurs issues de
+# gopass secrets/env ; jamais écrites dans git/Plane.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: coder-ai-keys
+  namespace: coder
+spec:
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: vault
+  refreshInterval: 24h
+  target:
+    name: coder-ai-keys
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      type: Opaque
+      data:
+        OURANOS_API_KEY: '{{ .OURANOS_API_KEY }}'
+        LIS_LAB_API_KEY: '{{ .LIS_LAB_API_KEY }}'
+  dataFrom:
+    - extract:
+        key: ai/coder-providers
