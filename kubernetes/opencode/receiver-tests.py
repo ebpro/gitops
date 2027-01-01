@@ -2429,6 +2429,86 @@ class PromptGateTests(CfgFixture):
         self.assertEqual(sessions[0]["agent"], "orchestration/lead")
 
 
+class RouteBranchTests(CfgFixture):
+    """OPS-104 : champ optionnel `branch` par route (défaut `origin/main`).
+    Fix NMS : dépôt develop-only, sans main -> un create_worktree hardcodé
+    `origin/main` rendait HTTP 400 `fatal: invalid reference: origin/main`
+    (mesuré 2027-01-01 sur lsis-1). La branche de la route est passée à
+    `POST /api/worktree` ET aux instructions de branche du prompt."""
+
+    def _payload(self):
+        return {"event": "issue.update",
+                "data": {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                         "project_identifier": "OPS", "sequence_id": 12,
+                         "state": {"group": "unstarted", "name": "Ready"}}}
+
+    def _routes(self, branch=None):
+        route = {"machine": "lsis-2",
+                 "directory": "/mnt/hdd/home/bruno/gitops",
+                 "agent": "orchestration/lead"}
+        if branch is not None:
+            route["branch"] = branch
+        return {LIVE_PROJECT_UUID: route, "_default": None}
+
+    def test_route_branch_passed_to_create_worktree(self):
+        # (a) route avec `branch: origin/develop` -> payload worktree + prompt
+        cfg = self.make_cfg(routes_obj=self._routes("origin/develop"))
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        creates = ft.worktree_create_payloads()
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0]["branch"], "origin/develop")
+        self.assertEqual(creates[0]["name"], "OPS-12")
+        prompts = ft.prompt_payloads()
+        self.assertEqual(len(prompts), 1)
+        text = prompts[0]["text"]
+        self.assertIn("posé en détaché sur origin/develop", text)
+        self.assertIn("git fetch origin develop", text)
+        self.assertIn("git switch -c agent/OPS-12 origin/develop", text)
+        self.assertNotIn("origin/main", text)
+
+    def test_default_route_branch_remains_origin_main(self):
+        # (b) route SANS champ `branch` -> payload et prompt restent origin/main
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = FakeTransport()
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        creates = ft.worktree_create_payloads()
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0]["branch"], "origin/main")
+        text = ft.prompt_payloads()[0]["text"]
+        self.assertIn("posé en détaché sur origin/main", text)
+        self.assertIn("git fetch origin main", text)
+        self.assertIn("git switch -c agent/OPS-12 origin/main", text)
+        self.assertNotIn("develop", text)
+
+    def test_dispatch_prompt_uses_route_branch(self):
+        # (c) _dispatch_prompt dérive la branche de la route ; défaut
+        # byte-identique (== route sans champ == branche explicite origin/main)
+        ev = app.Event({"event": "issue", "data": {"state": {"name": "Ready"}}})
+        text = app._dispatch_prompt("NMS-12", "/repo",
+                                    {"branch": "origin/develop"}, ev,
+                                    code="NMS-12")
+        self.assertIn("posé en détaché sur origin/develop", text)
+        self.assertIn("git fetch origin develop", text)
+        self.assertIn("git switch -c agent/NMS-12 origin/develop", text)
+        self.assertNotIn("origin/main", text)
+        default = app._dispatch_prompt("OPS-12", "/repo", {}, ev, code="OPS-12")
+        self.assertIn("posé en détaché sur origin/main", default)
+        self.assertIn("git fetch origin main", default)
+        self.assertIn("git switch -c agent/OPS-12 origin/main", default)
+        self.assertNotIn("develop", default)
+        explicit_main = app._dispatch_prompt(
+            "OPS-12", "/repo", {"branch": "origin/main"}, ev, code="OPS-12")
+        self.assertEqual(explicit_main, default)
+        self.assertEqual(
+            app._dispatch_prompt("OPS-12", "/repo", None, ev, code="OPS-12"),
+            default)
+
+
 class RoutesTableTests(unittest.TestCase):
     """OPS-39 DoD #7 (FIX 4) : la table gravée de gen.py — clefs uuid SEULES
     (aucune clef d'identifier résiduelle « OPS »/« GPU ») et agent OpenCode
@@ -2488,6 +2568,10 @@ class RoutesTableTests(unittest.TestCase):
                          "/Users/bruno/Documents/teaching-repos/"
                          "notebook-microservices-101")
         self.assertEqual(nms_route["agent"], "teaching/lead")
+        # OPS-104 : dépôt NMS develop-only -> branche de base explicite ;
+        # seule route uuid portant un champ `branch`.
+        self.assertEqual(nms_route.get("branch"), "origin/develop")
+        self.assertEqual([k for k in uuids if "branch" in routes[k]], [nms])
         self.assertNotIn("workspace", nms_route)
         self.assertNotIn("OPS", routes)
         self.assertNotIn("GPU", routes)

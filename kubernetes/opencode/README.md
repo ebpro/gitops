@@ -278,7 +278,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 199 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 202 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 | `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
@@ -425,6 +425,14 @@ kubectl -n opencode get endpoints opencode-receiver
   défaut `PLANE_WORKSPACE` (`ebpro`). Cas REIA (uuid
   `915b83b8-f5ae-4e0a-967d-67ca51b42601`) : `"workspace": "immobilier"`, clone
   `lsis-2` `/mnt/hdd/home/bruno/reia`.
+- **`branch` (optionnel, OPS-104)** = branche de base du worktree du ticket —
+  défaut `origin/main`, inchangé pour toute route sans le champ. Utilisée par
+  `POST /api/worktree` (champ `branch` du payload) ET par le prompt de dispatch
+  (`posé en détaché sur <branch>`, `git fetch origin <court>`,
+  `git switch -c agent/<code> <branch>`). Cas NMS (uuid
+  `57fc4ba7-d215-48c7-bb17-0933b9466750`) : dépôt develop-only, pas de main →
+  `"branch": "origin/develop"` (un `origin/main` dur rendait HTTP 400
+  `fatal: invalid reference: origin/main`, mesuré 2027-01-01 sur lsis-1).
 - **`"_machines"`** = override optionnel de la table machine→URL (toléré, pas
   requis).
 - **Table machine→URL statique, dans le code** (`resolve_machine_base`,
@@ -788,7 +796,7 @@ trou (`app.py` L82-203).
 ### Tests et génération
 
 ```bash
-# 199 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+# 202 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
 python3 kubernetes/opencode/receiver-tests.py
 
 # APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :

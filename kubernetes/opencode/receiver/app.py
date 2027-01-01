@@ -2336,6 +2336,12 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
     machine = str(route.get("machine"))
     directory = str(route.get("directory", ""))
     ticket_key = event.ticket_key(slug)
+    # OPS-104 : branche de base PAR ROUTE — champ optionnel `branch`, défaut
+    # `origin/main` (inchangé pour toutes les routes sans le champ). Cas NMS
+    # (mesuré 2027-01-01 sur lsis-1) : dépôt develop-only, pas de main —
+    # create_worktree sur origin/main rend HTTP 400 `fatal: invalid
+    # reference: origin/main`.
+    branch = str(route.get("branch") or "origin/main")
     # OPS-87 : workspace Plane PAR ROUTE (défaut PLANE_WORKSPACE). REIA vit
     # dans le workspace dédié « immobilier » -> toutes les lectures/écritures
     # Plane (gate, card, claim, preuve, commentaires) passent par ce workspace.
@@ -2566,7 +2572,7 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
                     LOG.warning("cleanup worktree précédent %s: %s", prev_wt,
                                 type(exc).__name__)
             wt_status, wt = oc.create_worktree(
-                project_id, resolved_code or ticket_key)
+                project_id, resolved_code or ticket_key, branch)
             if isinstance(wt, dict):
                 worktree_dir = wt.get("directory")
             if wt_status not in (200, 201) or not worktree_dir:
@@ -2851,10 +2857,18 @@ def _dispatch_prompt(ticket_key, directory, route, event, code=None,
     littéral `ebpro` dans app.py hors le défaut de `Config.plane_workspace`) ;
     sans workspace ni défaut résolu, la mention `(workspace …)` est omise.
 
+    `branch` (OPS-104, champ optionnel de la route, défaut `origin/main`) :
+    branche de base du worktree détaché et des instructions du prompt —
+    `origin/develop` pour NMS (dépôt develop-only, pas de main). Le fetch
+    utilise le nom court (`develop`), le switch -c la ref complète.
+
     L'instruction de branche est resume-or-create (OPS-39 DoD #8) : un
     replay/self-heal ne meurt jamais sur une branche `agent/<code>` déjà
     créée (elle est reprise), et jamais d'écrasement forcé."""
     code = code or ticket_key
+    base_branch = str((route or {}).get("branch") or "origin/main")
+    short_branch = (base_branch[len("origin/"):]
+                    if base_branch.startswith("origin/") else base_branch)
     ws = str(workspace or (route or {}).get("workspace") or default_workspace
              or "")
     ws_suffix = f" (workspace {ws})" if ws else ""
@@ -2865,10 +2879,10 @@ def _dispatch_prompt(ticket_key, directory, route, event, code=None,
         f"{directory}. Relis le ticket sur Plane{ws_suffix}, prends-le en "
         f"charge et produis la preuve attendue ; le merge reste HITL (humain). "
         f"Isolation (OPS-26) : ce dépôt est un worktree git dédié à {code}, "
-        f"posé en détaché sur origin/main. AVANT tout commit, crée ta branche : "
-        f"git fetch origin main && if git show-ref --verify --quiet "
-        f"refs/heads/agent/{code}; then git switch agent/{code}; "
-        f"else git switch -c agent/{code} origin/main; fi. "
+        f"posé en détaché sur {base_branch}. AVANT tout commit, crée ta "
+        f"branche : git fetch origin {short_branch} && if git show-ref "
+        f"--verify --quiet refs/heads/agent/{code}; then git switch "
+        f"agent/{code}; else git switch -c agent/{code} {base_branch}; fi. "
         f"Ne committe jamais sur la branche d'un autre ticket. "
         f"Commits incrémentaux (OPS-58) : committe après chaque étape "
         f"significative (petit commit atomique à chaque jalon, jamais "
