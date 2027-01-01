@@ -120,6 +120,15 @@ ROUTES = {
         "agent": "orchestration/lead",
         "workspace": "immobilier",
     },
+    # Projet Plane « NMS » (notebook-microservices-101 — brique microservices
+    # enseignement) -> clone DÉDIÉ sur lsis-1 ; agent enseignement (2e route
+    # teaching/lead après TCH). Précondition HORS périmètre OPS-100 : le repo
+    # doit être cloné sur lsis-1 dans le dossier ci-dessous avant dispatch.
+    "57fc4ba7-d215-48c7-bb17-0933b9466750": {
+        "machine": "lsis-1",
+        "directory": "/Users/bruno/Documents/teaching-repos/notebook-microservices-101",
+        "agent": "teaching/lead",
+    },
     "_default": None,
 }
 
