@@ -2382,8 +2382,9 @@ class RoutesTableTests(unittest.TestCase):
     (coder-spike) -> 7 routes ; étendue 2026-12-24 : +OCP (opencode config)
     -> 8 routes ; étendue 2026-12-24 : +CPS (compuscope) -> 9 routes ;
     étendue 2026-12-30 (OPS-87) : +REIA (workspace Plane `immobilier`)
-    -> 10 routes ; TCH = seule exception d'agent (teaching/lead, cf.
-    commentaire ROUTES dans gen.py)."""
+    -> 10 routes ; étendue 2027-01-01 (OPS-100) : +NMS
+    (notebook-microservices-101) -> 11 routes ; TCH et NMS = exceptions
+    d'agent (teaching/lead, cf. commentaire ROUTES dans gen.py)."""
 
     @classmethod
     def setUpClass(cls):
@@ -2404,14 +2405,19 @@ class RoutesTableTests(unittest.TestCase):
         # 2026-12-24 : +1 route projet OCP (opencode config) -> 8
         # 2026-12-24 : +1 route projet CPS (compuscope) -> 9
         # 2026-12-30 : +1 route projet REIA (workspace immobilier) -> 10
-        self.assertEqual(len(uuids), 10)
+        # 2027-01-01 (OPS-100) : +1 route projet NMS
+        # (notebook-microservices-101) -> 11
+        self.assertEqual(len(uuids), 11)
         pattern = (r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
                    r"[0-9a-f]{4}-[0-9a-f]{12}$")
-        # TCH = seule exception au lead par défaut (aa061fb : teaching/lead)
+        # TCH = exception au lead par défaut (aa061fb : teaching/lead) ;
+        # OPS-100 : NMS = 2e exception teaching/lead.
         tch = "f4c2fbf3-2fe6-4cef-93b2-2462240b5f16"
+        nms = "57fc4ba7-d215-48c7-bb17-0933b9466750"
+        teaching_agents = {tch, nms}
         for key in uuids:
             self.assertRegex(key, pattern)
-            expected = ("teaching/lead" if key == tch
+            expected = ("teaching/lead" if key in teaching_agents
                         else "orchestration/lead")
             self.assertEqual(routes[key]["agent"], expected)
         # OPS-87 : route REIA — workspace Plane dédié « immobilier », clone lsis-2
@@ -2420,6 +2426,14 @@ class RoutesTableTests(unittest.TestCase):
         self.assertEqual(reia["directory"], "/mnt/hdd/home/bruno/reia")
         self.assertEqual(reia["workspace"], "immobilier")
         self.assertEqual(reia["agent"], "orchestration/lead")
+        # OPS-100 : route NMS — clone dédié lsis-1, agent teaching/lead
+        nms_route = routes[nms]
+        self.assertEqual(nms_route["machine"], "lsis-1")
+        self.assertEqual(nms_route["directory"],
+                         "/Users/bruno/Documents/teaching-repos/"
+                         "notebook-microservices-101")
+        self.assertEqual(nms_route["agent"], "teaching/lead")
+        self.assertNotIn("workspace", nms_route)
         self.assertNotIn("OPS", routes)
         self.assertNotIn("GPU", routes)
 

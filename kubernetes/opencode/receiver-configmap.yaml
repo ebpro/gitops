@@ -2744,5 +2744,10 @@ data:
         "agent": "orchestration/lead",
         "workspace": "immobilier"
       },
+      "57fc4ba7-d215-48c7-bb17-0933b9466750": {
+        "machine": "lsis-1",
+        "directory": "/Users/bruno/Documents/teaching-repos/notebook-microservices-101",
+        "agent": "teaching/lead"
+      },
       "_default": null
     }
