@@ -17,3 +17,15 @@ script (both are reflected in the tracked `lima.yaml` here).
 
 Edit `lima.yaml` here, commit, then scp to the Mac over `~/.lima/k3s-agent/`.
 One-off package ops go through `limactl shell k3s-agent`.
+
+## Embeddings endpoint probe (OPS-113)
+
+`probe-embeddings.sh` probes the OpenAI-compatible `/v1/embeddings` endpoint
+consumed by the knowledge-base sync (historically `compute-lsis-1:8003`
+bge-m3, then `:1234` LM Studio nomic-embed-text-v1.5 — both measured down
+2027-01-01; no service definition for either lives in any repo, the owner
+process runs on this host outside GitOps). The script reports HTTP status +
+model ids + MEASURED vector length/L2 norm only — never the vector, never
+the bearer key (`EMBEDDINGS_API_KEY` env, populated from gopass at the call
+site). Portable bash+curl+python3: runs from the session host and inside a
+pod (`kubectl cp` + `kubectl exec`) for the k3s-side leg.
