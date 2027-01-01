@@ -68,6 +68,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -1062,14 +1063,35 @@ def resolve_project_id(client: "OpencodeClient", cfg: "Config",
     status, projects = client.list_projects()
     if status != 200 or not isinstance(projects, list):
         return None
+    suffix_ids = set()
     for row in projects:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or not row.get("id"):
             continue
         canon = row.get("canonical")
-        if isinstance(canon, str) and (canon.rstrip("/") or canon) == target \
-                and row.get("id"):
+        if not isinstance(canon, str):
+            continue
+        canon_norm = canon.rstrip("/") or canon
+        if canon_norm == target:
+            # Match EXACT d'abord (comportement historique inchange).
             cfg.project_ids[cache_key] = row["id"]
             return row["id"]
+        # OPS-101 : repli canonique symlink. Mesure serveur lsis-2 (2027-01-01) :
+        # un dossier cree a /home/bruno/dispatch/nms apparait canonialise
+        # /mnt/hdd/home/bruno/dispatch/nms dans GET /api/project (/home est un
+        # symlink resolu par le serveur). Cible absolue seulement, et le
+        # canonique doit se TERMINER par la cible (jamais un prefixe commun).
+        if target.startswith("/") and canon_norm.endswith(target):
+            suffix_ids.add(str(row["id"]))
+    if len(suffix_ids) == 1:
+        pid = next(iter(suffix_ids))
+        cfg.project_ids[cache_key] = pid
+        return pid
+    if len(suffix_ids) > 1:
+        # Review P2 : AMBIGU (plusieurs projets distincts matchent le suffixe)
+        # -> non resolu (fail-closed), jamais « le premier ».
+        LOG.warning("resolve_project_id %s : %d canoniques distincts matchent "
+                    "le suffixe -> non resolu (fail-closed)", target,
+                    len(suffix_ids))
     return None
 
 
@@ -1172,6 +1194,32 @@ class PlaneClient:
             return None
         val = parsed.get("identifier")
         return str(val) if val not in (None, "") else None
+
+    def get_project_description(self, project_uuid):
+        """OPS-101 : texte de description de la ressource projet Plane
+        (`description_html`, repli `description`) — lu pour la gate de
+        provisioning de la route `_default` (URL de depot du projet). Meme
+        contrat defensif que get_project_identifier : tout echec (exception,
+        status != 200, corps non dict) -> None ; description absente -> ""."""
+        url = (
+            f"{self.cfg.plane_api_base}/workspaces/{self.workspace}"
+            f"/projects/{project_uuid}/"
+        )
+        try:
+            status, body = self.t(
+                url, "GET", self._hdr(), None, self.cfg.http_timeout
+            )
+        except Exception:
+            return None
+        parsed = _safe_json(body)
+        if status != 200 or not isinstance(parsed, dict):
+            return None
+        text = parsed.get("description_html")
+        if text in (None, ""):
+            text = parsed.get("description")
+        if not isinstance(text, str):
+            return ""
+        return text
 
     def get_workitem_name(self, project_uuid, wi_uuid):
         """Nom du work-item (« Route Plane webhooks… ») pour le titre de
@@ -1503,6 +1551,77 @@ class OpencodeClient:
             "DELETE",
             {**self._hdr(), "Content-Type": "application/json"},
             json.dumps(payload).encode("utf-8"),
+            self.cfg.http_timeout,
+        )
+        return status
+
+    # --- OPS-101 : provisioning par-projet (API shell + vcs init) ----------- #
+
+    def shell_create(self, command):
+        """POST /api/shell body {"command": "<cmd>"} (surface mesuree sur le
+        serveur lsis-2, /openapi.json) : 200 {"location": ..., "data": {"id":
+        "sh_...", "status": "running", ...}}. Enveloppe `data` deballee (meme
+        tolerance que get_session/create_worktree). Retourne (status, parsed)."""
+        status, body = self.t(
+            self.base_url + "/api/shell",
+            "POST",
+            {**self._hdr(), "Content-Type": "application/json"},
+            json.dumps({"command": command}).encode("utf-8"),
+            self.cfg.http_timeout,
+        )
+        parsed = _safe_json(body)
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+            parsed = parsed["data"]
+        return status, parsed
+
+    def shell_get(self, shell_id):
+        """GET /api/shell/{id} : etat du shell (`status` enum running|exited|
+        timeout|killed, `exit` number). Meme deballee defensive."""
+        status, body = self.t(
+            self.base_url + "/api/shell/" + urllib.parse.quote(shell_id),
+            "GET",
+            self._hdr(),
+            None,
+            self.cfg.http_timeout,
+        )
+        parsed = _safe_json(body)
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+            parsed = parsed["data"]
+        return status, parsed
+
+    def shell_output(self, shell_id):
+        """GET /api/shell/{id}/output : sortie du shell (best-effort, l'appelant
+        tronque et n'en met qu'un extrait court dans la carte)."""
+        status, body = self.t(
+            self.base_url
+            + "/api/shell/"
+            + urllib.parse.quote(shell_id)
+            + "/output",
+            "GET",
+            self._hdr(),
+            None,
+            self.cfg.http_timeout,
+        )
+        parsed = _safe_json(body)
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+            parsed = parsed["data"]
+        return status, parsed
+
+    def vcs_init(self, directory):
+        """POST /api/vcs/init?location[directory]=<dir> : enregistre le dossier
+        comme projet connu du serveur. Mesure : 204 sur un dossier nu, 409
+        quand un depot git est deja initialise — les DEUX mettent le dossier
+        dans GET /api/project. Retourne le statut brut (l'appelant accepte 2xx
+        ou 409)."""
+        url = (
+            self.base_url + "/api/vcs/init?location[directory]="
+            + urllib.parse.quote(str(directory), safe="")
+        )
+        status, _ = self.t(
+            url,
+            "POST",
+            {**self._hdr(), "Content-Type": "application/json"},
+            None,
             self.cfg.http_timeout,
         )
         return status
@@ -1983,6 +2102,195 @@ def find_missing_contract_fields(text) -> tuple:
     return tuple(missing)
 
 
+# --------------------------------------------------------------------------- #
+# OPS-101 : route _default — dossier par-projet + gate de provisioning          #
+# --------------------------------------------------------------------------- #
+# Identifiant de projet Plane : caracteres STRICTS (jamais un chemin construit
+# depuis un texte arbitraire — le dossier derive est <base>/<identifier-lower>).
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+# Liste blanche STRICTE de l URL de depot lue dans la description du projet
+# Plane. L URL est ensuite embarquee dans une commande shell executee sur
+# lsis-2 : seuls ces caracteres passent ; tout le reste (;, |, &, $, (), `,
+# <>, guillemets, backslash, espace) fait echouer le fullmatch -> pas d URL.
+_REPO_URL_HTTPS_RE = re.compile(
+    r"https://[A-Za-z0-9.-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+_REPO_URL_SSH_RE = re.compile(
+    r"git@[A-Za-z0-9.-]+:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+_REPO_URL_BARE_RE = re.compile(
+    r"github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+
+SHELL_POLL_MAX = 20        # polls bornes de GET /api/shell/{id}
+SHELL_POLL_INTERVAL = 1.0  # s entre deux polls
+
+
+def _allowlisted_repo_url(token):
+    """OPS-101 : normalise un JETON candidat s'il FULLMATCHE la liste blanche
+    (formes https / SCP-like `git@host:owner/repo` / `github.com/owner/repo`
+    nu). Retourne l URL shell-safe (chars [A-Za-z0-9._:/@-]) ou None.
+    Helper UNIQUE partage par les jetons de texte et les href HTML — la liste
+    blanche et le fullmatch sont donc identiques pour les deux voies."""
+    if not isinstance(token, str) or not token:
+        return None
+    if _REPO_URL_HTTPS_RE.fullmatch(token):
+        return token
+    if _REPO_URL_SSH_RE.fullmatch(token):
+        return token
+    if _REPO_URL_BARE_RE.fullmatch(token):
+        if token.endswith(".git"):
+            return "https://" + token
+        return "https://" + token + ".git"
+    return None
+
+
+_HREF_RE = re.compile(r"""href\s*=\s*(?:"([^"\s]+)"|'([^'\s]+)')""")
+
+
+def extract_repo_url(text):
+    """OPS-101 : URL de depot du projet, extraite de la description Plane.
+
+    DEUX voies, MÊME liste blanche (`_allowlisted_repo_url`, fullmatch) :
+      1. `href="..."` du HTML brut (lien riche / markdown dont le texte
+         d ancre est un libelle personnalise, ex. <a href="https://host/o/r">
+         depot</a>) — valeur de-echappee puis validee par la liste blanche ;
+      2. texte strippe du HTML puis decoupe en jetons separes par des espaces ;
+         un jeton est retenu s'il FULLMATCHE une des trois formes :
+           * https://<host>/<owner>/<repo>[.git]  -> rendu tel quel ;
+           * git@<host>:<owner>/<repo>[.git]      -> SCP-like, rendu tel quel ;
+           * github.com/<owner>/<repo>[.git]      -> normalise https://github.com/...git.
+    Tout jeton/href hors liste blanche (metacaracteres shell colles a l URL,
+    guillemets, backslash, `$`, `;`, `|`, `&`, parentheses, backtick, etc.)
+    est IGNORE -> None s'il n'y a aucun candidat valide. Le resultat ne
+    contient que [A-Za-z0-9._:/@-] : shell-safe sans quoting."""
+    if not isinstance(text, str) or not text:
+        return None
+    for match in _HREF_RE.finditer(text):
+        candidate = html.unescape(match.group(1) or match.group(2) or "")
+        url = _allowlisted_repo_url(candidate.strip())
+        if url:
+            return url
+    stripped = _strip_html(text)
+    if not stripped:
+        return None
+    for token in stripped.split():
+        url = _allowlisted_repo_url(token)
+        if url:
+            return url
+    return None
+
+
+def _run_shell(oc, command, max_polls=None, interval=None):
+    """OPS-101 : execute une commande via l API shell du serveur opencode
+    (POST /api/shell puis poll BORNE GET /api/shell/{id}). Retourne (ok,
+    detail) — ok = status "exited" ET exit == 0 ; detail = courte chaine sans
+    secret (statut/exit + extrait de sortie tronque). Jamais de boucle non
+    bornee : max_polls polls (defaut SHELL_POLL_MAX)."""
+    if max_polls is None:
+        max_polls = SHELL_POLL_MAX
+    if interval is None:
+        interval = SHELL_POLL_INTERVAL
+    try:
+        status, parsed = oc.shell_create(command)
+    except Exception as exc:  # noqa: BLE001 - transport : echec de provisioning
+        return False, "shell create : " + type(exc).__name__
+    if status not in (200, 201) or not isinstance(parsed, dict):
+        return False, f"shell create HTTP {status}"
+    shell_id = parsed.get("id")
+    if not shell_id:
+        return False, "shell create sans id"
+    data = parsed
+    polls = 0
+    while data.get("status") in (None, "running"):
+        if polls >= max_polls:
+            return False, f"shell timeout (status={data.get('status')!r})"
+        if polls:
+            time.sleep(interval)
+        try:
+            gstatus, gparsed = oc.shell_get(shell_id)
+        except Exception as exc:  # noqa: BLE001
+            return False, "shell get : " + type(exc).__name__
+        if gstatus != 200 or not isinstance(gparsed, dict):
+            return False, f"shell get HTTP {gstatus}"
+        data = gparsed
+        polls += 1
+    st = data.get("status")
+    code = data.get("exit")
+    if st == "exited" and code == 0:
+        return True, ""
+    detail = f"shell {st}, exit {code}"
+    output = ""
+    try:
+        ostatus, oparsed = oc.shell_output(shell_id)
+    except Exception:  # noqa: BLE001 - extrait best-effort
+        ostatus, oparsed = None, None
+    if ostatus == 200 and isinstance(oparsed, dict):
+        output = oparsed.get("output") or ""
+    elif ostatus == 200 and isinstance(oparsed, str):
+        output = oparsed
+    snippet = re.sub(r"\s+", " ", str(output)).strip()[:160]
+    if snippet:
+        detail += " — " + snippet
+    return False, detail
+
+
+def _ensure_provisioned(oc, cfg, base, directory, base_dir, repo_url, machine,
+                        plane, project_uuid, wi_uuid, ticket_key, identifier):
+    """OPS-101 : garantit que `directory` est un projet CONNU du serveur
+    opencode. IDEMPOTENT : projectID deja resolvable -> None, AUCUN appel
+    shell. Sinon : clone via l API shell (`mkdir -p <base_dir> && git clone
+    <url> <directory>` — morceaux valides, quotes par shlex), puis
+    POST /api/vcs/init (2xx ou 409 = succes, mesure : les deux rendent le
+    dossier listable dans GET /api/project).
+
+    Retourne None si le projet est pret ; un Result (carte visible postee)
+    sinon — jamais de dispatch sur un provisioning incomplet."""
+    if resolve_project_id(oc, cfg, base, directory):
+        return None
+    command = "mkdir -p %s && git clone %s %s" % (
+        shlex.quote(base_dir), shlex.quote(repo_url), shlex.quote(directory))
+    ok, detail = _run_shell(oc, command)
+    if not ok:
+        LOG.warning("route _default : provisioning echoue (%s) pour %s "
+                    "(ticket %s)", detail, directory, ticket_key)
+        card = render_card(machine, directory, "provisionnement échoué",
+                           detail or "- (provisionnement)",
+                           public_link(cfg, machine, ""), ticket_key,
+                           code=identifier)
+        _ensure_card(plane, project_uuid, wi_uuid, None, card)
+        return Result(202, "provisioning-failed")
+    try:
+        vstatus = oc.vcs_init(directory)
+    except Exception as exc:  # noqa: BLE001 - transport : echec de provisioning
+        vstatus = None
+        LOG.warning("route _default : vcs/init exception %s pour %s",
+                    type(exc).__name__, directory)
+    if not (isinstance(vstatus, int)
+            and ((200 <= vstatus < 300) or vstatus == 409)):
+        LOG.warning("route _default : vcs/init HTTP %s pour %s "
+                    "(ticket %s) -> provisioning echoue",
+                    vstatus, directory, ticket_key)
+        card = render_card(machine, directory, "provisionnement échoué",
+                           f"- (vcs/init HTTP {vstatus})",
+                           public_link(cfg, machine, ""), ticket_key,
+                           code=identifier)
+        _ensure_card(plane, project_uuid, wi_uuid, None, card)
+        return Result(202, "provisioning-failed")
+    if not resolve_project_id(oc, cfg, base, directory):
+        LOG.error("route _default : projectID opencode toujours introuvable "
+                  "pour %s apres provisioning (ticket %s) -> fail-closed",
+                  directory, ticket_key)
+        card = render_card(machine, directory,
+                           "project introuvable sur le serveur opencode",
+                           "- (fail-closed OPS-26, après provisioning)",
+                           public_link(cfg, machine, ""), ticket_key,
+                           code=identifier)
+        _ensure_card(plane, project_uuid, wi_uuid, None, card)
+        return Result(202, "no-project-id")
+    LOG.info("route _default : projet %s provisionne (clone+init) pour %s",
+             directory, ticket_key)
+    return None
+
+
 def handle_event(cfg: Config, payload: dict, transport=None, now=None) -> Result:
     """Chemin complet. `transport` injectable. Ne lève jamais vers le handler :
     toute anomalie devient un Result + log sans secret.
@@ -2049,13 +2357,18 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
         LOG.info("no-op : uuid projet/work-item indisponible (ticket %s)", ticket_key)
         return Result(202, "no-uuid")
 
-    # OPS-76 : FILTRE DE DISPATCH — deux interdictions strictes AVANT tout
-    # travail de dispatch (machine, secret, worktree, session, carte) :
-    #   (a) label kind:knowledge / blocked:human-decision -> jamais dispatché ;
-    #   (b) contrat canonique 5 champs introuvable dans le body -> jamais dispatché.
-    # Lecture des labels + body en UN appel ?expand=labels. Échec de lecture ->
-    # état INCONNU -> 202 (retry au prochain event), JAMAIS un dispatch : la
-    # prohibition du ticket est stricte (« never dispatch »).
+    # OPS-76 : FILTRE DE DISPATCH — lecture labels + body en UN appel
+    # ?expand=labels, AVANT tout travail de dispatch. Les DEUX interdictions
+    # sont vérifiées à DEUX moments distincts depuis OPS-101 (review P1) :
+    #   (a) label kind:knowledge / blocked:human-decision -> ICI, AVANT la gate
+    #       de provisioning `_default` : un ticket interdit ne reçoit JAMAIS de
+    #       carte, même dans un projet non routé (« jamais de session, jamais
+    #       de carte ») ;
+    #   (b) contrat canonique 5 champs -> APRÈS la gate de provisioning (un
+    #       ticket frais au contrat incomplet reçoit quand même la carte
+    #       visible « provisionnement requis »).
+    # Échec de lecture -> état INCONNU -> 202 (retry au prochain event), JAMAIS
+    # un dispatch : la prohibition du ticket est stricte (« never dispatch »).
     gate = plane.get_workitem_gate_fields(project_uuid, wi_uuid)
     if gate is None:
         LOG.warning("no-op : filtre OPS-76 illisible (ticket %s) -> ack 202",
@@ -2067,6 +2380,49 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
         LOG.warning("skip OPS-76 : label interdit %s (ticket %s) -> pas de dispatch",
                     ",".join(skip_labels), ticket_key)
         return Result(204, "skip-label")
+
+    # OPS-101 : route `_default` (projet NON liste) — staging lsis-2, dossier
+    # par-projet `<directory>/<identifier-lower>` derive de l IDENTIFIER Plane
+    # du projet (jamais un chemin depuis un texte arbitraire), ticket_key
+    # `<identifier>-<seq>`. La gate de provisioning est posee AVANT la
+    # vérification du contrat 5 champs (la prohibition de LABEL, elle, est
+    # déjà passée ci-dessus) : un ticket frais au contrat incomplet recoit
+    # quand meme la carte visible « provisionnement requis ». Les routes
+    # explicites ne passent jamais ici (slug = uuid du projet).
+    is_default = (slug == "_default")
+    provision_url = None
+    base_dir = ""
+    if is_default:
+        identifier = plane.get_project_identifier(project_uuid)
+        if not identifier or not _IDENTIFIER_RE.fullmatch(identifier):
+            LOG.warning("no-op : route _default sans identifier projet sur "
+                        "(projet %s, ticket %s) -> 202",
+                        project_uuid, ticket_key)
+            return Result(202, "no-identifier")
+        slug = identifier
+        base_dir = str(route.get("directory", "")).rstrip("/")
+        directory = base_dir + "/" + identifier.lower()
+        ticket_key = event.ticket_key(slug)
+        # Gate de provisioning : l URL de depot vit dans la description du
+        # projet Plane. Sans URL valide -> carte visible, ZERO appel opencode
+        # (fail-closed : jamais de clone/dispatch).
+        description = plane.get_project_description(project_uuid)
+        provision_url = extract_repo_url(description)
+        if not provision_url:
+            LOG.warning("route _default : aucune URL de depot dans la "
+                        "description du projet (projet %s, ticket %s) -> "
+                        "carte provisionnement requis, aucun dispatch",
+                        project_uuid, ticket_key)
+            card = render_card(
+                machine, directory, "provisionnement requis",
+                "aucune URL de dépôt dans la description du projet Plane — "
+                "ajouter l'URL du dépôt dans la description du projet (UI) "
+                "puis re-déclencher",
+                public_link(cfg, machine, ""), ticket_key, code=identifier)
+            _ensure_card(plane, project_uuid, wi_uuid, None, card)
+            return Result(200, "provisioning-required")
+
+    # OPS-76 (b) : contrat canonique 5 champs — APRÈS la gate de provisioning.
     missing = find_missing_contract_fields(body)
     if missing:
         LOG.warning("skip OPS-76 : contrat 5 champs incomplet (ticket %s, "
@@ -2098,6 +2454,18 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
 
     password = password_bytes.decode("utf-8", "replace")
     oc = OpencodeClient(cfg, transport, base, password)
+
+    # OPS-101 : provisioning de la route `_default` (URL de depot validee).
+    # IDEMPOTENT : projet deja connu du serveur -> aucun appel shell. En cas
+    # d'echec, _ensure_provisioned a poste la carte visible et retourne le
+    # Result (aucun dispatch).
+    if is_default:
+        provisioned = _ensure_provisioned(
+            oc, cfg, base, directory, base_dir, provision_url, machine,
+            plane, project_uuid, wi_uuid, ticket_key, slug)
+        if provisioned is not None:
+            return provisioned
+
     session_id = derive_session_id(ticket_key)
 
     # Fenêtres EN MÉMOIRE (seule source relisible, cf docstring). Le get_session
