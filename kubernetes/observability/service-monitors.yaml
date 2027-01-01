@@ -203,6 +203,33 @@ spec:
       interval: 30s
       scrapeTimeout: 10s
 ---
+# OPS-102: 4th component family member. Live labels verified 2027-01-01
+# (kubectl get svc -n kyverno --show-labels:
+#  kyverno-reports-controller-metrics carries
+#  app.kubernetes.io/name=kyverno-reports-controller;
+#  ports = metrics-port/8000).
+# Same pattern as the 3 OPS-80 blocks above.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kyverno-reports-controller
+  namespace: kyverno
+  labels:
+    release: kube-prometheus
+spec:
+  jobLabel: app.kubernetes.io/name
+  namespaceSelector:
+    matchNames:
+      - kyverno
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kyverno-reports-controller
+  endpoints:
+    - port: metrics-port
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
