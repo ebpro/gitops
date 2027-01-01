@@ -128,10 +128,14 @@ ROUTES = {
     # enseignement) -> clone DÉDIÉ sur lsis-1 ; agent enseignement (2e route
     # teaching/lead après TCH). Précondition HORS périmètre OPS-100 : le repo
     # doit être cloné sur lsis-1 dans le dossier ci-dessous avant dispatch.
+    # OPS-104 : dépôt develop-only (PAS de main) — mesuré 2027-01-01 sur
+    # lsis-1 : create_worktree sur origin/main rend HTTP 400 `fatal: invalid
+    # reference: origin/main` -> champ optionnel `branch` = origin/develop.
     "57fc4ba7-d215-48c7-bb17-0933b9466750": {
         "machine": "lsis-1",
         "directory": "/Users/bruno/Documents/teaching-repos/notebook-microservices-101",
         "agent": "teaching/lead",
+        "branch": "origin/develop",
     },
     # OPS-101 : defaut pour les projets NON listes — staging lsis-2. Le
     # receiver derive un dossier par-projet `<directory>/<identifier-lower>`
