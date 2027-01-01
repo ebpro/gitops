@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP_PATH = os.path.join(HERE, "receiver", "app.py")
@@ -112,6 +113,22 @@ class FakeTransport:
         # AU VERROU : sans cfg.ticket_lock, les deux threads se marchent
         # dessus (worktree -2 + session doublon) — mesuré 10/10 côté mutant.
         self.call_delay = 0.0
+        # OPS-101 : provisioning par-projet (route `_default`) —
+        # /api/shell + /api/vcs/init + identifier/description du projet Plane.
+        # project_uuid -> identifier ("OPS" par défaut) ; une valeur None
+        # simule un identifier illisible (projet sans code humain).
+        self.project_identifiers = {}
+        # project_uuid -> description_html (absent -> pas de description).
+        self.project_descriptions = {}
+        self.shell_commands = []  # commandes POSTées sur /api/shell
+        self.shell_create_status = 200  # override statut POST /api/shell
+        self.shell_status = "exited"  # statut final de GET /api/shell/{id}
+        self.shell_exit = 0  # code exit du shell
+        self.shell_pending = 0  # nb de GET "running" avant le statut final
+        self.shell_output_text = ""  # sortie de GET /api/shell/{id}/output
+        self.vcs_init_status = 204  # statut POST /api/vcs/init (409 = déjà init)
+        self.vcs_init_calls = []  # URLs POSTées sur /api/vcs/init
+        self._shell_polls = {}  # shell_id -> nb de GET déjà servis
 
     def __call__(self, url, method, headers, data, timeout):
         if self.call_delay:
@@ -219,6 +236,39 @@ class FakeTransport:
                                   if v != directory}
                 return 204, b""
 
+        # --- opencode : provisioning OPS-101 (/api/shell, /api/vcs/init) ---- #
+        if "/api/shell" in url:
+            if url.endswith("/api/shell") and method == "POST":
+                if self.shell_create_status != 200:
+                    return self.shell_create_status, json.dumps(
+                        {"error": "shell refused"}).encode()
+                self.shell_commands.append((body or {}).get("command", ""))
+                shell_id = "sh_test1"
+                self._shell_polls[shell_id] = 0
+                # Forme RÉELLE mesurée (lsis-2, /openapi.json) : 200 +
+                # {"location":…, "data": {"id": "sh_…", "status": "running"}}.
+                return 200, json.dumps({
+                    "location": {"directory": "/home/bruno"},
+                    "data": {"id": shell_id, "status": "running", "exit": None},
+                }).encode()
+            if method == "GET" and "/api/shell/" in url:
+                shell_id = url.split("/api/shell/")[1].split("/")[0]
+                if url.endswith("/output"):
+                    return 200, json.dumps(
+                        {"data": {"output": self.shell_output_text}}).encode()
+                served = self._shell_polls.get(shell_id, 0) + 1
+                self._shell_polls[shell_id] = served
+                status = ("running" if served <= self.shell_pending
+                          else self.shell_status)
+                return 200, json.dumps({
+                    "data": {"id": shell_id, "status": status,
+                             "exit": self.shell_exit},
+                }).encode()
+
+        if "/api/vcs/init" in url and method == "POST":
+            self.vcs_init_calls.append(url)
+            return self.vcs_init_status, b""
+
         # --- Plane ---------------------------------------------------------- #
         if "/comments/" in url:
             tail = url.split("/comments/", 1)[1].strip("/")
@@ -237,7 +287,12 @@ class FakeTransport:
                 and "/work-items/" not in path:
             if self.plane_meta_down:
                 return 500, b""
-            return 200, json.dumps({"identifier": "OPS", "name": "Operations"}).encode()
+            proj = path.rstrip("/").split("/projects/")[-1]
+            payload = {"name": "Operations",
+                       "identifier": self.project_identifiers.get(proj, "OPS")}
+            if proj in self.project_descriptions:
+                payload["description_html"] = self.project_descriptions[proj]
+            return 200, json.dumps(payload).encode()
 
         if method == "GET" and re.search(r"/work-items/[^/]+/$", path):
             wi_uuid = path.rstrip("/").split("/work-items/")[-1]
@@ -2437,6 +2492,20 @@ class RoutesTableTests(unittest.TestCase):
         self.assertNotIn("OPS", routes)
         self.assertNotIn("GPU", routes)
 
+    def test_default_route_lsis2_staging_and_last_key(self):
+        # OPS-101 : `_default` porte le staging lsis-2 (plus de null) et reste
+        # la DERNIÈRE clef (l'ordre d'insertion entre dans le hash du ConfigMap).
+        self.assertEqual(
+            self.gen.ROUTES["_default"],
+            {"machine": "lsis-2",
+             "directory": "/home/bruno/dispatch",
+             "agent": "orchestration/lead"},
+        )
+        self.assertEqual(list(self.gen.ROUTES)[-1], "_default")
+        # les 11 routes uuid sont intactes (aucun reordonnancement ajoute)
+        uuids = [k for k in self.gen.ROUTES if not k.startswith("_")]
+        self.assertEqual(len(uuids), 11)
+
 
 class MultiWebhookSecretTests(CfgFixture):
     """OPS-87 : plusieurs secrets HMAC webhook acceptés sur la même URL
@@ -3928,6 +3997,492 @@ class Ops70CompletionProofTests(CfgFixture):
 
         self.assertEqual(app.completion_proof(_PDown(), "pj", "wi"),
                          (False, None))
+
+
+# --------------------------------------------------------------------------- #
+# OPS-101 : route _default — staging lsis-2, dossier par-projet, gate de        #
+# provisioning                                                                  #
+# --------------------------------------------------------------------------- #
+class ProvisioningTransport(FakeTransport):
+    """FakeTransport qui simule le serveur opencode avant/après `vcs/init` :
+    avant, `GET /api/project` ne connaît pas le dossier ; après un POST
+    `/api/vcs/init` accepté (2xx ou 409), il le liste avec le `canonical`
+    CANONIALISÉ fourni (mesure lsis-2 : /home/bruno/dispatch/nms apparaît
+    /mnt/hdd/home/bruno/dispatch/nms — /home est un symlink résolu serveur)."""
+
+    def __init__(self, canonical, pid="pid-nms"):
+        super().__init__()
+        self.canonical = canonical
+        self.pid = pid
+        self.provisioned = False
+
+    def __call__(self, url, method, headers, data, timeout):
+        if "/api/vcs/init" in url and method == "POST":
+            resp = super().__call__(url, method, headers, data, timeout)
+            if resp[0] in (200, 201, 202, 204, 409):
+                self.provisioned = True
+            return resp
+        if url.endswith("/api/project") and method == "GET":
+            self.calls.append((method, url, dict(headers), data))
+            rows = ([{"id": self.pid, "canonical": self.canonical}]
+                    if self.provisioned else [])
+            return 200, json.dumps(rows).encode()
+        return super().__call__(url, method, headers, data, timeout)
+
+
+class DefaultRoutingTests(CfgFixture):
+    """OPS-101 : route `_default` -> staging lsis-2 (/home/bruno/dispatch),
+    dossier par-projet `<directory>/<identifier-lower>`, ticket_key
+    `<IDENTIFIER>-<seq>`, gate de provisioning visible AVANT le filtre OPS-76.
+    Les routes explicites restent hors de ce chemin (inchangées)."""
+
+    UNKNOWN_PROJECT = "11111111-2222-3333-4444-555555555555"
+    STAGING = {"machine": "lsis-2",
+               "directory": "/home/bruno/dispatch",
+               "agent": "orchestration/lead"}
+    REPO_URL = "https://gitea.ebruno.fr/bruno/notebook-microservices-101.git"
+
+    def _routes(self):
+        return {
+            LIVE_PROJECT_UUID: {
+                "machine": "lsis-2",
+                "directory": "/mnt/hdd/home/bruno/gitops",
+                "agent": "orchestration/lead",
+            },
+            "_default": dict(self.STAGING),
+        }
+
+    def _payload(self, project=None, ident=None, wi="wi-uuid-1", seq=12):
+        data = {"id": wi, "project": project or self.UNKNOWN_PROJECT,
+                "sequence_id": seq,
+                "state": {"group": "unstarted", "name": "Ready"}}
+        if ident is not None:
+            data["project_identifier"] = ident
+        return {"event": "issue.update", "data": data}
+
+    def _cards(self, ft):
+        out = []
+        for body in ft.plane_comment_bodies():
+            html_body = json.loads(body.decode("utf-8"))["comment_html"]
+            if html_body.startswith("<ul>"):
+                out.append(html_body)
+        return out
+
+    def _opencode_urls(self, ft):
+        return [u for (_m, u, _h, _d) in ft.calls
+                if u.startswith("http://10.2.248.31")]
+
+    # -- (a) routage par defaut : dossier par-projet + ticket_key NMS --------- #
+    def test_default_route_derives_dir_and_ticket_key(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = FakeTransport()
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.project_descriptions[self.UNKNOWN_PROJECT] = (
+            f"<p>Dépôt du projet : {self.REPO_URL}</p>")
+        ft.projects = [{"id": "pid-nms",
+                        "canonical": "/home/bruno/dispatch/nms"}]
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        # IDEMPOTENT : projet deja connu -> aucun appel shell/vcs init
+        self.assertEqual(ft.shell_commands, [])
+        self.assertEqual(ft.vcs_init_calls, [])
+        creates = ft.worktree_create_payloads()
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0]["name"], "NMS-12")
+        self.assertEqual(creates[0]["projectID"], "pid-nms")
+        sessions = ft.session_create_payloads()
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["title"].split(" — ")[0], "NMS-12")
+        self.assertEqual(sessions[0]["metadata"]["ticket_key"], "NMS-12")
+        prompts = ft.prompt_payloads()
+        self.assertIn("agent/NMS-12", prompts[0]["text"])
+        cards = self._cards(ft)
+        self.assertEqual(len(cards), 1)
+        self.assertIn("agent/NMS-12", cards[0])
+        # veilleur : ctx derive (dossier par-projet + ticket_key NMS-12)
+        sid = app.derive_session_id("NMS-12")
+        self.assertIn(sid, cfg.watcher.watched())
+        ctx = cfg.watcher._ctx_by_session[sid]
+        self.assertEqual(ctx["ticket_key"], "NMS-12")
+        self.assertEqual(ctx["directory"], "/home/bruno/dispatch/nms")
+
+    # -- (b) gate de provisioning : sans URL -> carte, ZERO appel opencode --- #
+    def test_provisioning_required_no_url_card_zero_opencode(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = FakeTransport()
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.project_descriptions[self.UNKNOWN_PROJECT] = (
+            "<p>projet neuf, pas encore de dépôt</p>")
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note),
+                         (200, "provisioning-required"))
+        self.assertEqual(self._opencode_urls(ft), [])
+        self.assertEqual(ft.shell_commands, [])
+        self.assertEqual(ft.vcs_init_calls, [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(cfg.watcher.watched(), [])
+        cards = self._cards(ft)
+        self.assertEqual(len(cards), 1)
+        self.assertIn("provisionnement requis", cards[0])
+        self.assertIn("/home/bruno/dispatch/nms", cards[0])
+        self.assertIn("agent/NMS", cards[0])
+
+    def test_provisioning_gate_precedes_ops76_filter(self):
+        # Un ticket au contrat incomplet reçoit QUAND MÊME la carte visible :
+        # la gate de provisioning est posée AVANT le filtre OPS-76.
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = FakeTransport()
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.workitem_gate["wi-uuid-1"] = ([], "<p>pas de contrat canonique</p>")
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note),
+                         (200, "provisioning-required"))
+        cards = self._cards(ft)
+        self.assertEqual(len(cards), 1)
+        self.assertIn("provisionnement requis", cards[0])
+
+    def test_prohibited_label_never_gets_provisioning_card(self):
+        # Review P1 : OPS-76 « jamais de session, jamais de carte » — un ticket
+        # kind:knowledge / blocked:human-decision d'un projet NON routé ne doit
+        # PAS recevoir la carte « provisionnement requis » (la prohibition de
+        # label est vérifiée AVANT la gate de provisioning).
+        cfg = self.make_cfg(routes_obj=self._routes())
+        for label in ("kind:knowledge", "blocked:human-decision"):
+            ft = FakeTransport()
+            ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+            ft.workitem_gate["wi-uuid-1"] = ([label], DEFAULT_CONTRACT_BODY)
+            res = app.handle_event(cfg, self._payload(), transport=ft,
+                                   now=1_000_000)
+            self.assertEqual((res.status, res.note), (204, "skip-label"),
+                             msg=label)
+            self.assertEqual(ft.plane_comment_bodies(), [], msg=label)
+            self.assertEqual(self._opencode_urls(ft), [], msg=label)
+            self.assertEqual(ft.shell_commands, [], msg=label)
+            self.assertEqual(cfg.watcher.watched(), [], msg=label)
+
+    # -- (c) URL présente -> clone /api/shell puis /api/vcs/init ------------ #
+    def test_provisioning_clone_init_then_canonical_symlink_resolution(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = ProvisioningTransport("/mnt/hdd/home/bruno/dispatch/nms")
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.project_descriptions[self.UNKNOWN_PROJECT] = (
+            f"<p>Dépôt : {self.REPO_URL}</p>")
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        # 1) clone via l'API shell : commande exacte, chemin dérivé sûr
+        self.assertEqual(len(ft.shell_commands), 1)
+        self.assertEqual(
+            ft.shell_commands[0],
+            f"mkdir -p /home/bruno/dispatch && git clone {self.REPO_URL} "
+            "/home/bruno/dispatch/nms")
+        # 2) enregistrement du dossier comme projet connu du serveur
+        self.assertEqual(len(ft.vcs_init_calls), 1)
+        self.assertIn(
+            "location[directory]="
+            + urllib.parse.quote("/home/bruno/dispatch/nms", safe=""),
+            ft.vcs_init_calls[0])
+        # 3) le canonical SYMLINKÉ (serveur) résout le dossier -> dispatch
+        sessions = ft.session_create_payloads()
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["metadata"]["ticket_key"], "NMS-12")
+        self.assertEqual(sessions[0]["metadata"]["opencode_project_id"],
+                         "pid-nms")
+        self.assertEqual([w["name"] for w in ft.worktree_create_payloads()],
+                         ["NMS-12"])
+        # ordre : POST /api/shell puis POST /api/vcs/init
+        idx_shell = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                         if m == "POST" and u.endswith("/api/shell"))
+        idx_init = next(i for i, (m, u, _h, _d) in enumerate(ft.calls)
+                        if m == "POST" and "/api/vcs/init" in u)
+        self.assertLess(idx_shell, idx_init)
+
+    def test_vcs_init_409_already_git_repo_accepted(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = ProvisioningTransport("/mnt/hdd/home/bruno/dispatch/nms")
+        ft.vcs_init_status = 409  # mesuré : dépôt git déjà initialisé
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.project_descriptions[self.UNKNOWN_PROJECT] = self.REPO_URL
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        self.assertEqual(len(ft.vcs_init_calls), 1)
+        self.assertEqual(len(ft.session_create_payloads()), 1)
+
+    # -- échecs de provisioning : carte visible, aucun dispatch -------------- #
+    def test_clone_failure_posts_card_and_no_dispatch(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = ProvisioningTransport("/mnt/hdd/home/bruno/dispatch/nms")
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.project_descriptions[self.UNKNOWN_PROJECT] = self.REPO_URL
+        ft.shell_status = "exited"
+        ft.shell_exit = 128
+        ft.shell_output_text = "fatal: repository not found"
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note),
+                         (202, "provisioning-failed"))
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.vcs_init_calls, [])
+        cards = self._cards(ft)
+        self.assertTrue(any("provisionnement échoué" in c for c in cards))
+        self.assertTrue(any("repository not found" in c for c in cards))
+        for forbidden in FORBIDDEN:
+            self.assertNotIn(forbidden.decode(), cards[0])
+
+    def test_clone_timeout_posts_card(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = ProvisioningTransport("/mnt/hdd/home/bruno/dispatch/nms")
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.project_descriptions[self.UNKNOWN_PROJECT] = self.REPO_URL
+        ft.shell_status = "running"  # ne sort jamais de "running"
+        orig = app.SHELL_POLL_INTERVAL
+        app.SHELL_POLL_INTERVAL = 0.0
+        try:
+            res = app.handle_event(cfg, self._payload(), transport=ft,
+                                   now=1_000_000)
+        finally:
+            app.SHELL_POLL_INTERVAL = orig
+        self.assertEqual((res.status, res.note),
+                         (202, "provisioning-failed"))
+        self.assertTrue(any("timeout" in c for c in self._cards(ft)))
+        self.assertEqual(ft.session_create_payloads(), [])
+
+    def test_vcs_init_failure_returns_202(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = ProvisioningTransport("/mnt/hdd/home/bruno/dispatch/nms")
+        ft.vcs_init_status = 500
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.project_descriptions[self.UNKNOWN_PROJECT] = self.REPO_URL
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note),
+                         (202, "provisioning-failed"))
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertTrue(any("vcs/init HTTP 500" in c
+                            for c in self._cards(ft)))
+
+    def test_provisioned_but_still_unknown_returns_202_no_project_id(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = FakeTransport()  # projects reste [] : le serveur ne liste jamais
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = "NMS"
+        ft.project_descriptions[self.UNKNOWN_PROJECT] = self.REPO_URL
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (202, "no-project-id"))
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(len(ft.shell_commands), 1)
+        self.assertTrue(any("project introuvable" in c
+                            for c in self._cards(ft)))
+
+    # -- (d) identifier illisible / (e) identifier dangereux ---------------- #
+    def test_unresolvable_identifier_returns_202_no_identifier(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = FakeTransport()
+        ft.project_identifiers[self.UNKNOWN_PROJECT] = None
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (202, "no-identifier"))
+        self.assertEqual(ft.shell_commands, [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        self.assertEqual(ft.worktree_create_payloads(), [])
+        self.assertEqual(ft.plane_comment_bodies(), [])
+        self.assertEqual(cfg.watcher.watched(), [])
+
+    def test_unsafe_identifier_rejected_no_path_built(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = FakeTransport()
+        for evil in ("../etc", "a/b", "NMS;rm", "NMS exec", ""):
+            ft.project_identifiers[self.UNKNOWN_PROJECT] = evil
+            res = app.handle_event(cfg, self._payload(), transport=ft,
+                                   now=1_000_000)
+            self.assertEqual((res.status, res.note), (202, "no-identifier"),
+                             msg=repr(evil))
+        self.assertEqual(ft.shell_commands, [])
+        self.assertEqual(ft.session_create_payloads(), [])
+        for body in ft.plane_comment_bodies():
+            self.assertNotIn("../etc", body.decode("utf-8"))
+
+    # -- (g) repli canonical symlink ---------------------------------------- #
+    def test_resolve_project_id_canonical_symlink_fallback(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        oc = app.OpencodeClient(cfg, ft, "http://oc.test", "fake-pw")
+        # match EXACT : inchangé
+        ft.projects = [{"id": "pid-a",
+                        "canonical": "/mnt/hdd/home/bruno/gitops"}]
+        self.assertEqual(
+            app.resolve_project_id(oc, cfg, "http://oc.test",
+                                   "/mnt/hdd/home/bruno/gitops"), "pid-a")
+        # symlink : canonical = /mnt/hdd/home/... vs dossier /home/...
+        ft.projects = [{"id": "pid-nms",
+                        "canonical": "/mnt/hdd/home/bruno/dispatch/nms"}]
+        self.assertEqual(
+            app.resolve_project_id(oc, cfg, "http://oc.test",
+                                   "/home/bruno/dispatch/nms"), "pid-nms")
+        # non-correspondant -> None (aucun cache négatif)
+        cfg2 = self.make_cfg()
+        ft2 = FakeTransport()
+        ft2.projects = [{"id": "pid-nms",
+                         "canonical": "/mnt/hdd/home/bruno/dispatch/nms"}]
+        oc2 = app.OpencodeClient(cfg2, ft2, "http://oc.test", "fake-pw")
+        self.assertIsNone(app.resolve_project_id(
+            oc2, cfg2, "http://oc.test", "/home/bruno/dispatch/other"))
+        # exact prioritaire sur un suffixe
+        cfg3 = self.make_cfg()
+        ft3 = FakeTransport()
+        ft3.projects = [
+            {"id": "pid-suffix",
+             "canonical": "/mnt/hdd/home/bruno/dispatch/nms"},
+            {"id": "pid-exact", "canonical": "/home/bruno/dispatch/nms"},
+        ]
+        oc3 = app.OpencodeClient(cfg3, ft3, "http://oc.test", "fake-pw")
+        self.assertEqual(
+            app.resolve_project_id(oc3, cfg3, "http://oc.test",
+                                   "/home/bruno/dispatch/nms"), "pid-exact")
+        # AMBIGU (review P2) : deux canoniques DISTINCTS matchent le suffixe
+        # -> non résolu (fail-closed), jamais « le premier ».
+        cfg4 = self.make_cfg()
+        ft4 = FakeTransport()
+        ft4.projects = [
+            {"id": "pid-one",
+             "canonical": "/mnt/hdd/home/bruno/dispatch/nms"},
+            {"id": "pid-two",
+             "canonical": "/srv/home/bruno/dispatch/nms"},
+        ]
+        oc4 = app.OpencodeClient(cfg4, ft4, "http://oc.test", "fake-pw")
+        self.assertIsNone(app.resolve_project_id(
+            oc4, cfg4, "http://oc.test", "/home/bruno/dispatch/nms"))
+        # une seule correspondance (même id répété sur deux lignes) -> résolu
+        cfg5 = self.make_cfg()
+        ft5 = FakeTransport()
+        ft5.projects = [
+            {"id": "pid-same",
+             "canonical": "/mnt/hdd/home/bruno/dispatch/nms"},
+            {"id": "pid-same",
+             "canonical": "/mnt/hdd/home/bruno/dispatch/nms"},
+        ]
+        oc5 = app.OpencodeClient(cfg5, ft5, "http://oc.test", "fake-pw")
+        self.assertEqual(
+            app.resolve_project_id(oc5, cfg5, "http://oc.test",
+                                   "/home/bruno/dispatch/nms"), "pid-same")
+
+    # -- (h) route explicite inchangée -------------------------------------- #
+    def test_explicit_route_unaffected_by_default_logic(self):
+        cfg = self.make_cfg(routes_obj=self._routes())
+        ft = FakeTransport()
+        ft.project_identifiers[LIVE_PROJECT_UUID] = "OPS"
+        res = app.handle_event(cfg, self._payload(project=LIVE_PROJECT_UUID,
+                                                  ident="OPS"),
+                               transport=ft, now=1_000_000)
+        self.assertEqual((res.status, res.note), (200, "ok"))
+        self.assertEqual(ft.shell_commands, [])
+        self.assertEqual(ft.vcs_init_calls, [])
+        self.assertFalse(any("provisionnement" in c
+                             for c in self._cards(ft)))
+        self.assertEqual([w["name"] for w in ft.worktree_create_payloads()],
+                         ["OPS-12"])
+        sid = app.derive_session_id(f"{LIVE_PROJECT_UUID}-12")
+        ctx = cfg.watcher._ctx_by_session[sid]
+        self.assertEqual(ctx["directory"], "/mnt/hdd/home/bruno/gitops")
+
+
+class RepoUrlExtractionTests(unittest.TestCase):
+    """OPS-101 : extract_repo_url — liste blanche STRICTE (l URL finit dans
+    une commande shell exécutée sur lsis-2)."""
+
+    ACCEPTED = [
+        ("https://gitea.ebruno.fr/bruno/notebook-microservices-101",
+         "https://gitea.ebruno.fr/bruno/notebook-microservices-101"),
+        ("https://github.com/ebpro/dotfiles.git",
+         "https://github.com/ebpro/dotfiles.git"),
+        ("https://git.example.org/o/r-1_x.y",
+         "https://git.example.org/o/r-1_x.y"),
+        ("git@github.com:ebpro/coder-spike.git",
+         "git@github.com:ebpro/coder-spike.git"),
+        ("git@gitea.ebruno.fr:bruno/repo", "git@gitea.ebruno.fr:bruno/repo"),
+        # github.com nu -> normalisé https:// + suffixe .git
+        ("github.com/ebpro/dotfiles",
+         "https://github.com/ebpro/dotfiles.git"),
+        ("github.com/ebpro/dotfiles.git",
+         "https://github.com/ebpro/dotfiles.git"),
+    ]
+
+    def test_accepts_allowlisted_forms(self):
+        for text, expected in self.ACCEPTED:
+            self.assertEqual(app.extract_repo_url(text), expected, msg=text)
+
+    def test_html_stripped_and_prose_tolerated(self):
+        html_doc = ("<p>Dépôt du projet&nbsp;: <a href=\"x\">"
+                    "https://gitea.ebruno.fr/bruno/repo</a> (branche main)"
+                    "</p>")
+        self.assertEqual(app.extract_repo_url(html_doc),
+                         "https://gitea.ebruno.fr/bruno/repo")
+
+    def test_href_with_custom_anchor_label(self):
+        # Review P2 : lien riche/markdown dont le texte d'ancre est un libellé
+        # personnalisé — l'URL vit dans href="..." (liste blanche IDENTIQUE).
+        html_doc = ('<p>Dépôt : <a href="https://gitea.ebruno.fr/bruno/x">'
+                    'dépôt</a></p>')
+        self.assertEqual(app.extract_repo_url(html_doc),
+                         "https://gitea.ebruno.fr/bruno/x")
+        # href en quotes simples, et href SCP-like
+        self.assertEqual(
+            app.extract_repo_url(
+                "<a href='git@github.com:ebpro/repo.git'>repo</a>"),
+            "git@github.com:ebpro/repo.git")
+
+    def test_href_with_metacharacters_rejected(self):
+        bad_hrefs = [
+            '<a href="https://github.com/o/r;id">x</a>',
+            '<a href="https://github.com/o/r$(id)">x</a>',
+            '<a href="https://github.com/o/r`id`">x</a>',
+            '<a href="https://github.com/o/r\'">x</a>',
+            '<a href="https://github.com/o/r /x">x</a>',
+            '<a href="javascript:alert(1)">x</a>',
+            '<a href="https://github.com/o/r|x">x</a>',
+        ]
+        for html_doc in bad_hrefs:
+            self.assertIsNone(app.extract_repo_url(html_doc), msg=html_doc)
+
+    def test_rejects_injection_and_non_allowlisted(self):
+        bad = [
+            "https://github.com/o/r;id",
+            "https://github.com/o/r; rm -rf /",
+            "https://github.com/o/r$(id)",
+            "https://github.com/o/r`id`",
+            "https://github.com/o/r|cat",
+            "https://github.com/o/r&id",
+            "https://github.com/o/r>out",
+            "https://github.com/o/r'",
+            "https://github.com/o/r\"",
+            "https://github.com/o/r\\x",
+            "https://github.com/o/ r.git",   # espace dans le chemin
+            "git@github.com:o/r;id",
+            "git@github.com:o/r$(id)",
+            "github.com/o/r;id",
+            "github.com/o/r$(id)",
+            "https://github.com/o/r/extra/path",
+            "https://github.com/o",
+            "juste du texte sans dépôt",
+            "",
+        ]
+        for text in bad:
+            self.assertIsNone(app.extract_repo_url(text), msg=text)
+
+    def test_returned_url_is_shell_safe(self):
+        safe = re.compile(r"^[A-Za-z0-9._:/@-]+$")
+        metadata = re.compile(r"[;|&$()'\"`<>\\\s]")
+        for text, _expected in self.ACCEPTED:
+            url = app.extract_repo_url(text)
+            self.assertIsNotNone(url, msg=text)
+            self.assertRegex(url, safe)
+            self.assertIsNone(metadata.search(url), msg=url)
 
 
 if __name__ == "__main__":

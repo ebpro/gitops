@@ -45,9 +45,13 @@ ANNOTATION_KEY = "checksum/config"
 # STRICTEMENT un project_uuid (ce que lit resolve_route dans app.py) : les
 # payloads webhook Plane réels ne portent AUCUN project_identifier (mesuré
 # 109/109) — les clefs d'identifier (« OPS », « GPU ») sont supprimées.
-# JAMAIS un nom de repo. "_default": null = pas de dispatch pour les projets
-# non listés. "agent" (OPS-39 DoD #7) : agent OpenCode du dispatch, mesuré
-# identique sur les deux serveurs (« orchestration/lead »).
+# JAMAIS un nom de repo. OPS-101 : "_default" n'est PLUS null — il porte une
+# machine (staging lsis-2), le receiver dérive alors un dossier par-projet
+# `<directory>/<identifier-lower>` (identifier lu via l API Plane) et ne
+# dispatche qu apres la gate de provisioning (URL de depot dans la description
+# du projet) ; les routes explicites ci-dessus restent prioritaires. "agent"
+# (OPS-39 DoD #7) : agent OpenCode du dispatch, mesuré identique sur les deux
+# serveurs (« orchestration/lead »).
 # L'ordre d'insertion est gravé octet pour octet dans le ConfigMap et entre dans
 # le hash : trier les clefs changerait le hash sans changer la sémantique.
 ROUTES = {
@@ -129,7 +133,16 @@ ROUTES = {
         "directory": "/Users/bruno/Documents/teaching-repos/notebook-microservices-101",
         "agent": "teaching/lead",
     },
-    "_default": None,
+    # OPS-101 : defaut pour les projets NON listes — staging lsis-2. Le
+    # receiver derive un dossier par-projet `<directory>/<identifier-lower>`
+    # (identifier lu via l API Plane) et ne dispatche qu apres la gate de
+    # provisioning (URL de depot dans la description du projet). Les routes
+    # explicites ci-dessus restent prioritaires.
+    "_default": {
+        "machine": "lsis-2",
+        "directory": "/home/bruno/dispatch",
+        "agent": "orchestration/lead",
+    },
 }
 
 HEADER = """\
@@ -139,8 +152,8 @@ HEADER = """\
 # cible (table routes.json ci-dessous) et ouvre une session headless sur le
 # `opencode serve` de cette machine. AUCUNE route publique.
 #
-# DEUX cles. routes.json = table de routage projet->machine (+ _default:null =
-# no dispatch) ; cle = project_uuid STRICT (OPS-39 : les payloads reelles ne
+# DEUX cles. routes.json = table de routage projet->machine (+ _default =
+# staging lsis-2 + gate de provisioning, OPS-101) ; cle = project_uuid STRICT (OPS-39 : les payloads reelles ne
 # portent pas project_identifier), JAMAIS un nom de repo. app.py = LE code : image =
 # python:3.12-slim SANS build -> le ConfigMap est le SEUL vehicule git-manage
 # pour poser /app/app.py. Regenerer apres toute modif :

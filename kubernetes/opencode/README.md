@@ -278,7 +278,7 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 | `receiver-deployment.yaml` | `replicas: 1`, stratégie `Recreate`, image `python:3.12-slim` (proxy harbor), probes `/healthz` + `/readyz`. |
 | `receiver-service.yaml` | ClusterIP `:8090` → `http://opencode-receiver.opencode.svc.cluster.local:8090/plane`. |
 | `receiver-external-secret.yaml` | ESO `opencode-dispatch` (refresh 5m) → `/etc/opencode-dispatch`, un fichier par clé. |
-| `receiver-tests.py` | 178 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
+| `receiver-tests.py` | 199 tests `unittest` hors-ligne (`FakeTransport`, aucune socket). |
 | `receiver-mutant-kill.py` | Harnais mutant-kill T1 — contrôle (verrou réel, T1 passe) + mutant (`_dispatch_lock` neutralisé en `nullcontext` **en mémoire**, T1 doit échouer) ; exit non-zéro si le mutant survit. |
 
 ### Flux d'un évènement
@@ -314,23 +314,34 @@ de cette machine, et tient **un unique commentaire-carte** à jour sur le ticket
 3. `routes.json` est **relue à chaque évènement** (montage répertoire, pas
    subPath) : ajouter un projet = un commit, aucun redeploy.
 4. Projet non routé → **HTTP 204 `unrouted`**, zéro appel réseau (ni Plane, ni
-   opencode).
-5. **Filtre de dispatch (OPS-76)** — APRÈS la gate d'état (OPS-39, « unstarted »
-   uniquement) et la résolution uuid, AVANT tout travail machine/secrets/carte :
-   `GET /work-items/<uuid>/?expand=labels` lit labels **et** `description_html`
-   en **un** appel. Deux interdictions strictes, jamais de session, jamais de
-   worktree, jamais de carte, jamais de claim :
-   - label `kind:knowledge` ou `blocked:human-decision` (match **exact**,
-     la casse compte) → **204 `skip-label`** ;
-   - body sans les **5 champs canoniques** (`Objective`, `Strict Scope`,
-     `Anti-goals`, `DoD`, `Validation` — présence par colonne `Nom:` ou titre
-     `## Nom` / `<h2>Nom</h2>`, jamais par simple prose) → **204
-     `skip-contract`** ;
+   opencode). Un projet sans route explicite tombe sur **`_default`** (staging
+   lsis-2, OPS-101) — cf § Route par défaut.
+5. **Filtre de dispatch OPS-76 (1/2 — labels)** — APRÈS la gate d'état (OPS-39,
+   « unstarted » uniquement) et la résolution uuid, AVANT la gate de
+   provisioning et tout travail machine/secrets/carte : `GET /work-items/<uuid>/
+   ?expand=labels` lit labels **et** `description_html` en **un** appel.
    - lecture impossible (Plane HS, réponse illisible, clé `labels` absente) →
-     état INCONNU → **202 `gate-filter-unknown`**, jamais de fail-open : la
-     prohibition est stricte (« never dispatch »), le prochain évènement
-     retentera.
-6. Sinon : résolution machine → session (créée ou existante) → prompt → carte →
+     état INCONNU → **202 `gate-filter-unknown`**, jamais de fail-open ;
+   - label `kind:knowledge` ou `blocked:human-decision` (match **exact**, la
+     casse compte) → **204 `skip-label`** — **jamais de session, jamais de
+     worktree, jamais de carte, jamais de claim** (donc AUCUNE carte
+     « provisionnement requis » pour un ticket interdit).
+6. **Route `_default` (OPS-101)** — pour un projet **non listé** (jamais pour
+   une route explicite) : l'identifier Plane du projet est résolu
+   (`GET /projects/<uuid>/`), le dossier par-projet
+   `<directory>/<identifier-lower>` et la clé `ticket_key = <IDENTIFIER>-<seq>`
+   sont dérivés, puis la **gate de provisioning** lit la description du projet :
+   sans URL de dépôt → carte visible « provisionnement requis », **zéro appel
+   opencode**, aucun dispatch ; avec URL → clone + `vcs/init` puis dispatch
+   normal.
+7. **Filtre de dispatch OPS-76 (2/2 — contrat 5 champs)** — body sans les
+   **5 champs canoniques** (`Objective`, `Strict Scope`, `Anti-goals`, `DoD`,
+   `Validation` — présence par colonne `Nom:` ou titre `## Nom` /
+   `<h2>Nom</h2>`, jamais par simple prose) → **204 `skip-contract`**. Placé
+   APRÈS la gate de provisioning : un ticket frais au contrat incomplet reçoit
+   quand même la carte « provisionnement requis ». Les routes explicites gardent
+   l'ordre label → contrat → gate (inchangé).
+8. Sinon : résolution machine → session (créée ou existante) → prompt → carte →
    mise sous veille.
 
 Réponses de `POST /plane` :
@@ -339,7 +350,12 @@ Réponses de `POST /plane` :
 |---|---|---|
 | signature absente / invalide | 401 | `invalid signature` |
 | corps non JSON | 400 | `bad json` |
-| projet non routé (`_default: null`, `_disabled: true`) | 204 | `unrouted` |
+| projet non routé (`_default` absent/sans machine, `_disabled: true`) | 204 | `unrouted` |
+| route `_default` : identifier projet illisible/insalubre | 202 | `no-identifier` |
+| route `_default` : aucune URL de dépôt (gate OPS-101) | 200 | `provisioning-required` |
+| route `_default` : clone shell échoué/timeout | 202 | `provisioning-failed` |
+| route `_default` : `vcs/init` échoué | 202 | `provisioning-failed` |
+| route `_default` : projet toujours introuvable après provisioning | 202 | `no-project-id` |
 | jeton Plane absent du montage | 503 | `no-plane-token` |
 | uuid projet ou work-item indisponible | 202 | `no-uuid` |
 | filtre illisible (labels/body, OPS-76) | 202 | `gate-filter-unknown` |
@@ -379,22 +395,29 @@ kubectl -n opencode get endpoints opencode-receiver
 ```json
 {
   "b27288a2-b5d5-4f03-9577-bd62e1add584": {"machine": "lsis-2", "directory": "/mnt/hdd/home/bruno/gitops"},
-  "OPS": {"machine": "lsis-2", "directory": "/mnt/hdd/home/bruno/gitops"},
   "5ca06972-3abf-475f-93d4-b225afb70c1f": {"machine": "pcgpu", "directory": "/home/bruno/gitops"},
-  "GPU": {"machine": "pcgpu", "directory": "/home/bruno/gitops"},
-  "_default": null
+  "_default": {"machine": "lsis-2", "directory": "/home/bruno/dispatch", "agent": "orchestration/lead"}
 }
 ```
 
-- **Source de la table = le dict `ROUTES` de `receiver/gen.py` (L51-71)** : le
-  ConfigMap `opencode-receiver` (clé `routes.json`, montée en
+- **Source de la table = le dict `ROUTES` de `receiver/gen.py` (L57-…, les 11
+  routes uuid puis `"_default"` EN DERNIER)** : le ConfigMap
+  `opencode-receiver` (clé `routes.json`, montée en
   `/etc/opencode-routes/routes.json`) est ré-émis depuis ce dict. Édition =
   éditer `gen.py` puis le relancer (cf § Tests et génération).
-- **Clé de route** = `project_identifier` (ex. `OPS`) **ou** `project_uuid` —
-  jamais un nom de repo. `resolve_route` (`app.py` L361-390) essaie l'identifier
-  puis l'uuid, et retient le premier qui porte une `machine`.
-- **`"_default": null` = aucun dispatch** pour un projet non listé (un `_default`
-  ne déclenche que s'il porte une `machine`).
+- **Clé de route** = `project_uuid` **SEUL** (jamais `project_identifier`,
+  jamais un nom de repo) — les payloads webhook Plane réels ne portent aucun
+  `project_identifier` (mesuré 109/109) et les clefs d'identifier ont été
+  retirées de la table (OPS-39). `resolve_route` (`app.py` L984-1013) matche
+  l'uuid du projet (case-sensitive), sinon retombe sur `_default` s'il porte une
+  `machine`.
+- **`"_default"` (OPS-101) = staging lsis-2** pour un projet NON listé :
+  `{"machine": "lsis-2", "directory": "/home/bruno/dispatch", "agent":
+  "orchestration/lead"}`. Le receiver dérive un dossier par-projet, une clé
+  `<IDENTIFIER>-<seq>` et passe la gate de provisioning — cf § Route par
+  défaut. `_default` reste la **DERNIÈRE clef** de `ROUTES` (l'ordre d'insertion
+  entre dans le hash du ConfigMap) ; un `_default` sans `machine` (ou absent)
+  = aucun dispatch pour les projets non listés.
 - **`"_disabled": true`** = circuit global : aucun dispatch, quel que soit le
   projet.
 - **`workspace` (optionnel, OPS-87)** = workspace Plane des appels API de la
@@ -405,7 +428,7 @@ kubectl -n opencode get endpoints opencode-receiver
 - **`"_machines"`** = override optionnel de la table machine→URL (toléré, pas
   requis).
 - **Table machine→URL statique, dans le code** (`resolve_machine_base`,
-  `app.py` L393-419) :
+  `app.py` L1017-1043) :
 
 | machine | URL du `opencode serve` | note |
 |---|---|---|
@@ -414,10 +437,85 @@ kubectl -n opencode get endpoints opencode-receiver
 | `lsis-2` | `http://10.2.248.31:4097` | le serveur nominatif est l'unité **système** `opencode.service` (4097), seule à charger `EnvironmentFile=/etc/opencode/opencode.env` (sa ligne `PATH=` rend node/npx visibles par execvp et emporte les secrets des MCP) ; l'unité user sur 4096 est en décommissionnement (OPS-18). Le mot de passe vient de cette unité ; la clé `dispatch/lsis-2` est alignée dessus — ne pas la « réparer » avec la credential aléatoire de 4096. |
 | `pcgpu` | `http://10.2.248.31:14096` | laptop `pc-bruno-gpu` (10.2.251.152) joint par le relais local `10.2.248.31:14096` (socat → tunnel ssh vers le laptop) ; dossier de travail DISTANT `/home/bruno/gitops` ; hôte public `opencode-pcgpu.ebruno.fr`. |
 
-Routage actuel : `OPS` et l'uuid projet `b27288a2-…` → machine `lsis-2`, dossier
-`/mnt/hdd/home/bruno/gitops` ; `GPU` et l'uuid projet `5ca06972-…` (projet de
+Routage actuel : l'uuid projet `b27288a2-…` (projet OPS) → machine `lsis-2`,
+dossier `/mnt/hdd/home/bruno/gitops` ; l'uuid projet `5ca06972-…` (projet de
 test Plane « GPU dispatch test », disposable, DoD #3) → machine `pcgpu`, dossier
-`/home/bruno/gitops` ; `_default: null`.
+`/home/bruno/gitops` ; tout projet NON listé → `_default` (staging `lsis-2`,
+dossier `/home/bruno/dispatch/<identifier-lower>`), sous réserve de la gate de
+provisioning ci-dessous.
+
+### Route par défaut (`_default`) — staging lsis-2 + provisioning (OPS-101)
+
+- **Cible** : machine `lsis-2`, dossier de base `/home/bruno/dispatch`, agent
+  `orchestration/lead`. Les **routes explicites** (les 11 uuid du tableau
+  `ROUTES` de `gen.py`) sont **inchangées** et prioritaires : la logique
+  `_default` ne s'applique jamais à un évènement routé par uuid.
+- **Dossier par-projet** : `/home/bruno/dispatch/<identifier-lower>` — dérivé
+  de l'**identifier Plane** du projet (`GET /projects/<uuid>/`, champ
+  `identifier`), p. ex. projet `NMS` → `/home/bruno/dispatch/nms`. L'identifier
+  est validé par liste blanche `[A-Za-z0-9_-]+` ; illisible ou hors liste →
+  **202 `no-identifier`** (aucun chemin construit depuis un texte arbitraire).
+- **Clé de ticket** : `<IDENTIFIER>-<seq>` (p. ex. `NMS-12`) — la branche
+  `agent/NMS-12`, le titre de session, la ligne `Preuve` de la carte et la clé
+  du verrou par ticket suivent.
+- **Gate de provisioning** (placée **après** la prohibition de label OPS-76 et
+  **avant** la vérification du contrat 5 champs) : l'URL du dépôt est lue dans
+  la **description du projet Plane** (`description_html`, repli `description`).
+  Deux voies, MÊME liste blanche : les `href="…"` du HTML brut (lien riche dont
+  le texte d'ancre est un libellé, ex. `<a href="https://host/o/r">dépôt</a>`)
+  puis les jetons du texte strippé. Formes admises : `https://<host>/<owner>/
+  <repo>[.git]`, `git@<host>:<owner>/<repo>[.git]`, ou `github.com/<owner>/
+  <repo>[.git]` (normalisée `https://github.com/…git`) ; tout jeton/href hors
+  liste blanche (métacaractères shell, guillemets, backslash, `$`…) est ignoré
+  — la valeur retenue est shell-safe sans quoting, et la commande passe par
+  `shlex.quote` de toute façon.
+  - **aucune URL** → carte visible d'état « provisionnement requis »
+    (ligne : ajouter l'URL du dépôt dans la description du projet (UI) puis
+    re-déclencher), **zéro appel opencode** (ni `GET /api/project`, ni
+    worktree, ni session, ni shell), réponse **200 `provisioning-required`** ;
+  - **URL présente** → provisioning puis dispatch.
+- **Mécanisme de clone (mesuré sur le serveur lsis-2, `/openapi.json`)** :
+  1. `POST /api/shell` body `{"command": "mkdir -p <base_dir> && git clone
+     <url> <directory>"}` → 200 `{"location":…, "data": {"id": "sh_…",
+     "status": "running", …}}` ; puis poll borné `GET /api/shell/{id}` (20 × 1 s)
+     jusqu'à `status != "running"` (enum `running|exited|timeout|killed`,
+     champ `exit`). Succès = `status == "exited"` ET `exit == 0`. Échec/timeout
+     → carte « provisionnement échoué » (+ extrait de sortie court, sans
+     secret) et **202 `provisioning-failed`**, aucun dispatch (la sortie est
+     lue best-effort via `GET /api/shell/{id}/output`).
+  2. `POST /api/vcs/init?location[directory]=<directory>` — mesuré : **204**
+     sur un dossier nu, **409** quand un dépôt git est déjà initialisé ; dans
+     les DEUX cas le dossier devient un projet listé par `GET /api/project`.
+     Les 2xx et 409 sont acceptés ; tout autre statut → carte + **202
+     `provisioning-failed`**.
+  3. `GET /api/project` est relu (aucun cache négatif) : projet résolu →
+     dispatch normal ; toujours introuvable → carte + **202 `no-project-id`**.
+- **Idempotence** : si le dossier est **déjà** un projet connu du serveur
+  (projectID résolvable), aucun appel shell n'est émis — seul un projet inconnu
+  est cloné/initialisé.
+- **Note symlink / canonical (mesurée)** : `/home/bruno` est un symlink résolu
+  par le serveur — un dossier créé à `/home/bruno/dispatch/nms` apparaît comme
+  `/mnt/hdd/home/bruno/dispatch/nms` dans `GET /api/project`. `resolve_project_id`
+  garde le match **exact** en priorité (comportement historique inchangé) et
+  accepte en repli un `canonical` qui se **termine** par le dossier cible
+  (cible absolue seulement) ; si **plusieurs projets distincts** matchent le
+  suffixe (ambigu), le dossier est **non résolu** (fail-closed, retour None).
+- **États de carte** : « provisionnement requis » (gate), « provisionnement
+  échoué » (clone/`vcs/init`), « project introuvable sur le serveur opencode »
+  (après provisioning, fail-closed OPS-26).
+- **Limite — workspace** : `_default` ne porte aucun champ `workspace` → les
+  lookups (identifier, description, gate, carte) visent `PLANE_WORKSPACE`
+  (`ebpro`). Un projet **non routé d'un autre workspace** (ex. `immobilier`)
+  échoue fermé en **202 `no-identifier`** : il exige une route uuid explicite
+  portant `"workspace"` (cf OPS-87).
+- **Sécurité — hôte non restreint** : la liste blanche limite les **caractères**
+  (shell-safe), pas les **hôtes** : un rédacteur de la description du projet
+  Plane peut pointer `git clone`/ssh vers n'importe quel hôte (surface
+  SSRF/egress résiduelle — le clone s'exécute sur lsis-2). Une allowlist
+  d'hôtes serait une décision de politique (follow-up).
+- **Limite — clone partiel** : un clone avorté laisse un dossier par-projet
+  **non vide** ; le `git clone` suivant échoue tant qu'un humain n'a pas
+  supprimé `/home/bruno/dispatch/<id>` (follow-up).
 
 ### Secrets
 
@@ -690,7 +788,7 @@ trou (`app.py` L82-203).
 ### Tests et génération
 
 ```bash
-# 117 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
+# 199 cas, 100 % hors-ligne (FakeTransport, aucune socket, aucun cluster)
 python3 kubernetes/opencode/receiver-tests.py
 
 # APRES TOUTE edition de receiver/app.py ou du dict ROUTES de gen.py :
@@ -753,6 +851,11 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `skip OPS-76 : label interdit <label> (ticket <KEY>) -> pas de dispatch` | label interdit (204 `skip-label`) — aucun dispatch, aucun écrit |
 | `skip OPS-76 : contrat 5 champs incomplet (ticket <KEY>, manquants: …)` | body sans les 5 champs canoniques (204 `skip-contract`), champs manquants listés |
 | `no-op : filtre OPS-76 illisible (ticket <KEY>) -> ack 202` | lecture labels/body impossible (202 `gate-filter-unknown`) |
+| `no-op : route _default sans identifier projet sur (projet <uuid>, ticket <KEY>) -> 202` | identifier illisible ou hors liste blanche `[A-Za-z0-9_-]+` (202 `no-identifier`) |
+| `route _default : aucune URL de depot dans la description du projet (projet <uuid>, ticket <KEY>) -> carte provisionnement requis, aucun dispatch` | gate de provisioning sans URL (200 `provisioning-required`, carte visible, zéro appel opencode) |
+| `route _default : provisioning echoue (<détail>) pour <dir> (ticket <KEY>)` | clone shell échoué/timeout OU `vcs/init` refusé → 202 `provisioning-failed`, carte « provisionnement échoué » |
+| `route _default : projet <dir> provisionne (clone+init) pour <KEY>` | clone + `vcs/init` réussis, projet résolu → dispatch |
+| `route _default : projectID opencode toujours introuvable pour <dir> apres provisioning (ticket <KEY>) -> fail-closed` | dossier toujours pas listé par le serveur (202 `no-project-id`) |
 | `create session <ses> (machine lsis-2, worktree <dir>) -> HTTP 201` | session créée dans le worktree isolé |
 | `projectID opencode introuvable pour <dir> … -> échec FORT (fail-closed OPS-26)` | projet absent du serveur opencode (502 `no-project-id`) |
 | `create worktree <KEY> -> HTTP <n> -> échec FORT (fail-closed OPS-26)` | création du worktree refusée (502 `no-worktree`) |
