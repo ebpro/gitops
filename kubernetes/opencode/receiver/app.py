@@ -1521,12 +1521,18 @@ class OpencodeClient:
             parsed = parsed["data"]
         return status, parsed
 
-    def create_worktree(self, project_id, name, branch="origin/main"):
+    def create_worktree(self, project_id, name, branch=None):
         """POST /api/worktree (probes OPS-26). `branch` est une ref EXISTANTE
         checkoutée en détaché ; la réponse NUE porte le directory RÉEL (un name
         déjà pris est suffixé -2 côté serveur -> ne jamais deviner le chemin,
-        toujours le lire ici)."""
-        payload = {"projectID": project_id, "name": name, "branch": branch}
+        toujours le lire ici). OPS-105 : `branch=None` -> le champ `branch` est
+        OMIS du payload et le serveur choisit la branche par défaut du dépôt
+        (mesuré 2027-01-01 sur lsis-1, dépôt develop-only : POST sans `branch`
+        -> 200 ; avec `origin/main` -> 400 `fatal: invalid reference:
+        origin/main`)."""
+        payload = {"projectID": project_id, "name": name}
+        if branch:
+            payload["branch"] = branch
         status, body = self.t(
             self.base_url + "/api/worktree",
             "POST",
@@ -2336,12 +2342,15 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
     machine = str(route.get("machine"))
     directory = str(route.get("directory", ""))
     ticket_key = event.ticket_key(slug)
-    # OPS-104 : branche de base PAR ROUTE — champ optionnel `branch`, défaut
-    # `origin/main` (inchangé pour toutes les routes sans le champ). Cas NMS
+    # OPS-104 : branche de base PAR ROUTE — champ optionnel `branch`. Cas NMS
     # (mesuré 2027-01-01 sur lsis-1) : dépôt develop-only, pas de main —
     # create_worktree sur origin/main rend HTTP 400 `fatal: invalid
     # reference: origin/main`.
-    branch = str(route.get("branch") or "origin/main")
+    # OPS-105 : pas de `branch` de route -> None -> le payload worktree OMET
+    # `branch` (le serveur choisit la branche par défaut du dépôt), jamais un
+    # origin/main codé en dur.
+    rb = route.get("branch")
+    branch = str(rb) if rb else None
     # OPS-87 : workspace Plane PAR ROUTE (défaut PLANE_WORKSPACE). REIA vit
     # dans le workspace dédié « immobilier » -> toutes les lectures/écritures
     # Plane (gate, card, claim, preuve, commentaires) passent par ce workspace.
@@ -2857,18 +2866,36 @@ def _dispatch_prompt(ticket_key, directory, route, event, code=None,
     littéral `ebpro` dans app.py hors le défaut de `Config.plane_workspace`) ;
     sans workspace ni défaut résolu, la mention `(workspace …)` est omise.
 
-    `branch` (OPS-104, champ optionnel de la route, défaut `origin/main`) :
-    branche de base du worktree détaché et des instructions du prompt —
-    `origin/develop` pour NMS (dépôt develop-only, pas de main). Le fetch
-    utilise le nom court (`develop`), le switch -c la ref complète.
+    `branch` (OPS-104, champ optionnel de la route) : branche de base du
+    worktree détaché et des instructions du prompt — `origin/develop` pour
+    NMS (dépôt develop-only, pas de main). Le fetch utilise le nom court
+    (`develop`), le switch -c la ref complète. OPS-105 : sans `branch` de
+    route, le prompt ne code AUCUNE branche en dur — le worktree est posé sur
+    la branche par défaut du dépôt et la branche `agent/<code>` se crée depuis
+    elle (`git fetch origin && git switch -c agent/<code>`).
 
     L'instruction de branche est resume-or-create (OPS-39 DoD #8) : un
     replay/self-heal ne meurt jamais sur une branche `agent/<code>` déjà
     créée (elle est reprise), et jamais d'écrasement forcé."""
     code = code or ticket_key
-    base_branch = str((route or {}).get("branch") or "origin/main")
-    short_branch = (base_branch[len("origin/"):]
-                    if base_branch.startswith("origin/") else base_branch)
+    rb = (route or {}).get("branch")
+    base_branch = str(rb) if rb else None
+    if base_branch:
+        short_branch = (base_branch[len("origin/"):]
+                        if base_branch.startswith("origin/") else base_branch)
+        isolation = (
+            f"posé en détaché sur {base_branch}. AVANT tout commit, crée ta "
+            f"branche : git fetch origin {short_branch} && if git show-ref "
+            f"--verify --quiet refs/heads/agent/{code}; then git switch "
+            f"agent/{code}; else git switch -c agent/{code} {base_branch}; fi. "
+        )
+    else:
+        isolation = (
+            f"posé sur la branche par défaut du dépôt. AVANT tout commit, "
+            f"crée ta branche : git fetch origin && if git show-ref --verify "
+            f"--quiet refs/heads/agent/{code}; then git switch agent/{code}; "
+            f"else git switch -c agent/{code}; fi. "
+        )
     ws = str(workspace or (route or {}).get("workspace") or default_workspace
              or "")
     ws_suffix = f" (workspace {ws})" if ws else ""
@@ -2879,10 +2906,7 @@ def _dispatch_prompt(ticket_key, directory, route, event, code=None,
         f"{directory}. Relis le ticket sur Plane{ws_suffix}, prends-le en "
         f"charge et produis la preuve attendue ; le merge reste HITL (humain). "
         f"Isolation (OPS-26) : ce dépôt est un worktree git dédié à {code}, "
-        f"posé en détaché sur {base_branch}. AVANT tout commit, crée ta "
-        f"branche : git fetch origin {short_branch} && if git show-ref "
-        f"--verify --quiet refs/heads/agent/{code}; then git switch "
-        f"agent/{code}; else git switch -c agent/{code} {base_branch}; fi. "
+        f"{isolation}"
         f"Ne committe jamais sur la branche d'un autre ticket. "
         f"Commits incrémentaux (OPS-58) : committe après chaque étape "
         f"significative (petit commit atomique à chaque jalon, jamais "

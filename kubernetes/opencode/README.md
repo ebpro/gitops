@@ -425,13 +425,17 @@ kubectl -n opencode get endpoints opencode-receiver
   défaut `PLANE_WORKSPACE` (`ebpro`). Cas REIA (uuid
   `915b83b8-f5ae-4e0a-967d-67ca51b42601`) : `"workspace": "immobilier"`, clone
   `lsis-2` `/mnt/hdd/home/bruno/reia`.
-- **`branch` (optionnel, OPS-104)** = branche de base du worktree du ticket —
-  défaut `origin/main`, inchangé pour toute route sans le champ. Utilisée par
-  `POST /api/worktree` (champ `branch` du payload) ET par le prompt de dispatch
-  (`posé en détaché sur <branch>`, `git fetch origin <court>`,
-  `git switch -c agent/<code> <branch>`). Cas NMS (uuid
-  `57fc4ba7-d215-48c7-bb17-0933b9466750`) : dépôt develop-only, pas de main →
-  `"branch": "origin/develop"` (un `origin/main` dur rendait HTTP 400
+- **`branch` (optionnel, OPS-104, corrigé OPS-105)** = branche de base du
+  worktree du ticket. **Absent (ou vide)** → le payload de
+  `POST /api/worktree` **omet** le champ `branch` et le serveur choisit la
+  branche par défaut du dépôt (OPS-105, mesuré 2027-01-01 sur lsis-1, dépôt
+  develop-only sans main : POST sans `branch` → 200) ; le prompt ne code
+  alors aucune branche en dur (`posé sur la branche par défaut du dépôt`,
+  `git fetch origin && git switch -c agent/<code>`). **Présent** → passé
+  verbatim au payload et nommé par le prompt (`posé en détaché sur <branch>`,
+  `git fetch origin <court>`, `git switch -c agent/<code> <branch>`). Cas NMS
+  (uuid `57fc4ba7-d215-48c7-bb17-0933b9466750`) : dépôt develop-only, pas de
+  main → `"branch": "origin/develop"` (un `origin/main` dur rendait HTTP 400
   `fatal: invalid reference: origin/main`, mesuré 2027-01-01 sur lsis-1).
 - **`"_machines"`** = override optionnel de la table machine→URL (toléré, pas
   requis).
@@ -584,12 +588,18 @@ clé** : le nom du fichier est le nom de clé que lit `app.py`.
   Dépôt de travail : <directory>. Relis le ticket sur Plane (workspace <ws>),
   prends-le en charge et produis la preuve attendue ; le merge reste HITL
   (humain). Isolation (OPS-26) : ce dépôt est un worktree git dédié à <code>,
-  posé en détaché sur origin/main. AVANT tout commit, crée ta branche :
-  git fetch origin main && git switch -c agent/<code> origin/main. Ne committe
-  jamais sur la branche d'un autre ticket.` (le code humain est préféré au
-  `ticket_key` ; fallback `ticket_key`.) `<ws>` = champ `workspace` de la route
-  (ex. `immobilier` pour REIA), défaut `cfg.plane_workspace` (`ebpro`), omis si
-  aucun workspace n'est résolu.
+  posé sur la branche par défaut du dépôt. AVANT tout commit, crée ta branche :
+  git fetch origin && git switch -c agent/<code>. Ne committe jamais sur la
+  branche d'un autre ticket.` (le code humain est préféré au `ticket_key` ;
+  fallback `ticket_key`.) L'instruction de branche a **deux variantes**
+  (OPS-104/OPS-105) : sans champ `branch` sur la route, le worktree est posé
+  sur la branche par défaut du dépôt et la branche se crée par
+  `git fetch origin && git switch -c agent/<code>` (aucune branche codée en
+  dur) ; avec `branch` explicite (ex. NMS `origin/develop`), le worktree est
+  `posé en détaché sur <branch>` avec
+  `git fetch origin <court> && git switch -c agent/<code> <branch>`. `<ws>` =
+  champ `workspace` de la route (ex. `immobilier` pour REIA), défaut
+  `cfg.plane_workspace` (`ebpro`), omis si aucun workspace n'est résolu.
 - **Auth** sur le `opencode serve` : `Authorization: Basic base64("opencode:" +
   mot de passe)` — jamais de token dans l'URL.
 - **Cap** : 3 dispatch par ticket et par heure (`DISPATCH_CAP=3`,
@@ -623,8 +633,10 @@ Désormais chaque dispatch **fresh** crée un worktree git dédié :
    correspondance `canonical` == `directory` de la route, cache mémoire par
    `(base_url, directory)` normalisé. **Échec → 502 `no-project-id` + carte
    d'erreur : FAIL-CLOSED, jamais de repli silencieux sur le clone partagé.**
-2. **Création** : `POST /api/worktree {projectID, name: <code humain>, branch:
-   "origin/main"}` — la ref existante est checkoutée **détachée** (le worker
+2. **Création** : `POST /api/worktree {projectID, name: <code humain>}` — par
+   défaut le champ `branch` est **omis** et le serveur choisit la branche par
+   défaut du dépôt (OPS-105) ; si la route porte un champ `branch`, il est
+   passé verbatim et la ref existante est checkoutée **détachée** (le worker
    crée sa branche `agent/<code>` dans sa session, instruction du prompt).
    Mesures v2.5.1 : un `name` déjà pris est **suffixé `-2`** (jamais d'erreur →
    toujours lire le `directory` RENVOYÉ, ne jamais deviner le chemin) ; la
