@@ -1,111 +1,220 @@
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+# migrated to policies.kyverno.io/v1 MutatingPolicy for Kyverno v1.20.0 /
+# chart 3.10.0 — OPS-93 (2026-12-31); legacy ClusterPolicy types are no longer
+# enforced as of Kyverno 1.20; CEL body validated with kyverno CLI v1.20.0
+# (apply matrix: mutate/no-op/idempotency/skip green).
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
 metadata:
   name: plane-admin-custom-nginx
 spec:
-  admission: true
-  background: true
-  emitWarning: false
-  validationFailureAction: Audit
-  rules:
-  - name: inject-nginx-fix
-    skipBackgroundRequests: true
-    match:
-      any:
-      - resources:
-          kinds:
-          - Deployment
-          names:
-          - plane-admin-wl
-          namespaces:
-          - plane
-    mutate:
-      patchStrategicMerge:
-        spec:
-          template:
-            spec:
-              initContainers:
-              - name: nginx-fix
-                image: busybox:1.36
-                command:
-                - sh
-                - -c
-                - |
-                  cat > /nginx/nginx.conf << 'CONFEOF'
-                    worker_processes 4;
-                    events { worker_connections 1024; }
-                    http {
-                      include mime.types;
-                      default_type application/octet-stream;
-                      map $http_x_forwarded_proto $public_scheme {
-                        default $http_x_forwarded_proto;
-                        https https;
-                        http http;
-                      }
-                      set_real_ip_from 0.0.0.0/0;
-                      real_ip_recursive on;
-                      real_ip_header X-Forwarded-For;
-                      access_log /dev/stdout;
-                      error_log /dev/stderr;
-                      port_in_redirect off;
-                      server {
-                        listen 3000;
-                        server_name plane.ebruno.fr localhost;
-                        location / {
-                          root /usr/share/nginx/html;
-                          try_files $uri $uri/ /index.html;
-                        }
-                        location @fixredirect {
-                          if ($http_x_forwarded_proto = https) {
-                            set $target https://$host$uri/;
-                          }
-                          if ($http_x_forwarded_proto != https) {
-                            set $target http://$host$uri/;
-                          }
-                          return 301 $target;
-                        }
-                        location /api/ {
-                          proxy_set_header Host $host;
-                          proxy_set_header X-Real-IP $remote_addr;
-                          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                          proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
-                          proxy_http_version 1.1;
-                          proxy_set_header Upgrade $http_upgrade;
-                          proxy_set_header Connection "upgrade";
-                          proxy_connect_timeout 300s;
-                          proxy_read_timeout 300s;
-                          proxy_pass http://plane-api:8000;
-                        }
-                        location /live/ {
-                          proxy_pass http://plane-live:3000;
-                          proxy_http_version 1.1;
-                          proxy_set_header Upgrade $http_upgrade;
-                          proxy_set_header Connection "upgrade";
-                          proxy_set_header X-Real-IP $remote_addr;
-                          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                          proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
-                          proxy_set_header Host $host;
-                          proxy_redirect default;
-                          proxy_read_timeout 120s;
-                          proxy_send_timeout 120s;
-                          proxy_connect_timeout 7d;
-                        }
-                      }
-                    }
-                  CONFEOF
-                  touch /nginx/empty-file
-                volumeMounts:
-                - name: nginx-conf
-                  mountPath: /nginx
-              volumes:
-              - name: nginx-conf
-                emptyDir: {}
-              containers:
-              - name: plane-admin
-                volumeMounts:
-                - name: nginx-conf
-                  mountPath: /etc/nginx/nginx.conf
-                  subPath: nginx.conf
-                - name: nginx-conf
-                  mountPath: /etc/nginx/conf.d/default.conf
-                  subPath: empty-file
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['apps']
+        apiVersions: ['v1']
+        resources: ['deployments']
+        operations: ['CREATE', 'UPDATE']
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: plane
+  matchConditions:
+    - name: is-plane-admin-deployment
+      expression: >-
+        object.metadata.name == "plane-admin-wl"
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          !('initContainers' in object.spec.template.spec) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/template/spec/initContainers",
+              value: [Object.spec.template.spec.initContainers{name: "nginx-fix", image: "busybox:1.36", command: ["sh", "-c", """cat > /nginx/nginx.conf << 'CONFEOF'
+          worker_processes 4;
+          events { worker_connections 1024; }
+          http {
+            include mime.types;
+            default_type application/octet-stream;
+            map $http_x_forwarded_proto $public_scheme {
+              default $http_x_forwarded_proto;
+              https https;
+              http http;
+            }
+            set_real_ip_from 0.0.0.0/0;
+            real_ip_recursive on;
+            real_ip_header X-Forwarded-For;
+            access_log /dev/stdout;
+            error_log /dev/stderr;
+            port_in_redirect off;
+            server {
+              listen 3000;
+              server_name plane.ebruno.fr localhost;
+              location / {
+                root /usr/share/nginx/html;
+                try_files $uri $uri/ /index.html;
+              }
+              location @fixredirect {
+                if ($http_x_forwarded_proto = https) {
+                  set $target https://$host$uri/;
+                }
+                if ($http_x_forwarded_proto != https) {
+                  set $target http://$host$uri/;
+                }
+                return 301 $target;
+              }
+              location /api/ {
+                proxy_set_header Host $host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+                proxy_http_version 1.1;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection "upgrade";
+                proxy_connect_timeout 300s;
+                proxy_read_timeout 300s;
+                proxy_pass http://plane-api:8000;
+              }
+              location /live/ {
+                proxy_pass http://plane-live:3000;
+                proxy_http_version 1.1;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection "upgrade";
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+                proxy_set_header Host $host;
+                proxy_redirect default;
+                proxy_read_timeout 120s;
+                proxy_send_timeout 120s;
+                proxy_connect_timeout 7d;
+              }
+            }
+          }
+          CONFEOF
+          touch /nginx/empty-file"""]}]
+            }
+          ] : []
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ('initContainers' in object.spec.template.spec && !object.spec.template.spec.initContainers.exists(c, c.name == "nginx-fix")) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/template/spec/initContainers/-",
+              value: Object.spec.template.spec.initContainers{name: "nginx-fix", image: "busybox:1.36", command: ["sh", "-c", """cat > /nginx/nginx.conf << 'CONFEOF'
+          worker_processes 4;
+          events { worker_connections 1024; }
+          http {
+            include mime.types;
+            default_type application/octet-stream;
+            map $http_x_forwarded_proto $public_scheme {
+              default $http_x_forwarded_proto;
+              https https;
+              http http;
+            }
+            set_real_ip_from 0.0.0.0/0;
+            real_ip_recursive on;
+            real_ip_header X-Forwarded-For;
+            access_log /dev/stdout;
+            error_log /dev/stderr;
+            port_in_redirect off;
+            server {
+              listen 3000;
+              server_name plane.ebruno.fr localhost;
+              location / {
+                root /usr/share/nginx/html;
+                try_files $uri $uri/ /index.html;
+              }
+              location @fixredirect {
+                if ($http_x_forwarded_proto = https) {
+                  set $target https://$host$uri/;
+                }
+                if ($http_x_forwarded_proto != https) {
+                  set $target http://$host$uri/;
+                }
+                return 301 $target;
+              }
+              location /api/ {
+                proxy_set_header Host $host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+                proxy_http_version 1.1;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection "upgrade";
+                proxy_connect_timeout 300s;
+                proxy_read_timeout 300s;
+                proxy_pass http://plane-api:8000;
+              }
+              location /live/ {
+                proxy_pass http://plane-live:3000;
+                proxy_http_version 1.1;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection "upgrade";
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+                proxy_set_header Host $host;
+                proxy_redirect default;
+                proxy_read_timeout 120s;
+                proxy_send_timeout 120s;
+                proxy_connect_timeout 7d;
+              }
+            }
+          }
+          CONFEOF
+          touch /nginx/empty-file"""]}
+            }
+          ] : []
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          !('volumes' in object.spec.template.spec) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/template/spec/volumes",
+              value: [Object.spec.template.spec.volumes{name: "nginx-conf", emptyDir: Object.spec.template.spec.volumes.emptyDir{}}]
+            }
+          ] : []
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ('volumes' in object.spec.template.spec && !object.spec.template.spec.volumes.exists(v, v.name == "nginx-conf")) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/template/spec/volumes/-",
+              value: Object.spec.template.spec.volumes{name: "nginx-conf", emptyDir: Object.spec.template.spec.volumes.emptyDir{}}
+            }
+          ] : []
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          !('volumeMounts' in object.spec.template.spec.containers.filter(c, c.name == "plane-admin")[0]) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/template/spec/containers/" + string(object.spec.template.spec.containers.map(c, c.name).indexOf("plane-admin")) + "/volumeMounts",
+              value: [
+                {"name": "nginx-conf", "mountPath": "/etc/nginx/nginx.conf", "subPath": "nginx.conf"},
+                {"name": "nginx-conf", "mountPath": "/etc/nginx/conf.d/default.conf", "subPath": "empty-file"}
+              ]
+            }
+          ] : []
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ('volumeMounts' in object.spec.template.spec.containers.filter(c, c.name == "plane-admin")[0] && !object.spec.template.spec.containers.filter(c, c.name == "plane-admin")[0].volumeMounts.exists(m, m.name == "nginx-conf" && m.mountPath == "/etc/nginx/nginx.conf")) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/template/spec/containers/" + string(object.spec.template.spec.containers.map(c, c.name).indexOf("plane-admin")) + "/volumeMounts/-",
+              value: {"name": "nginx-conf", "mountPath": "/etc/nginx/nginx.conf", "subPath": "nginx.conf"}
+            }
+          ] : []
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ('volumeMounts' in object.spec.template.spec.containers.filter(c, c.name == "plane-admin")[0] && !object.spec.template.spec.containers.filter(c, c.name == "plane-admin")[0].volumeMounts.exists(m, m.name == "nginx-conf" && m.mountPath == "/etc/nginx/conf.d/default.conf")) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/template/spec/containers/" + string(object.spec.template.spec.containers.map(c, c.name).indexOf("plane-admin")) + "/volumeMounts/-",
+              value: {"name": "nginx-conf", "mountPath": "/etc/nginx/conf.d/default.conf", "subPath": "empty-file"}
+            }
+          ] : []

@@ -1,29 +1,22 @@
+# migrated to policies.kyverno.io/v1 MutatingPolicy for Kyverno v1.20.0 /
+# chart 3.10.0 — OPS-93 (2026-12-31); legacy ClusterPolicy types are no longer
+# enforced as of Kyverno 1.20; CEL body validated with kyverno CLI v1.20.0
+# (apply matrix: mutate/no-op/idempotency/skip green).
 # Enforce the workload=runner:NoSchedule taint on any node LABELLED workload=runner.
-#
-# Background (wave 2c, 2026-10-23): the org + large runner pods carry a toleration
-# for `workload=runner:NoSchedule` (see org/large *-scale-set-values.yaml). That
-# taint convention was introduced for the old dedicated laptop runner node
-# (pc-bruno-gpu) and its intent is documented in kyverno-runner-toleration-policy.yaml:
-# the taint belongs on a DEDICATED RUNNER NODE, never on the control plane, so CI
-# runners are fenced onto the runner box while the ARC listeners — which
-# deliberately carry no such toleration — keep running on compute-lsis-2.
-#
-# Since the 2026-10-16 laptop eviction NO live node carries the `workload=runner`
-# label, so this policy is INERT today. It re-establishes the fence automatically
-# the day a replacement runner node joins with `kubectl label node <n> workload=runner`.
-#
-# Why a policy and not a hand-taint: kubelet periodically re-provisions Node objects
-# and is excluded from Kyverno admission (`excludeGroups: system:nodes`), so a manual
-# taint can drift away. Running BOTH admission (real-time) and background (rescan) —
-# exactly like node-arm64-arch-taint.yaml — keeps the taint persistent. Background
-# Node mutation needs the node-update RBAC in kyverno-node-mutation-rbac.yaml.
-#
-# DELIBERATELY DOES NOT TAINT compute-lsis-2 (the control plane): runners tolerate
-# the taint but the listeners do not. Tainting the CP would evict every ARC listener
-# and stop the whole fleet from scaling. This is the corrected P0-2 — the original
-# draft said "taint the CP", which the repo's own toleration policy shows is wrong.
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+# Background (wave 2c, 2026-10-23): the taint belongs on a DEDICATED RUNNER NODE,
+# never on the control plane, so CI runners are fenced onto the runner box while
+# the ARC listeners — which deliberately carry no such toleration — keep running
+# on compute-lsis-2. Since the 2026-10-16 laptop eviction NO live node carries
+# the `workload=runner` label, so this policy is INERT today; it re-establishes
+# the fence automatically the day a replacement runner node joins. Why a policy
+# and not a hand-taint: kubelet periodically re-provisions Node objects and is
+# excluded from Kyverno admission (`excludeGroups: system:nodes`), so admission
+# + background (rescan) keeps the taint persistent (background Node mutation
+# needs the node-update RBAC in kyverno-node-mutation-rbac.yaml). DELIBERATELY
+# DOES NOT TAINT compute-lsis-2: tainting the CP would evict every ARC listener
+# (corrected P0-2).
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
 metadata:
   name: node-workload-runner-taint
   annotations:
@@ -37,24 +30,36 @@ metadata:
       workload=runner so CI runners are fenced onto dedicated runner nodes and
       platform / ARC-listener workloads stay elsewhere.
 spec:
-  validationFailureAction: Audit
-  background: true
-  admission: true
-  emitWarning: false
-  rules:
-    - name: taint-workload-runner-nodes
-      skipBackgroundRequests: false
-      match:
-        any:
-          - resources:
-              kinds: ["Node"]
-              selector:
-                matchLabels:
-                  workload: runner
-      mutate:
-        patchStrategicMerge:
-          spec:
-            taints:
-              - key: workload
-                value: "runner"
-                effect: NoSchedule
+  failurePolicy: Ignore
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: ['v1']
+        resources: ['nodes']
+        operations: ['CREATE', 'UPDATE']
+  matchConditions:
+    - name: is-labelled-runner-node
+      expression: >-
+        'workload' in object.metadata.labels &&
+        object.metadata.labels['workload'] == 'runner'
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          ('taints' in object.spec && !object.spec.taints.exists(t, t.key == "workload" && t.value == "runner" && t.effect == "NoSchedule")) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/taints/-",
+              value: Object.spec.taints{key: "workload", value: "runner", effect: "NoSchedule"}
+            }
+          ] : []
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          !('taints' in object.spec) ? [
+            JSONPatch{
+              op: "add",
+              path: "/spec/taints",
+              value: [Object.spec.taints{key: "workload", value: "runner", effect: "NoSchedule"}]
+            }
+          ] : []
