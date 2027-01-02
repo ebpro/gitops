@@ -42,8 +42,12 @@ run_sql_tsv() {
   printf '%s\n' "$1" | $KB_PSQL_CMD -X -tA -F "$(printf '\t')" -v ON_ERROR_STOP=1 -P pager=off -f -
 }
 
+# run_sql_file <host-path> -> pipes the file through stdin so the same harness
+# works when KB_PSQL_CMD is `podman exec ... psql` (host path is invisible to
+# the container). The leading SQL comment echoes the source path for traceability.
 run_sql_file() {
-  $KB_PSQL_CMD -X -q -v ON_ERROR_STOP=1 -P pager=off -f "$1"
+  { printf -- '-- file: %s\n' "$1"; cat -- "$1"; } \
+    | $KB_PSQL_CMD -X -q -v ON_ERROR_STOP=1 -P pager=off -f -
 }
 
 # SQL single-quoted string literal
