@@ -873,8 +873,8 @@ Lignes de log à connaître (aucune ne porte de secret) :
 | `event reçu delivery=… event=…` | évènement accepté (signature valide) |
 | `401 signature invalide (delivery=…)` | secret HMAC désaligné, ou en-tête absent |
 | `no-op : event non routé (project=… type=…)` | projet absent de `routes.json` (204) |
-| `skip OPS-76 : label interdit <label> (ticket <KEY>) -> pas de dispatch` | label interdit (204 `skip-label`) — aucun dispatch, aucun écrit |
-| `skip OPS-76 : contrat 5 champs incomplet (ticket <KEY>, manquants: …)` | body sans les 5 champs canoniques (204 `skip-contract`), champs manquants listés |
+| `skip dispatch-filter : label interdit <label> (ticket <KEY>) -> pas de dispatch` | label interdit (204 `skip-label`) — aucun dispatch, aucun écrit |
+| `skip dispatch-filter : contrat 5 champs incomplet (ticket <KEY>, manquants: …)` | body sans les 5 champs canoniques (204 `skip-contract`), champs manquants listés |
 | `no-op : filtre OPS-76 illisible (ticket <KEY>) -> ack 202` | lecture labels/body impossible (202 `gate-filter-unknown`) |
 | `no-op : route _default sans identifier projet sur (projet <uuid>, ticket <KEY>) -> 202` | identifier illisible ou hors liste blanche `[A-Za-z0-9_-]+` (202 `no-identifier`) |
 | `route _default : aucune URL de depot dans la description du projet (projet <uuid>, ticket <KEY>) -> carte provisionnement requis, aucun dispatch` | gate de provisioning sans URL (200 `provisioning-required`, carte visible, zéro appel opencode) |

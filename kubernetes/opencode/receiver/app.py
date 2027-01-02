@@ -2408,7 +2408,7 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
     label_names, body = gate
     skip_labels = [n for n in label_names if n in SKIP_LABELS]
     if skip_labels:
-        LOG.warning("skip OPS-76 : label interdit %s (ticket %s) -> pas de dispatch",
+        LOG.warning("skip dispatch-filter : label interdit %s (ticket %s) -> pas de dispatch",
                     ",".join(skip_labels), ticket_key)
         return Result(204, "skip-label")
 
@@ -2456,7 +2456,7 @@ def _process_event(cfg: Config, event, slug, route, routes, transport, now) -> R
     # OPS-76 (b) : contrat canonique 5 champs — APRÈS la gate de provisioning.
     missing = find_missing_contract_fields(body)
     if missing:
-        LOG.warning("skip OPS-76 : contrat 5 champs incomplet (ticket %s, "
+        LOG.warning("skip dispatch-filter : contrat 5 champs incomplet (ticket %s, "
                     "manquants: %s) -> pas de dispatch",
                     ticket_key, ", ".join(missing))
         return Result(204, "skip-contract")
