@@ -1,0 +1,33 @@
+[podman] creating container kb115-test (docker.io/pgvector/pgvector:pg17) on 127.0.0.1:55432
+[podman] not ready (attempt 1/6): /var/run/postgresql:5432 - no response
+[podman] not ready (attempt 2/6): /var/run/postgresql:5432 - no response
+[podman] not ready (attempt 3/6): /var/run/postgresql:5432 - no response
+[podman] not ready (attempt 4/6): /var/run/postgresql:5432 - no response
+[podman] pg_isready OK on attempt 5: /var/run/postgresql:5432 - accepting connections
+[psql] database kb created
+applied tests/fixture-schema.sql
+applied tests/seed.sql
+
+FR/EN lexical recall probe — recall@10 over seeded corpus (24 notes, 12 queries)
+variant (a) = per-language tsvector config (french/english on notes.lang)
+variant (b) = simple tsvector + unaccent
+
+qid lang query                                          gold     a_hits           b_hits           rec_a  rec_b 
+  1 fr   réconciliation argocd forcée                   [2]      [2]              [2]              1.00   1.00  
+  2 fr   mot de passe postgresql refus rotation         [3]      [3]              []               1.00   0.00  
+  3 fr   sauvegarde certificats acme garage             [5]      []               []               0.00   0.00  
+  4 fr   sonde servicemonitor kyverno port métrique     [8]      [8]              []               1.00   0.00  
+  5 fr   jeton oauth woodpecker expiration              [9]      [9]              [9]              1.00   1.00  
+  6 fr   disque gelé montage lecture seule              [21]     [21]             [21]             1.00   1.00  
+  7 en   argocd application outofsync sync              [1]      [1]              [1]              1.00   1.00  
+  8 en   password authentication failed rotation postgr [4]      [4]              [4]              1.00   1.00  
+  9 en   acme certificates garage backup job            [6]      []               []               0.00   0.00  
+ 10 en   kyverno servicemonitor zero target metric port [7]      [7]              []               1.00   0.00  
+ 11 en   woodpecker oauth token expiry pipeline         [10]     [10]             []               1.00   0.00  
+ 12 en   vlan syn packets dropped port 443              [19]     [19]             [19]             1.00   1.00  
+
+micro-recall(a) = 10/12 = 0.833
+micro-recall(b) = 6/12 = 0.500
+
+DECISION INPUT: variant (a) wins on measured recall -> adopt per-language tsvector config
+WINNER=a
