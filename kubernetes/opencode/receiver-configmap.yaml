@@ -2148,6 +2148,56 @@ data:
         return tuple(missing)
 
 
+    # OPS-110 : le skip de contrat devient VISIBLE sur le board — UN commentaire
+    # idempotent par ticket nommant verbatim les champs manquants du contrat
+    # canonique. Sémantique de gate INCHANGÉE : un ticket au contrat incomplet
+    # n'est toujours JAMAIS dispatché (204 skip-contract) ; le commentaire est
+    # best-effort (échec d'écriture Plane -> log, le skip tient). Marqueur
+    # DISTINCT de la carte (_is_card_html : <ul> + machine&nbsp;:/Preuve&nbsp;:)
+    # et du claim (_CLAIM_RE) — un scan large ne doit JAMAIS PATCHer ceux-là.
+    _SKIP_COMMENT_PREFIX = "<p>skip&nbsp;contrat&nbsp;:"
+
+
+    def _is_skip_comment_html(html) -> bool:
+        """Prédicat STRICT d'identification du commentaire de skip OPS-110 : il
+        COMMENCE PAR le préfixe exact. Même sévérité que _is_card_html — un
+        commentaire citant le marqueur dans une prose ne matche JAMAIS."""
+        return str(html or "").strip().startswith(_SKIP_COMMENT_PREFIX)
+
+
+    def _skip_comment_body(missing) -> str:
+        """Corps du commentaire de skip : les champs manquants TELS QUELS rendus
+        par find_missing_contract_fields (verbatim, ordre CONTRACT_FIELDS)."""
+        fields = ", ".join(_esc(field) for field in missing)
+        return (_SKIP_COMMENT_PREFIX + " contrat canonique incomplet — "
+                "pas de dispatch</p><p>champs manquants : " + fields + "</p>")
+
+
+    def _ensure_skip_comment(plane, project_uuid, wi_uuid, missing):
+        """Idempotence par marqueur (re-découverte même patron que _ensure_card,
+        sans sa phase PATCH-first) : GET commentaires -> marqueur présent ? PATCH
+        si le corps a changé (champs manquants différents), sinon RIEN (des
+        events répétés sur un ticket inchangé = zéro écriture) ; absent -> POST.
+        Au plus UN commentaire par ticket, y compris après redémarrage du
+        receiver : le marqueur vit dans Plane, pas dans l'état du receiver."""
+        body = _skip_comment_body(missing)
+        status, parsed = plane.list_comments(project_uuid, wi_uuid)
+        if status == 200:
+            rows = parsed.get("results", parsed.get("data", [])) \
+                if isinstance(parsed, dict) else []
+            for row in rows if isinstance(rows, list) else []:
+                if not isinstance(row, dict):
+                    continue
+                existing = row.get("comment_html")
+                if _is_skip_comment_html(existing):
+                    if existing != body:
+                        cid = _first(row, "id", "comment_id")
+                        if cid:
+                            plane.patch_comment(project_uuid, wi_uuid, cid, body)
+                    return
+        plane.create_comment(project_uuid, wi_uuid, body)
+
+
     # --------------------------------------------------------------------------- #
     # OPS-101 : route _default — dossier par-projet + gate de provisioning          #
     # --------------------------------------------------------------------------- #
@@ -2483,6 +2533,14 @@ data:
             LOG.warning("skip dispatch-filter : contrat 5 champs incomplet (ticket %s, "
                         "manquants: %s) -> pas de dispatch",
                         ticket_key, ", ".join(missing))
+            # OPS-110 : le skip est VISIBLE sur le board — UN commentaire
+            # idempotent nommant verbatim les champs manquants. Best-effort :
+            # un échec d'écriture Plane ne change RIEN à la gate (le 204 tient).
+            try:
+                _ensure_skip_comment(plane, project_uuid, wi_uuid, missing)
+            except Exception:  # noqa: BLE001
+                LOG.warning("OPS-110 : commentaire de skip non écrit (ticket %s) "
+                            "-> skip conservé", ticket_key)
             return Result(204, "skip-contract")
 
         base = resolve_machine_base(machine, routes)

@@ -1,0 +1,8 @@
+a-recall: PASS kb_hit=10/10 rg_hit=10/10
+b-ac1-superseded: PASS default_excluded=no include_present=yes
+c-ac2-related: PASS chain17_19=yes supersession13_14=yes
+d-hops-guard: PASS chain25_30 count_99=5 count_4=5 unclamped=6 count_0=1 neg1_equals_0=yes ids_equal=yes
+e-deleted-excluded: PASS default_rows=1 include_rows=1 note20_present=no
+f-filters: PASS project=2 repo=2 type=2 tag=2 unmatched=0
+g-kclamp-vector: PASS k0=1 k1000=2 vec_hit=1 baddim_rows=2 baddim_vec=0
+overall=PASS

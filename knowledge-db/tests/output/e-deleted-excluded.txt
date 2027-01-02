@@ -1,0 +1,5 @@
+check=e deleted-always-excluded (note 20, deleted_at IS NOT NULL)
+query="frozen disk mount" k=100
+default:            rows=1 ids=[22] note20_present=no raw=[22:0.0328]
+include_superseded: rows=1 ids=[22] note20_present=no raw=[22:0.0328]
+check_e=PASS
