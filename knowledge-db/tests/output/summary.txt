@@ -1,0 +1,5 @@
+a-recall: PASS kb_hit=10/10 rg_hit=10/10
+b-ac1-superseded: PASS default_excluded=no include_present=yes
+c-ac2-related: PASS chain17_19=yes supersession13_14=yes
+d-hops-guard: PASS count_99=3 count_4=3 ids_equal=yes
+overall=PASS
