@@ -1,0 +1,6 @@
+check=f filters (query="argocd sync" k=100; unfiltered ids=[1,2])
+filter_project=gitops: rows=2 nonmatching=0; project=no-such-project rows=0; project=teaching rows=0
+filter_repo=ebpro/gitops: rows=2 nonmatching=0; repo=no-such-repo rows=0
+filter_type=runbook: rows=2 nonmatching=0; type=no-such-type rows=0; type=incident rows=0
+filter_tag=argocd: rows=2 nonmatching=0; tag=no-such-tag rows=0
+check_f=PASS

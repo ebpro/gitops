@@ -1,0 +1,10 @@
+check=d hops guard on deep chain 25..30 from head 25 (unclamped vs clamped)
+count_99=5 count_4=5 maxdepth_99=4 maxdepth_4=4 ids_equal=yes
+unclamped_reachable=6 hops4_strictly_lt_unclamped=yes depth_le_4=yes
+count_0=1 count_neg1=1 neg1_equals_0=yes
+ids_99=[25:0,26:1,27:2,28:3,29:4]
+ids_4=[25:0,26:1,27:2,28:3,29:4]
+ids_0=[25:0]
+ids_neg1=[25:0]
+check17: count_99=3 count_4=3 ids_equal=yes
+check_d=PASS
