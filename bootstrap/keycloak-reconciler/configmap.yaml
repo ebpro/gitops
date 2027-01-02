@@ -494,7 +494,8 @@ data:
             "https://opencode-lsis-2.ebruno.fr/oauth2/callback",
             "https://opencode-pcgpu.ebruno.fr/oauth2/callback",
             "https://repo.ebruno.fr/oauth2/callback",
-            "https://apicurio.ebruno.fr/oauth2/callback"
+            "https://apicurio.ebruno.fr/oauth2/callback",
+            "https://kanban.ebruno.fr/oauth2/callback"
           ],
           "webOrigins": ["*"],
           "vaultSecretKey": "clientSecretProxy"
