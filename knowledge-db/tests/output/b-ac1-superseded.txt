@@ -1,5 +1,5 @@
 check=b AC1 superseded-note exclusion (note 13, superseded_by=14)
 query="anonymous writes pact broker" k=10
-default:            ids=[14,23,7,12,22,9,10,4,24,19] raw=[14:0.0328,23:0.0161,7:0.0159,12:0.0156,22:0.0154,9:0.0152,10:0.0149,4:0.0147,24:0.0145,19:0.0143] note13_present=no
-include_superseded: ids=[14,13,23,7,12,22,9,10,4,24] raw=[14:0.0328,13:0.0323,23:0.0159,7:0.0156,12:0.0154,22:0.0152,9:0.0149,10:0.0147,4:0.0145,24:0.0143] note13_present=yes
+default:            ids=[14] raw=[14:0.0328] note13_present=no
+include_superseded: ids=[14,13] raw=[14:0.0328,13:0.0323] note13_present=yes
 check_b=PASS

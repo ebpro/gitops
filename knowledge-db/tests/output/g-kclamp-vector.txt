@@ -1,0 +1,6 @@
+check=g k-clamp + vector signal (q="argocd sync")
+k=0: rows=1 (expect 1)
+k=1000: rows=2 (expect <= 100, >= 1)
+vector=chunk101[0.90,0.05,0.02,0.03]: note1_ranked=1 top=[1:1,2:2,19:3,18:4,17:5,16:6,30:7,29:8,28:9,27:10]
+wrong-dim vector '[1,2]': rows=2 vec_ranks_present=0 (no error expected)
+check_g=PASS
