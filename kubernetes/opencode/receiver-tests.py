@@ -391,6 +391,21 @@ class FakeTransport:
                     pass
         return out
 
+    def comment_htmls(self):
+        """OPS-110 : comment_html de CHAQUE POST/PATCH /comments/ (créations
+        et mises à jour de commentaires confondues)."""
+        out = []
+        for method, url, headers, data in self.calls:
+            if method not in ("POST", "PATCH") or "/comments/" not in url:
+                continue
+            if not data:
+                continue
+            try:
+                out.append(json.loads(data.decode("utf-8")).get("comment_html", ""))
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
     def worktree_create_payloads(self):
         out = []
         for method, url, headers, data in self.calls:
@@ -1867,15 +1882,25 @@ class FilterGateTests(CfgFixture):
         self.assertEqual((res.status, res.note), (204, note))
         self.assertEqual(ft.worktree_create_payloads(), [])
         self.assertEqual(ft.session_create_payloads(), [])
-        self.assertEqual(ft.plane_comment_bodies(), [])
         self.assertEqual(ft.prompt_payloads(), [])
         self.assertFalse(ft.opencode_called())
         # le filtre a LU (un appel ?expand=labels) puis s'est arrêté là :
-        # aucun POST/PATCH (ni claim, ni carte, ni session).
         self.assertEqual(len(self._gate_urls(ft)), 1)
         writers = [(m, u) for (m, u, _h, _d) in ft.calls
                    if m in ("POST", "PATCH")]
-        self.assertEqual(writers, [])
+        if note == "skip-contract":
+            # OPS-110 : le skip de contrat EST visible sur le board — au plus
+            # UN écriture de commentaire (POST création ici : aucun marqueur
+            # pré-existant), et RIEN d'autre (ni carte, ni claim, ni session).
+            self.assertEqual(len(writers), 1)
+            self.assertEqual(writers[0][0], "POST")
+            self.assertIn("/comments/", writers[0][1])
+            self.assertEqual(len(ft.comment_htmls()), 1)
+        else:
+            # tout autre skip (skip-label …) : silence TOTAL — zéro écriture
+            # (anti-goal OPS-110 : pas de commentaire hors skip de contrat).
+            self.assertEqual(writers, [])
+            self.assertEqual(ft.plane_comment_bodies(), [])
 
     def test_skip_label_kind_knowledge(self):
         ft, res = self._run(labels=["kind:knowledge"])
@@ -2102,6 +2127,199 @@ class FilterGateTests(CfgFixture):
         self.assertEqual(ft.worktree_create_payloads(), [])
         self.assertEqual(ft.session_create_payloads(), [])
         self.assertEqual(ft.plane_comment_bodies(), [])
+
+
+# --------------------------------------------------------------------------- #
+# OPS-110 — skip du filtre de contrat VISIBLE sur le board (commentaire)        #
+# --------------------------------------------------------------------------- #
+class SkipCommentTests(CfgFixture):
+    """OPS-110 : le skip de contrat (204 skip-contract) poste UN commentaire
+    idempotent par ticket nommant verbatim les champs manquants (marqueur
+    `<p>skip&nbsp;contrat&nbsp;:`, distinct de la carte et du claim).
+    Anti-goals vérifiés : PAS de commentaire sur gate-pass (le claim a sa
+    propre grammaire), sur skip-label, ni sur skip non-Ready ; sémantique de
+    gate inchangée — le ticket n'est toujours JAMAIS dispatché, et un échec
+    d'écriture Plane ne change pas le 204."""
+
+    # Contrat incomplet de 3 champs (manquent : Anti-goals, DoD, Validation).
+    MISSING_BODY = ("<p><strong>Objective:</strong> x</p>"
+                    "<p><strong>Strict Scope:</strong> y</p>")
+
+    def _payload(self, state=None):
+        data = {"id": "wi-uuid-1", "project": LIVE_PROJECT_UUID,
+                "project_identifier": "OPS", "sequence_id": 12,
+                "state": {"group": "unstarted", "name": "Ready"}}
+        if state is not None:
+            data["state"] = state
+        return {"event": "issue.update", "data": data}
+
+    @staticmethod
+    def _writers(ft):
+        return [(m, u) for (m, u, _h, _d) in ft.calls
+                if m in ("POST", "PATCH")]
+
+    # -- premier skip -> commentaire posté, champs manquants verbatim -------- #
+    def test_first_skip_posts_comment_naming_missing_fields(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = ([], self.MISSING_BODY)
+        with self.assertLogs(app.LOG, level="WARNING"):
+            res = app.handle_event(cfg, self._payload(), transport=ft,
+                                   now=1_000_000)
+        # sémantique de gate inchangée : 204 skip-contract, zéro dispatch.
+        self.assertEqual((res.status, res.note), (204, "skip-contract"))
+        self.assertEqual(ft.prompt_payloads(), [])
+        self.assertFalse(ft.opencode_called())
+        # exactement UN commentaire, marqueur + champs manquants verbatim.
+        writers = self._writers(ft)
+        self.assertEqual(len(writers), 1)
+        self.assertEqual(writers[0][0], "POST")
+        self.assertIn("/comments/", writers[0][1])
+        htmls = ft.comment_htmls()
+        self.assertEqual(len(htmls), 1)
+        self.assertTrue(app._is_skip_comment_html(htmls[0]))
+        for field in ("Anti-goals", "DoD", "Validation"):
+            self.assertIn(field, htmls[0])
+        self.assertIn("pas de dispatch", htmls[0])
+
+    # -- skip répété même ticket -> AUCUN doublon (events mesurés 120 ms) ----- #
+    def test_repeated_skip_same_ticket_writes_nothing(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = ([], self.MISSING_BODY)
+        res1 = app.handle_event(cfg, self._payload(), transport=ft,
+                                now=1_000_000)
+        self.assertEqual((res1.status, res1.note), (204, "skip-contract"))
+        posted = ft.comment_htmls()
+        self.assertEqual(len(posted), 1)
+        # Plane a persisté le commentaire (le GET réel le rendrait) — on
+        # simule un receiver FRAIS (transport neuf, zéro état mémoire) : le
+        # marqueur est re-découvert depuis Plane, corps inchangé -> zéro
+        # écriture (mesure OPS-102 : deux events de skip à 120 ms).
+        ft2 = FakeTransport()
+        ft2.workitem_gate["wi-uuid-1"] = ([], self.MISSING_BODY)
+        ft2.comments = [{"id": "cmt-uuid-1", "comment_html": posted[0]}]
+        res2 = app.handle_event(cfg, self._payload(), transport=ft2,
+                                now=1_000_120)
+        self.assertEqual((res2.status, res2.note), (204, "skip-contract"))
+        self.assertEqual(self._writers(ft2), [])
+        self.assertEqual(ft2.comment_htmls(), [])
+
+    # -- marqueur présent, champs changés -> PATCH sur place, pas de POST ----- #
+    def test_marker_present_fields_changed_patches_in_place(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = ([], self.MISSING_BODY)
+        ft.comments = [{"id": "cmt-uuid-1",
+                        "comment_html": "<p>skip&nbsp;contrat&nbsp;: "
+                                        "ancien corps</p>"}]
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (204, "skip-contract"))
+        writers = self._writers(ft)
+        self.assertEqual(len(writers), 1)
+        self.assertEqual(writers[0][0], "PATCH")
+        self.assertIn("/comments/cmt-uuid-1/", writers[0][1])
+        htmls = ft.comment_htmls()
+        self.assertEqual(len(htmls), 1)
+        for field in ("Anti-goals", "DoD", "Validation"):
+            self.assertIn(field, htmls[0])
+
+    # -- gate-pass -> AUCUN commentaire de skip (le claim est autre chose) --- #
+    def test_gate_pass_posts_no_skip_comment(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        # corps par défaut = contrat COMPLET (DEFAULT_CONTRACT_BODY).
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertIn(res.note, ("ok", "updated"))
+        self.assertTrue(ft.opencode_called())
+        # le chemin de dispatch écrit ses propres commentaires (claim/carte)
+        # mais JAMAIS le marqueur de skip.
+        self.assertFalse(any(app._is_skip_comment_html(h)
+                             for h in ft.comment_htmls()))
+
+    # -- skip-label -> silence TOTAL (anti-goal) ------------------------------ #
+    def test_label_skip_posts_no_comment(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = (["kind:knowledge"], self.MISSING_BODY)
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (204, "skip-label"))
+        self.assertEqual(self._writers(ft), [])
+        self.assertEqual(ft.comment_htmls(), [])
+
+    # -- skip non-Ready -> silence TOTAL (anti-goal) --------------------------- #
+    def test_non_ready_skip_posts_no_comment(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = ([], self.MISSING_BODY)
+        res = app.handle_event(
+            cfg, self._payload({"group": "backlog", "name": "Backlog"}),
+            transport=ft, now=1_000_000)
+        self.assertEqual((res.status, res.note), (204, "gate-not-ready"))
+        self.assertEqual(self._writers(ft), [])
+        self.assertEqual(ft.comment_htmls(), [])
+        self.assertEqual(ft.calls, [])  # gate d'état AVANT toute lecture
+
+    # -- échec d'écriture Plane -> le 204 skip-contract tient ------------------ #
+    def test_comment_write_failure_keeps_gate_semantics(self):
+        cfg = self.make_cfg()
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = ([], self.MISSING_BODY)
+
+        def broken_transport(url, method, headers, data, timeout):
+            if method == "POST" and "/comments/" in url:
+                raise OSError("plane comments down")
+            return ft(url, method, headers, data, timeout)
+
+        with self.assertLogs(app.LOG, level="WARNING"):
+            res = app.handle_event(cfg, self._payload(),
+                                   transport=broken_transport,
+                                   now=1_000_000)
+        self.assertEqual((res.status, res.note), (204, "skip-contract"))
+        self.assertFalse(ft.opencode_called())
+
+    # -- marqueur distinct de la carte et du claim (classe d'incident mesurée) - #
+    def test_skip_scan_never_touches_card_or_claim(self):
+        cfg = self.make_cfg()
+        card_html = app.render_card(
+            "lsis-2", "/mnt/hdd/home/bruno/gitops", "en cours",
+            "coût 0.01$ · tokens 42 · outcome -",
+            app.public_link(cfg, "lsis-2", "ses_x"), "OPS-12",
+        )
+        ft = FakeTransport()
+        ft.workitem_gate["wi-uuid-1"] = ([], self.MISSING_BODY)
+        ft.comments = [
+            {"id": "card-1", "comment_html": card_html},
+            {"id": "claim-1", "comment_html": app._claim_body("ses_abc123")},
+        ]
+        res = app.handle_event(cfg, self._payload(), transport=ft,
+                               now=1_000_000)
+        self.assertEqual((res.status, res.note), (204, "skip-contract"))
+        writers = self._writers(ft)
+        # ni la carte ni le claim ne sont PATCHés : le marqueur de skip ne
+        # matche aucun des deux -> POST neuf, RIEN d'autre.
+        self.assertEqual(len(writers), 1)
+        self.assertEqual(writers[0][0], "POST")
+        self.assertEqual(len(ft.comment_htmls()), 1)
+        self.assertTrue(app._is_skip_comment_html(ft.comment_htmls()[0]))
+
+    # -- unitaire : round-trip corps <-> prédicat, champs verbatim ------------- #
+    def test_body_predicate_round_trip_and_verbatim_fields(self):
+        missing = app.find_missing_contract_fields(self.MISSING_BODY)
+        self.assertEqual(missing, ("Anti-goals", "DoD", "Validation"))
+        body = app._skip_comment_body(missing)
+        self.assertTrue(app._is_skip_comment_html(body))
+        for field in missing:
+            self.assertIn(field, body)
+        # la carte et le claim ne sont JAMAIS des commentaires de skip.
+        self.assertFalse(app._is_skip_comment_html(
+            "<ul><li>machine&nbsp;: x</li><li>Preuve&nbsp;: y</li></ul>"))
+        self.assertFalse(app._is_skip_comment_html(app._claim_body("ses_a")))
+        self.assertFalse(app._is_skip_comment_html(None))
+        self.assertFalse(app._is_skip_comment_html(""))
 
 
 class ClaimLeaseTests(CfgFixture):
