@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # OPS-115 M2 smoke harness — knowledge-db read-only query functions.
 #
-# Runs the four milestone checks against the seeded fixture corpus and writes
+# Runs the seven milestone checks against the seeded fixture corpus and writes
 # deterministic, trimmed outputs under knowledge-db/tests/output/:
 #   a-recall.txt         recall smoke: rg -i over exported corpus vs kb_search top-10
 #   b-ac1-superseded.txt AC1: superseded note excluded by default, included with
 #                        include_superseded=true
 #   c-ac2-related.txt    AC2: kb_related walks supersession/provenance chain (hops=2)
-#   d-hops-guard.txt     hops guard: kb_related(id,99) row count == kb_related(id,4)
+#   d-hops-guard.txt     hops guard on deep chain 25..30: clamped vs unclamped, hops=0/-1
+#   e-deleted-excluded.txt deleted note 20 never returned (default and include_superseded)
+#   f-filters.txt        filter_project/repo/type/tag restrict; unmatched filter -> 0 rows
+#   g-kclamp-vector.txt  k clamp (0 -> 1, 1000 -> <=100); vector signal; wrong-dim safe
 #   summary.txt          one line per check with PASS/FAIL
 #
 # The psql invocation lives in one variable (KB_PSQL_CMD) so the same harness
@@ -255,6 +258,120 @@ if [ "$c99" = "$c4" ] && [ "$eq_yes" = "yes" ] && [ "$depth_ok" = "yes" ] \
   echo "check_d=PASS" >> "$D_OUT"; SUMMARY+=("d-hops-guard: PASS chain25_30 count_99=${c99} count_4=${c4} unclamped=${total} count_0=${c0} neg1_equals_0=${neg_eq} ids_equal=${eq_yes}")
 else
   echo "check_d=FAIL" >> "$D_OUT"; SUMMARY+=("d-hops-guard: FAIL count_99=${c99} count_4=${c4} maxdepth_99=${d99} maxdepth_4=${d4} unclamped=${total} lt_total=${lt_total} count_0=${c0} neg1_equals_0=${neg_eq} ids_equal=${eq_yes} check17=${eq17_yes}"); FAILS=$((FAILS+1))
+fi
+
+# ------------------------------------------------------------------- check (e)
+# Deleted-always-excluded: a query lexical-matching soft-deleted note 20
+# (seed.sql: 'Draft: purge the frozen disk mount. Soft-deleted scratch note...')
+# must never return note 20 — neither with default filters nor with
+# include_superseded=true (deleted_at IS NOT NULL always excludes). The same
+# words also match live note 22 so the result set is non-empty (non-vacuous).
+DEL_QUERY="frozen disk mount"
+DEL_NOTE=20
+e_default=$(run_sql "SELECT coalesce(string_agg(note_id::text || ':' || round(score::numeric, 4)::text, ',' ORDER BY score DESC, note_id), '(empty)') FROM kb_search($(sql_lit "$DEL_QUERY"), 100);")
+e_with=$(run_sql "SELECT coalesce(string_agg(note_id::text || ':' || round(score::numeric, 4)::text, ',' ORDER BY score DESC, note_id), '(empty)') FROM kb_search($(sql_lit "$DEL_QUERY"), 100, include_superseded => true);")
+e_def_ids=""; [ "$e_default" = "(empty)" ] || e_def_ids=$(printf '%s' "$e_default" | sed 's/:[^,]*//g')
+e_with_ids=""; [ "$e_with" = "(empty)" ] || e_with_ids=$(printf '%s' "$e_with" | sed 's/:[^,]*//g')
+case ",${e_def_ids}," in *",${DEL_NOTE},"*) edef_present=yes ;; *) edef_present=no ;; esac
+case ",${e_with_ids}," in *",${DEL_NOTE},"*) ewith_present=yes ;; *) ewith_present=no ;; esac
+edef_n=0; [ -z "$e_def_ids" ] || edef_n=$(printf '%s' "$e_def_ids" | tr ',' '\n' | grep -c . || true)
+ewith_n=0; [ -z "$e_with_ids" ] || ewith_n=$(printf '%s' "$e_with_ids" | tr ',' '\n' | grep -c . || true)
+
+E_OUT="${OUT_DIR}/e-deleted-excluded.txt"
+{
+  echo "check=e deleted-always-excluded (note ${DEL_NOTE}, deleted_at IS NOT NULL)"
+  echo "query=\"${DEL_QUERY}\" k=100"
+  echo "default:            rows=${edef_n} ids=[${e_def_ids}] note${DEL_NOTE}_present=${edef_present} raw=[${e_default}]"
+  echo "include_superseded: rows=${ewith_n} ids=[${e_with_ids}] note${DEL_NOTE}_present=${ewith_present} raw=[${e_with}]"
+} > "$E_OUT"
+if [ "$edef_present" = "no" ] && [ "$ewith_present" = "no" ] && [ "$edef_n" -gt 0 ] && [ "$ewith_n" -gt 0 ]; then
+  echo "check_e=PASS" >> "$E_OUT"; SUMMARY+=("e-deleted-excluded: PASS default_rows=${edef_n} include_rows=${ewith_n} note${DEL_NOTE}_present=no")
+else
+  echo "check_e=FAIL" >> "$E_OUT"; SUMMARY+=("e-deleted-excluded: FAIL default_rows=${edef_n} include_rows=${ewith_n} default_present=${edef_present} include_present=${ewith_present}"); FAILS=$((FAILS+1))
+fi
+
+# ------------------------------------------------------------------- check (f)
+# Filters: query "argocd sync" matches notes 1,2 (both project=gitops,
+# repo=ebpro/gitops, type=runbook, tag argocd). Each positive filter returns
+# only matching rows; mismatched / unknown filters return 0 rows.
+FILT_QUERY="argocd sync"
+f_row=$(run_sql "SELECT
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_project => 'gitops')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_project => 'gitops') WHERE project <> 'gitops'),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_project => 'no-such-project')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_project => 'teaching')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_repo => 'ebpro/gitops')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_repo => 'ebpro/gitops') WHERE repo <> 'ebpro/gitops')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_repo => 'no-such-repo')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_type => 'runbook')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_type => 'runbook') WHERE type <> 'runbook')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_type => 'no-such-type')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_type => 'incident')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_tag => 'argocd')),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_tag => 'argocd') WHERE NOT ('argocd' = ANY (tags))),
+  (SELECT count(*) FROM kb_search($(sql_lit "$FILT_QUERY"), 100, filter_tag => 'no-such-tag')),
+  (SELECT coalesce(string_agg(note_id::text, ',' ORDER BY note_id), '(empty)') FROM kb_search($(sql_lit "$FILT_QUERY"), 100));")
+IFS='|' read -r fp_n fp_bad fp_zero fp_teach fr_n fr_bad fr_zero \
+  ft_n ft_bad ft_zero ft_incident tg_n tg_bad tg_zero f_ids <<< "$f_row"
+
+f_ok=yes
+[ "$fp_n" -gt 0 ] || f_ok=no; [ "$fp_bad" -eq 0 ] || f_ok=no
+[ "$fp_zero" -eq 0 ] || f_ok=no; [ "$fp_teach" -eq 0 ] || f_ok=no
+[ "$fr_n" -gt 0 ] || f_ok=no; [ "$fr_bad" -eq 0 ] || f_ok=no
+[ "$fr_zero" -eq 0 ] || f_ok=no
+[ "$ft_n" -gt 0 ] || f_ok=no; [ "$ft_bad" -eq 0 ] || f_ok=no
+[ "$ft_zero" -eq 0 ] || f_ok=no; [ "$ft_incident" -eq 0 ] || f_ok=no
+[ "$tg_n" -gt 0 ] || f_ok=no; [ "$tg_bad" -eq 0 ] || f_ok=no
+[ "$tg_zero" -eq 0 ] || f_ok=no
+
+F_OUT="${OUT_DIR}/f-filters.txt"
+{
+  echo "check=f filters (query=\"${FILT_QUERY}\" k=100; unfiltered ids=[${f_ids}])"
+  echo "filter_project=gitops: rows=${fp_n} nonmatching=${fp_bad}; project=no-such-project rows=${fp_zero}; project=teaching rows=${fp_teach}"
+  echo "filter_repo=ebpro/gitops: rows=${fr_n} nonmatching=${fr_bad}; repo=no-such-repo rows=${fr_zero}"
+  echo "filter_type=runbook: rows=${ft_n} nonmatching=${ft_bad}; type=no-such-type rows=${ft_zero}; type=incident rows=${ft_incident}"
+  echo "filter_tag=argocd: rows=${tg_n} nonmatching=${tg_bad}; tag=no-such-tag rows=${tg_zero}"
+} > "$F_OUT"
+if [ "$f_ok" = "yes" ]; then
+  echo "check_f=PASS" >> "$F_OUT"; SUMMARY+=("f-filters: PASS project=${fp_n} repo=${fr_n} type=${ft_n} tag=${tg_n} unmatched=0")
+else
+  echo "check_f=FAIL" >> "$F_OUT"; SUMMARY+=("f-filters: FAIL p=${fp_n}/${fp_bad}/${fp_zero}/${fp_teach} r=${fr_n}/${fr_bad}/${fr_zero} t=${ft_n}/${ft_bad}/${ft_zero}/${ft_incident} g=${tg_n}/${tg_bad}/${tg_zero}"); FAILS=$((FAILS+1))
+fi
+
+# ------------------------------------------------------------------- check (g)
+# k-clamp + vector signal:
+#   - kb_search(q, 0)  clamps k to 1 -> exactly 1 row;
+#   - kb_search(q, 1000) clamps k to 100 -> <= 100 rows;
+#   - a vector call with query_embedding equal to seeded chunk 101's embedding
+#     (note 1) returns note 1 with a vector_rank;
+#   - a wrong-dimension vector '[1,2]' raises NO error and returns results with
+#     no vec ranks (dimension-agnostic join skips mismatched chunks).
+GQ="argocd sync"
+g_k0=$(run_sql "SELECT count(*) FROM kb_search($(sql_lit "$GQ"), 0);")
+g_k1000=$(run_sql "SELECT count(*) FROM kb_search($(sql_lit "$GQ"), 1000);")
+g_vec_disp=$(run_sql "SELECT coalesce(string_agg(note_id::text || ':' || coalesce(vector_rank::text, '-'), ',' ORDER BY score DESC, note_id), '(empty)') FROM kb_search(query => NULL::text, k => 10, query_embedding => '[0.90,0.05,0.02,0.03]'::vector);")
+g_vec_hit=$(run_sql "SELECT count(*) FROM kb_search(query => NULL::text, k => 10, query_embedding => '[0.90,0.05,0.02,0.03]'::vector) WHERE note_id = 1 AND vector_rank IS NOT NULL;")
+g_bad=$(run_sql "SELECT count(*) || '|' || count(*) FILTER (WHERE vector_rank IS NOT NULL) FROM kb_search(query => $(sql_lit "$GQ"), k => 10, query_embedding => '[1,2]'::vector);")
+IFS='|' read -r g_bad_n g_bad_vec <<< "$g_bad"
+
+g_ok=yes
+[ "$g_k0" = "1" ] || g_ok=no
+[ "$g_k1000" -le 100 ] || g_ok=no; [ "$g_k1000" -ge 1 ] || g_ok=no
+[ "$g_vec_hit" -ge 1 ] || g_ok=no
+[ "$g_bad_n" -ge 1 ] || g_ok=no; [ "$g_bad_vec" -eq 0 ] || g_ok=no
+
+G_OUT="${OUT_DIR}/g-kclamp-vector.txt"
+{
+  echo "check=g k-clamp + vector signal (q=\"${GQ}\")"
+  echo "k=0: rows=${g_k0} (expect 1)"
+  echo "k=1000: rows=${g_k1000} (expect <= 100, >= 1)"
+  echo "vector=chunk101[0.90,0.05,0.02,0.03]: note1_ranked=${g_vec_hit} top=[${g_vec_disp}]"
+  echo "wrong-dim vector '[1,2]': rows=${g_bad_n} vec_ranks_present=${g_bad_vec} (no error expected)"
+} > "$G_OUT"
+if [ "$g_ok" = "yes" ]; then
+  echo "check_g=PASS" >> "$G_OUT"; SUMMARY+=("g-kclamp-vector: PASS k0=${g_k0} k1000=${g_k1000} vec_hit=${g_vec_hit} baddim_rows=${g_bad_n} baddim_vec=${g_bad_vec}")
+else
+  echo "check_g=FAIL" >> "$G_OUT"; SUMMARY+=("g-kclamp-vector: FAIL k0=${g_k0} k1000=${g_k1000} vec_hit=${g_vec_hit} baddim_rows=${g_bad_n} baddim_vec=${g_bad_vec}"); FAILS=$((FAILS+1))
 fi
 
 # --------------------------------------------------------------------- summary
