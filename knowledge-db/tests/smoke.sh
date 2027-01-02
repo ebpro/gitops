@@ -188,26 +188,73 @@ else
 fi
 
 # ------------------------------------------------------------------- check (d)
-# Hops guard: kb_related(17,99) is hard-clamped to 4 -> same rows as hops=4.
-guard=$(run_sql "SELECT
+# Hops guard on the DEEP provenance chain 25->26->27->28->29->30 (5 edges,
+# 6 nodes). From chain head 25:
+#   - hops=99 is hard-clamped to 4: count == hops=4, max(depth) <= 4, ids equal;
+#   - hops=4 truncates: it reaches 5 of the 6 nodes, strictly fewer than the
+#     UNCLAMPED equivalent (inline recursive walk with no hop limit, which
+#     reaches all 6 distinct nodes);
+#   - hops=0 and hops=-1 return exactly the seed row only (1 row each, equal).
+# The original 17-based clamp check is kept as well.
+guard=$(run_sql "WITH RECURSIVE unclamped(id, depth, path) AS (
+  SELECT n.id, 0, ARRAY[n.id] FROM notes n WHERE n.id = 25
+  UNION ALL
+  SELECT e.to_id, u.depth + 1, u.path || e.to_id
+  FROM unclamped u
+  JOIN (
+    SELECT r.from_note AS from_id, r.to_note AS to_id FROM note_relations r
+    UNION ALL SELECT r.to_note, r.from_note FROM note_relations r
+    UNION ALL SELECT n.id, n.superseded_by FROM notes n WHERE n.superseded_by IS NOT NULL
+    UNION ALL SELECT n.superseded_by, n.id FROM notes n WHERE n.superseded_by IS NOT NULL
+  ) e ON e.from_id = u.id
+  WHERE NOT (e.to_id = ANY (u.path))
+)
+SELECT
+  (SELECT count(*) FROM kb_related(25, 99)),
+  (SELECT count(*) FROM kb_related(25, 4)),
+  (SELECT coalesce(max(depth), -1) FROM kb_related(25, 99)),
+  (SELECT coalesce(max(depth), -1) FROM kb_related(25, 4)),
+  ((SELECT array_agg(id ORDER BY id) FROM kb_related(25, 99)) =
+   (SELECT array_agg(id ORDER BY id) FROM kb_related(25, 4))),
+  (SELECT count(DISTINCT id) FROM unclamped),
+  (SELECT count(*) FROM kb_related(25, 0)),
+  (SELECT count(*) FROM kb_related(25, -1)),
+  (SELECT coalesce(string_agg(id::text || ':' || depth::text, ',' ORDER BY depth, id), '(empty)') FROM kb_related(25, 99)),
+  (SELECT coalesce(string_agg(id::text || ':' || depth::text, ',' ORDER BY depth, id), '(empty)') FROM kb_related(25, 4)),
+  (SELECT coalesce(string_agg(id::text || ':' || depth::text, ',' ORDER BY depth, id), '(empty)') FROM kb_related(25, 0)),
+  (SELECT coalesce(string_agg(id::text || ':' || depth::text, ',' ORDER BY depth, id), '(empty)') FROM kb_related(25, -1));")
+IFS='|' read -r c99 c4 d99 d4 eq total c0 cm1 ids99 ids4 ids0 idsm1 <<< "$guard"
+eq_yes=no; [ "$eq" = "t" ] && eq_yes=yes
+lt_total=no; [ "$c4" -lt "$total" ] 2>/dev/null && lt_total=yes
+neg_eq=no; [ "$cm1" = "$c0" ] && neg_eq=yes
+depth_ok=no; [ "$d99" -le 4 ] 2>/dev/null && [ "$d4" -le 4 ] && depth_ok=yes
+
+guard17=$(run_sql "SELECT
   (SELECT count(*) FROM kb_related(17, 99)),
   (SELECT count(*) FROM kb_related(17, 4)),
-  (SELECT coalesce(max(depth), -1) FROM kb_related(17, 99)),
-  (SELECT coalesce(max(depth), -1) FROM kb_related(17, 4)),
   ((SELECT array_agg(id ORDER BY id) FROM kb_related(17, 99)) =
    (SELECT array_agg(id ORDER BY id) FROM kb_related(17, 4)));")
-IFS='|' read -r c99 c4 d99 d4 eq <<< "$guard"
-eq_yes=no; [ "$eq" = "t" ] && eq_yes=yes
+IFS='|' read -r c17_99 c17_4 eq17 <<< "$guard17"
+eq17_yes=no; [ "$eq17" = "t" ] && eq17_yes=yes
 
 D_OUT="${OUT_DIR}/d-hops-guard.txt"
 {
-  echo "check=d hops guard kb_related(17,99) vs kb_related(17,4)"
+  echo "check=d hops guard on deep chain 25..30 from head 25 (unclamped vs clamped)"
   echo "count_99=${c99} count_4=${c4} maxdepth_99=${d99} maxdepth_4=${d4} ids_equal=${eq_yes}"
+  echo "unclamped_reachable=${total} hops4_strictly_lt_unclamped=${lt_total} depth_le_4=${depth_ok}"
+  echo "count_0=${c0} count_neg1=${cm1} neg1_equals_0=${neg_eq}"
+  echo "ids_99=[${ids99}]"
+  echo "ids_4=[${ids4}]"
+  echo "ids_0=[${ids0}]"
+  echo "ids_neg1=[${idsm1}]"
+  echo "check17: count_99=${c17_99} count_4=${c17_4} ids_equal=${eq17_yes}"
 } > "$D_OUT"
-if [ "$c99" = "$c4" ] && [ "$eq_yes" = "yes" ]; then
-  echo "check_d=PASS" >> "$D_OUT"; SUMMARY+=("d-hops-guard: PASS count_99=${c99} count_4=${c4} ids_equal=${eq_yes}")
+if [ "$c99" = "$c4" ] && [ "$eq_yes" = "yes" ] && [ "$depth_ok" = "yes" ] \
+   && [ "$lt_total" = "yes" ] && [ "$c0" = "1" ] && [ "$neg_eq" = "yes" ] \
+   && [ "$c17_99" = "$c17_4" ] && [ "$eq17_yes" = "yes" ]; then
+  echo "check_d=PASS" >> "$D_OUT"; SUMMARY+=("d-hops-guard: PASS chain25_30 count_99=${c99} count_4=${c4} unclamped=${total} count_0=${c0} neg1_equals_0=${neg_eq} ids_equal=${eq_yes}")
 else
-  echo "check_d=FAIL" >> "$D_OUT"; SUMMARY+=("d-hops-guard: FAIL count_99=${c99} count_4=${c4} ids_equal=${eq_yes}"); FAILS=$((FAILS+1))
+  echo "check_d=FAIL" >> "$D_OUT"; SUMMARY+=("d-hops-guard: FAIL count_99=${c99} count_4=${c4} maxdepth_99=${d99} maxdepth_4=${d4} unclamped=${total} lt_total=${lt_total} count_0=${c0} neg1_equals_0=${neg_eq} ids_equal=${eq_yes} check17=${eq17_yes}"); FAILS=$((FAILS+1))
 fi
 
 # --------------------------------------------------------------------- summary

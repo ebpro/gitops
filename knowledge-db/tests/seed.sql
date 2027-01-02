@@ -1,6 +1,8 @@
 -- knowledge-db seed corpus (OPS-115)
--- 24 notes, mixed FR/EN, 2 superseded pairs (13->14, 15->16),
--- real provenance chain 17 -> 18 -> 19 (depth 2), 1 soft-deleted note (20).
+-- 30 notes, mixed FR/EN, 2 superseded pairs (13->14, 15->16),
+-- real provenance chain 17 -> 18 -> 19 (depth 2), 1 soft-deleted note (20),
+-- deep provenance chain 25 -> 26 -> 27 -> 28 -> 29 -> 30 (5 edges, 6 nodes)
+-- so the hops guard exercises truncation (hops=4 reaches 5 of 6 nodes).
 -- Fixture embeddings are 4-dimensional (fixture-only).
 
 TRUNCATE note_relations, chunks, notes RESTART IDENTITY CASCADE;
@@ -29,7 +31,13 @@ INSERT INTO notes (id, project, repo, type, tags, lang, content_hash, superseded
  (21, 'gitops',    'ebpro/gitops',    'runbook',  '{storage,disk,montage}',             'fr', 'sha-fr-21', NULL, NULL, 'e2f3a40', 'fixture-v1', 4),
  (22, 'gitops',    'ebpro/gitops',    'runbook',  '{storage,disk,montage}',             'en', 'sha-en-22', NULL, NULL, 'e2f3a41', 'fixture-v1', 4),
  (23, 'gitops',    'ebpro/gitops',    'runbook',  '{woodpecker,ci,api}',                'fr', 'sha-fr-23', NULL, NULL, 'f2a3b40', 'fixture-v1', 4),
- (24, 'gitops',    'ebpro/gitops',    'runbook',  '{woodpecker,ci,api}',                'en', 'sha-en-24', NULL, NULL, 'f2a3b41', 'fixture-v1', 4);
+ (24, 'gitops',    'ebpro/gitops',    'runbook',  '{woodpecker,ci,api}',                'en', 'sha-en-24', NULL, NULL, 'f2a3b41', 'fixture-v1', 4),
+ (25, 'gitops',    'ebpro/gitops',    'analysis', '{release,calendar}',                 'en', 'sha-en-25', NULL, NULL, 'a3b4c5d', 'fixture-v1', 4),
+ (26, 'gitops',    'ebpro/gitops',    'report',   '{release,calendar}',                 'en', 'sha-en-26', NULL, NULL, 'a3b4c5e', 'fixture-v1', 4),
+ (27, 'gitops',    'ebpro/gitops',    'log',      '{release,calendar}',                 'en', 'sha-en-27', NULL, NULL, 'a3b4c5f', 'fixture-v1', 4),
+ (28, 'gitops',    'ebpro/gitops',    'runbook',  '{release,calendar}',                 'en', 'sha-en-28', NULL, NULL, 'a3b4c60', 'fixture-v1', 4),
+ (29, 'gitops',    'ebpro/gitops',    'runbook',  '{release,calendar}',                 'en', 'sha-en-29', NULL, NULL, 'a3b4c61', 'fixture-v1', 4),
+ (30, 'gitops',    'ebpro/gitops',    'runbook',  '{release,calendar}',                 'en', 'sha-en-30', NULL, NULL, 'a3b4c62', 'fixture-v1', 4);
 
 INSERT INTO chunks (id, note_id, ordinal, text, embedding) VALUES
  (101, 1, 0,
@@ -103,11 +111,34 @@ INSERT INTO chunks (id, note_id, ordinal, text, embedding) VALUES
   '[0.18,0.04,0.10,0.68]'),
  (124, 24, 0,
   'Manual Woodpecker pipeline trigger via API. Push webhooks never fire, so creating a pipeline with an API call on the main branch is the reliable procedure.',
-  '[0.19,0.04,0.10,0.67]');
+  '[0.19,0.04,0.10,0.67]'),
+ (125, 25, 0,
+  'Deep chain one. Calendar cadence planning for recurring team milestones.',
+  '[0.40,0.20,0.15,0.25]'),
+ (126, 26, 0,
+  'Deep chain two. Workshop agenda and meeting timeline for the quarter.',
+  '[0.41,0.20,0.15,0.24]'),
+ (127, 27, 0,
+  'Deep chain three. Minutes archive and decision log for the workshop.',
+  '[0.42,0.20,0.15,0.23]'),
+ (128, 28, 0,
+  'Deep chain four. Follow-up checklist and owner assignment for the agenda.',
+  '[0.43,0.20,0.15,0.22]'),
+ (129, 29, 0,
+  'Deep chain five. Quarterly retro summary and next steps outline.',
+  '[0.44,0.20,0.15,0.21]'),
+ (130, 30, 0,
+  'Deep chain six. Final sign-off and closure memo for the chain.',
+  '[0.45,0.20,0.15,0.20]');
 
 INSERT INTO note_relations (from_note, to_note, relation) VALUES
  (17, 18, 'provenance'),
  (18, 19, 'provenance'),
  (16, 14, 'depends'),
  (23, 10, 'depends'),
- (24, 9, 'depends');
+ (24, 9, 'depends'),
+ (25, 26, 'provenance'),
+ (26, 27, 'provenance'),
+ (27, 28, 'provenance'),
+ (28, 29, 'provenance'),
+ (29, 30, 'provenance');
