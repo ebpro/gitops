@@ -7,7 +7,10 @@
 -- Preconditions: PostgreSQL 17/18 with extensions vector (pgvector), pg_trgm,
 -- unaccent (all three are present in cloudnative-pg/postgresql:18.4-system-trixie).
 -- Creates: kb_search(...) and kb_related(...) — both LANGUAGE sql, STABLE,
--- strictly read-only (SELECT only: no DML, no GUC, no planner/vector tuning).
+-- strictly read-only (SELECT only: no DML, no session GUC, no planner/vector
+-- tuning). Both functions pin search_path at the function level
+-- (SET search_path = pg_catalog, public), which is a per-function setting, not
+-- a session GUC.
 -- No embedding dimension is hardcoded: dimension is derived from vector_dims()
 -- and from notes.dim rows at call time.
 --
@@ -66,6 +69,11 @@ FROM note_relations;
 --   rank_2 = pg_trgm word_similarity over unaccented text
 --   rank_3 = pgvector cosine distance (<=>) over chunk embeddings
 -- A signal that does not match contributes nothing (its 1/(60+rank) term is 0).
+--
+-- Trigram threshold: the trgm signal is gated at
+-- word_similarity(unaccent(q), unaccent(doc)) >= 0.3 (constant `trgm_min` in
+-- the params CTE). This is a tunable-by-redefinition constant, NOT a GUC:
+-- change the literal in params and re-apply the function to retune.
 -- ============================================================================
 CREATE OR REPLACE FUNCTION kb_search(
   query text,
@@ -91,13 +99,16 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
+SET search_path = pg_catalog, public
 AS $fn$
 WITH params AS (
   SELECT
     GREATEST(1, LEAST(COALESCE(k, 10), 100)) AS k,
     COALESCE(include_superseded, false) AS inc_sup,
     NULLIF(btrim(COALESCE(query, '')), '') AS q,
-    query_embedding AS qe
+    query_embedding AS qe,
+    -- trgm threshold: tunable-by-redefinition constant, NOT a GUC
+    0.3::double precision AS trgm_min
 ),
 candidates AS (
   SELECT
@@ -147,9 +158,10 @@ trgm_scored AS (
     AND c.doc_text <> ''
 ),
 trgm AS (
-  SELECT id, row_number() OVER (ORDER BY s DESC, id) AS rk
-  FROM trgm_scored
-  WHERE s > 0
+  SELECT t.id, row_number() OVER (ORDER BY t.s DESC, t.id) AS rk
+  FROM trgm_scored t
+  CROSS JOIN params p
+  WHERE t.s >= p.trgm_min
 ),
 -- signal 3: vector cosine distance over chunk embeddings (dimension-agnostic)
 vec_scored AS (
@@ -224,6 +236,7 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
+SET search_path = pg_catalog, public
 AS $fn$
 WITH RECURSIVE
 params AS (
